@@ -1,0 +1,735 @@
+import { useState } from 'react';
+import { X } from 'lucide-react';
+import type { ComputedDelivery, ComputedInningsState } from '../engine/cricketEngine';
+import type { ExtraType, Player, WicketType } from '../types/database';
+
+interface ExtrasModalProps {
+  mode: 'wide' | 'no_ball' | 'bye' | 'leg_bye';
+  wideBaseRuns: number;
+  noBallBaseRuns: number;
+  onClose: () => void;
+  onSubmit: (payload: {
+    extraType: ExtraType;
+    runsOffBat: number;
+    extraRuns: number;
+    overthrowRuns: number;
+    noBallExtraSubType?: 'none' | 'bye' | 'leg_bye';
+  }) => void;
+}
+
+export function ExtrasModal({
+  mode,
+  wideBaseRuns,
+  noBallBaseRuns,
+  onClose,
+  onSubmit,
+}: ExtrasModalProps) {
+  const [runsOffBat, setRunsOffBat] = useState(0);
+  const [extraRuns, setExtraRuns] = useState(mode === 'bye' || mode === 'leg_bye' ? 1 : 0);
+  const [overthrowRuns, setOverthrowRuns] = useState(0);
+  const [nbSubType, setNbSubType] = useState<'none' | 'bye' | 'leg_bye'>('none');
+
+  const title =
+    mode === 'wide'
+      ? `Wide Ball (+${wideBaseRuns} pen)`
+      : mode === 'no_ball'
+        ? `No Ball (+${noBallBaseRuns} pen)`
+        : mode === 'bye'
+          ? 'Byes'
+          : 'Leg Byes';
+
+  return (
+    <div className="fixed inset-0 z-50 flex items-end justify-center bg-black/75 p-0 sm:items-center sm:p-4">
+      <div className="w-full max-w-md rounded-t-2xl border border-slate-700 bg-[#0d1422] p-5 sm:rounded-2xl">
+        <div className="flex items-center justify-between border-b border-slate-800 pb-3">
+          <h3 className="font-display text-base font-bold text-white">{title}</h3>
+          <button
+            type="button"
+            onClick={onClose}
+            className="flex min-h-[40px] min-w-[40px] items-center justify-center rounded-lg text-slate-400 hover:text-white"
+            aria-label="Close"
+          >
+            <X className="h-5 w-5" />
+          </button>
+        </div>
+
+        <div className="mt-4 space-y-4">
+          {mode === 'no_ball' && (
+            <>
+              <div>
+                <p className="mb-2 text-xs font-medium text-slate-300">Runs Scored Off Bat</p>
+                <div className="grid grid-cols-6 gap-2">
+                  {[0, 1, 2, 3, 4, 6].map((r) => (
+                    <button
+                      key={r}
+                      type="button"
+                      onClick={() => {
+                        setRunsOffBat(r);
+                        if (r > 0) setNbSubType('none');
+                      }}
+                      className={`min-h-[48px] rounded-lg border font-mono-num text-sm font-bold transition ${
+                        runsOffBat === r
+                          ? 'border-lime-400 bg-lime-400 text-slate-950'
+                          : 'border-slate-700 bg-slate-950 text-white'
+                      }`}
+                    >
+                      {r}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              {runsOffBat === 0 && (
+                <div>
+                  <p className="mb-2 text-xs font-medium text-slate-300">
+                    Additional Byes / Leg-Byes on No-Ball
+                  </p>
+                  <div className="mb-2 grid grid-cols-3 gap-2">
+                    {(['none', 'bye', 'leg_bye'] as const).map((st) => (
+                      <button
+                        key={st}
+                        type="button"
+                        onClick={() => setNbSubType(st)}
+                        className={`min-h-[38px] rounded-lg border text-xs font-semibold capitalize ${
+                          nbSubType === st
+                            ? 'border-lime-400 bg-lime-400/15 text-lime-300'
+                            : 'border-slate-700 bg-slate-950 text-slate-300'
+                        }`}
+                      >
+                        {st === 'none' ? 'None' : st.replace('_', ' ')}
+                      </button>
+                    ))}
+                  </div>
+                  {nbSubType !== 'none' && (
+                    <div className="grid grid-cols-5 gap-2">
+                      {[1, 2, 3, 4, 5].map((r) => (
+                        <button
+                          key={r}
+                          type="button"
+                          onClick={() => setExtraRuns(r)}
+                          className={`min-h-[44px] rounded-lg border font-mono-num text-sm font-bold ${
+                            extraRuns === r
+                              ? 'border-lime-400 bg-lime-400 text-slate-950'
+                              : 'border-slate-700 bg-slate-950 text-white'
+                          }`}
+                        >
+                          {r}
+                        </button>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              )}
+            </>
+          )}
+
+          {mode !== 'no_ball' && (
+            <div>
+              <p className="mb-2 text-xs font-medium text-slate-300">
+                {mode === 'wide' ? 'Additional Runs Ran / 4 Wides' : 'Runs Taken'}
+              </p>
+              <div className="grid grid-cols-5 gap-2">
+                {(mode === 'wide' ? [0, 1, 2, 3, 4] : [1, 2, 3, 4, 5]).map((r) => (
+                  <button
+                    key={r}
+                    type="button"
+                    onClick={() => setExtraRuns(r)}
+                    className={`min-h-[48px] rounded-lg border font-mono-num text-sm font-bold transition ${
+                      extraRuns === r
+                        ? 'border-lime-400 bg-lime-400 text-slate-950'
+                        : 'border-slate-700 bg-slate-950 text-white'
+                    }`}
+                  >
+                    {mode === 'wide' ? `+${r}` : r}
+                  </button>
+                ))}
+              </div>
+            </div>
+          )}
+
+          <div>
+            <p className="mb-2 text-xs font-medium text-slate-300">Overthrow Runs (Optional)</p>
+            <div className="grid grid-cols-5 gap-2">
+              {[0, 1, 2, 3, 4].map((o) => (
+                <button
+                  key={o}
+                  type="button"
+                  onClick={() => setOverthrowRuns(o)}
+                  className={`min-h-[40px] rounded-lg border font-mono-num text-xs font-bold ${
+                    overthrowRuns === o
+                      ? 'border-sky-400 bg-sky-400/20 text-sky-200'
+                      : 'border-slate-800 bg-slate-950 text-slate-400'
+                  }`}
+                >
+                  +{o}
+                </button>
+              ))}
+            </div>
+          </div>
+
+          <button
+            type="button"
+            onClick={() =>
+              onSubmit({
+                extraType: mode,
+                runsOffBat: mode === 'no_ball' ? runsOffBat : 0,
+                extraRuns: mode === 'no_ball' && nbSubType === 'none' ? 0 : extraRuns,
+                overthrowRuns,
+                noBallExtraSubType: mode === 'no_ball' ? nbSubType : undefined,
+              })
+            }
+            className="min-h-[48px] w-full rounded-xl bg-lime-400 text-sm font-bold text-slate-950 transition hover:bg-lime-300"
+          >
+            Record {title}
+          </button>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+interface WicketModalProps {
+  state: ComputedInningsState;
+  battingXIPlayers: Player[];
+  bowlingXIPlayers: Player[];
+  playersById: Record<string, Player>;
+  maxWickets: number;
+  onClose: () => void;
+  onSubmit: (payload: {
+    wicketType: WicketType;
+    dismissedPlayerId: string;
+    fielderId: string | null;
+    newBatsmanId: string | null;
+    runsOffBat: number;
+    extraType: ExtraType;
+    extraRuns: number;
+    battersCrossed?: boolean;
+  }) => void;
+}
+
+const WICKET_TYPES: { id: WicketType; label: string }[] = [
+  { id: 'caught', label: 'Caught' },
+  { id: 'bowled', label: 'Bowled' },
+  { id: 'lbw', label: 'LBW' },
+  { id: 'run_out', label: 'Run Out' },
+  { id: 'stumped', label: 'Stumped' },
+  { id: 'hit_wicket', label: 'Hit Wicket' },
+  { id: 'retired_hurt', label: 'Retired Hurt' },
+  { id: 'retired_out', label: 'Retired Out' },
+];
+
+export function WicketModal({
+  state,
+  battingXIPlayers,
+  bowlingXIPlayers,
+  playersById,
+  maxWickets,
+  onClose,
+  onSubmit,
+}: WicketModalProps) {
+  const strikerId = state.strikerId ?? '';
+  const nonStrikerId = state.nonStrikerId ?? '';
+
+  const [wicketType, setWicketType] = useState<WicketType>('caught');
+  const [dismissedId, setDismissedId] = useState<string>(strikerId);
+  const [fielderId, setFielderId] = useState<string>('');
+  const [runsCompleted, setRunsCompleted] = useState(0);
+  const [extraType, setExtraType] = useState<ExtraType>('none');
+  const [extraRuns, setExtraRuns] = useState(0);
+  const [crossed, setCrossed] = useState(false);
+
+  const isRetirement = wicketType === 'retired_hurt' || wicketType === 'retired_out';
+  const willInningsEnd = wicketType !== 'retired_hurt' && state.wickets + 1 >= maxWickets;
+
+  const availableIncoming = battingXIPlayers.filter((p) => {
+    if (p.id === strikerId || p.id === nonStrikerId) return false;
+    const stat = state.batters[p.id];
+    if (!stat) return true;
+    return !stat.isOut; // Retired hurt players can return!
+  });
+
+  const [newBatsmanId, setNewBatsmanId] = useState<string>(availableIncoming[0]?.id ?? '');
+
+  const needsFielder =
+    wicketType === 'caught' || wicketType === 'run_out' || wicketType === 'stumped';
+
+  const canChooseDismissed = wicketType === 'run_out' || isRetirement;
+
+  return (
+    <div className="fixed inset-0 z-50 flex items-end justify-center bg-black/80 p-0 sm:items-center sm:p-4">
+      <div className="max-h-[90vh] w-full max-w-lg overflow-y-auto rounded-t-2xl border border-slate-700 bg-[#0d1422] p-5 sm:rounded-2xl">
+        <div className="flex items-center justify-between border-b border-slate-800 pb-3">
+          <h3 className="font-display text-base font-bold text-white">Record Dismissal</h3>
+          <button
+            type="button"
+            onClick={onClose}
+            className="flex min-h-[40px] min-w-[40px] items-center justify-center rounded-lg text-slate-400 hover:text-white"
+            aria-label="Close"
+          >
+            <X className="h-5 w-5" />
+          </button>
+        </div>
+
+        <div className="mt-4 space-y-4">
+          <div>
+            <p className="mb-2 text-xs font-medium text-slate-300">Dismissal Type</p>
+            <div className="grid grid-cols-2 gap-2 sm:grid-cols-4">
+              {WICKET_TYPES.map((wt) => (
+                <button
+                  key={wt.id}
+                  type="button"
+                  onClick={() => {
+                    setWicketType(wt.id);
+                    if (wt.id !== 'run_out' && wt.id !== 'retired_hurt' && wt.id !== 'retired_out') {
+                      setDismissedId(strikerId);
+                    }
+                  }}
+                  className={`min-h-[42px] rounded-lg border px-2 text-xs font-semibold transition ${
+                    wicketType === wt.id
+                      ? 'border-red-400 bg-red-500/20 text-white'
+                      : 'border-slate-700 bg-slate-950 text-slate-300'
+                  }`}
+                >
+                  {wt.label}
+                </button>
+              ))}
+            </div>
+          </div>
+
+          {canChooseDismissed && (
+            <div>
+              <p className="mb-2 text-xs font-medium text-slate-300">Dismissed Batter</p>
+              <div className="grid grid-cols-2 gap-2">
+                {[strikerId, nonStrikerId]
+                  .filter(Boolean)
+                  .map((pid) => (
+                    <button
+                      key={pid}
+                      type="button"
+                      onClick={() => setDismissedId(pid)}
+                      className={`min-h-[44px] truncate rounded-lg border px-3 text-xs font-semibold ${
+                        dismissedId === pid
+                          ? 'border-lime-400 bg-lime-400/15 text-white'
+                          : 'border-slate-700 bg-slate-950 text-slate-300'
+                      }`}
+                    >
+                      {playersById[pid]?.full_name ?? 'Batter'}
+                      {pid === strikerId ? ' *' : ''}
+                    </button>
+                  ))}
+              </div>
+            </div>
+          )}
+
+          {needsFielder && (
+            <div>
+              <label className="mb-1 block text-xs font-medium text-slate-300">
+                Fielder / Keeper (Optional)
+              </label>
+              <select
+                value={fielderId}
+                onChange={(e) => setFielderId(e.target.value)}
+                className="min-h-[42px] w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-xs text-white"
+              >
+                <option value="">Select fielder...</option>
+                {bowlingXIPlayers.map((p) => (
+                  <option key={p.id} value={p.id}>
+                    {p.full_name}
+                  </option>
+                ))}
+              </select>
+            </div>
+          )}
+
+          {wicketType === 'stumped' && (
+            <label className="flex items-center gap-2 text-xs text-slate-300">
+              <input
+                type="checkbox"
+                checked={extraType === 'wide'}
+                onChange={(e) => setExtraType(e.target.checked ? 'wide' : 'none')}
+                className="h-4 w-4 accent-lime-400"
+              />
+              Stumped off a Wide delivery
+            </label>
+          )}
+
+          {wicketType === 'run_out' && (
+            <div className="space-y-3 rounded-lg border border-slate-800 bg-slate-950/60 p-3">
+              <div>
+                <p className="mb-1.5 text-xs font-medium text-slate-300">
+                  Runs Completed Before Run-Out
+                </p>
+                <div className="grid grid-cols-4 gap-2">
+                  {[0, 1, 2, 3].map((r) => (
+                    <button
+                      key={r}
+                      type="button"
+                      onClick={() => {
+                        setRunsCompleted(r);
+                        setCrossed(r % 2 === 1);
+                      }}
+                      className={`min-h-[40px] rounded-lg border font-mono-num text-xs font-bold ${
+                        runsCompleted === r
+                          ? 'border-lime-400 bg-lime-400 text-slate-950'
+                          : 'border-slate-700 bg-slate-950 text-white'
+                      }`}
+                    >
+                      {r}
+                    </button>
+                  ))}
+                </div>
+              </div>
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <label className="inline-flex items-center gap-2 text-xs text-slate-300">
+                  <input
+                    type="checkbox"
+                    checked={crossed}
+                    onChange={(e) => setCrossed(e.target.checked)}
+                    className="h-4 w-4 accent-lime-400"
+                  />
+                  Batters crossed ends before wicket
+                </label>
+                <select
+                  value={extraType}
+                  onChange={(e) => {
+                    const next = e.target.value as ExtraType;
+                    setExtraType(next);
+                    if (next === 'bye' || next === 'leg_bye') {
+                      setExtraRuns(runsCompleted);
+                    } else {
+                      setExtraRuns(0);
+                    }
+                  }}
+                  className="rounded-md border border-slate-700 bg-slate-900 px-2 py-1 text-xs text-slate-200"
+                >
+                  <option value="none">Bat Runs</option>
+                  <option value="wide">Wide</option>
+                  <option value="no_ball">No Ball</option>
+                  <option value="bye">Byes</option>
+                  <option value="leg_bye">Leg Byes</option>
+                </select>
+              </div>
+            </div>
+          )}
+
+          {!willInningsEnd && (
+            <div>
+              <label className="mb-1 block text-xs font-medium text-slate-300">
+                Next Incoming Batter
+              </label>
+              <select
+                required
+                value={newBatsmanId}
+                onChange={(e) => setNewBatsmanId(e.target.value)}
+                className="min-h-[44px] w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-white"
+              >
+                {availableIncoming.length === 0 ? (
+                  <option value="">No remaining batters</option>
+                ) : (
+                  availableIncoming.map((p) => (
+                    <option key={p.id} value={p.id}>
+                      {p.full_name}
+                      {state.batters[p.id]?.isRetiredHurt ? ' (Returning)' : ''}
+                    </option>
+                  ))
+                )}
+              </select>
+            </div>
+          )}
+
+          <button
+            type="button"
+            disabled={!willInningsEnd && !newBatsmanId}
+            onClick={() =>
+              onSubmit({
+                wicketType,
+                dismissedPlayerId: dismissedId || strikerId,
+                fielderId: fielderId || null,
+                newBatsmanId: willInningsEnd ? null : newBatsmanId || null,
+                runsOffBat:
+                  wicketType === 'run_out' && (extraType === 'none' || extraType === 'no_ball')
+                    ? runsCompleted
+                    : 0,
+                extraType,
+                extraRuns:
+                  extraType === 'bye' || extraType === 'leg_bye'
+                    ? Math.max(extraRuns, runsCompleted)
+                    : extraRuns,
+                battersCrossed: wicketType === 'run_out' ? crossed : undefined,
+              })
+            }
+            className="min-h-[48px] w-full rounded-xl bg-red-500 text-sm font-bold text-white transition hover:bg-red-400 disabled:opacity-50"
+          >
+            Confirm Dismissal
+          </button>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+interface BowlerSelectModalProps {
+  bowlingXIPlayers: Player[];
+  state: ComputedInningsState;
+  maxOversPerBowler: number;
+  required: boolean;
+  onClose: () => void;
+  onSelect: (bowlerId: string) => void;
+}
+
+export function BowlerSelectModal({
+  bowlingXIPlayers,
+  state,
+  maxOversPerBowler,
+  required,
+  onClose,
+  onSelect,
+}: BowlerSelectModalProps) {
+  return (
+    <div className="fixed inset-0 z-50 flex items-end justify-center bg-black/80 p-0 sm:items-center sm:p-4">
+      <div className="max-h-[85vh] w-full max-w-md overflow-y-auto rounded-t-2xl border border-slate-700 bg-[#0d1422] p-5 sm:rounded-2xl">
+        <div className="flex items-center justify-between border-b border-slate-800 pb-3">
+          <div>
+            <h3 className="font-display text-base font-bold text-white">
+              {required ? 'Over Complete · Select Next Bowler' : 'Change Bowler'}
+            </h3>
+            <p className="text-xs text-slate-400">
+              Max {maxOversPerBowler} overs per bowler · Consecutive overs blocked
+            </p>
+          </div>
+          {!required && (
+            <button
+              type="button"
+              onClick={onClose}
+              className="flex min-h-[40px] min-w-[40px] items-center justify-center rounded-lg text-slate-400 hover:text-white"
+              aria-label="Close"
+            >
+              <X className="h-5 w-5" />
+            </button>
+          )}
+        </div>
+
+        <div className="mt-3 divide-y divide-slate-800/80">
+          {bowlingXIPlayers.map((p) => {
+            const stat = state.bowlers[p.id];
+            const oversCompleted = stat ? Math.floor(stat.legalBalls / 6) : 0;
+            const maxedOut = stat ? stat.legalBalls >= maxOversPerBowler * 6 : false;
+            const bowledLastOver =
+              state.awaitingNewBowler && state.lastCompletedOverBowlerId === p.id;
+            const disabled = maxedOut || bowledLastOver;
+
+            return (
+              <button
+                key={p.id}
+                type="button"
+                disabled={disabled}
+                onClick={() => onSelect(p.id)}
+                className="flex min-h-[52px] w-full items-center justify-between gap-3 px-2 py-2.5 text-left transition hover:bg-slate-900 disabled:opacity-40"
+              >
+                <div>
+                  <p className="text-sm font-semibold text-white">{p.full_name}</p>
+                  <p className="text-xs text-slate-400">
+                    {bowledLastOver
+                      ? 'Bowled previous over'
+                      : maxedOut
+                        ? `Quota complete (${oversCompleted}/${maxOversPerBowler})`
+                        : p.bowling_style !== 'none'
+                          ? p.bowling_style.replace(/_/g, ' ')
+                          : 'Bowler'}
+                  </p>
+                </div>
+                <span className="font-mono-num text-xs font-semibold text-lime-300">
+                  {stat ? `${stat.oversDisplay} · ${stat.runsConceded}-${stat.wickets}` : '0.0 · 0-0'}
+                </span>
+              </button>
+            );
+          })}
+        </div>
+      </div>
+    </div>
+  );
+}
+
+interface EditDeliveriesModalProps {
+  deliveries: ComputedDelivery[];
+  playersById: Record<string, Player>;
+  onClose: () => void;
+  onSaveEdit: (
+    sequenceNo: number,
+    patch: {
+      runsOffBat: number;
+      extraType: ExtraType;
+      extraRuns: number;
+      overthrowRuns: number;
+    }
+  ) => Promise<void>;
+}
+
+export function EditDeliveriesModal({
+  deliveries,
+  playersById,
+  onClose,
+  onSaveEdit,
+}: EditDeliveriesModalProps) {
+  const [editing, setEditing] = useState<ComputedDelivery | null>(null);
+  const [runsOffBat, setRunsOffBat] = useState(0);
+  const [extraType, setExtraType] = useState<ExtraType>('none');
+  const [extraRuns, setExtraRuns] = useState(0);
+  const [overthrowRuns, setOverthrowRuns] = useState(0);
+  const [saving, setSaving] = useState(false);
+
+  const openEdit = (d: ComputedDelivery) => {
+    setEditing(d);
+    setRunsOffBat(d.runsOffBat);
+    setExtraType(d.extraType);
+    setExtraRuns(d.extraRuns);
+    setOverthrowRuns(d.overthrowRuns);
+  };
+
+  const handleSave = async () => {
+    if (!editing) return;
+    setSaving(true);
+    try {
+      await onSaveEdit(editing.sequenceNo, {
+        runsOffBat,
+        extraType,
+        extraRuns,
+        overthrowRuns,
+      });
+      setEditing(null);
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  return (
+    <div className="fixed inset-0 z-50 flex items-end justify-center bg-black/80 p-0 sm:items-center sm:p-4">
+      <div className="max-h-[90vh] w-full max-w-lg overflow-y-auto rounded-t-2xl border border-slate-700 bg-[#0d1422] p-5 sm:rounded-2xl">
+        <div className="flex items-center justify-between border-b border-slate-800 pb-3">
+          <h3 className="font-display text-base font-bold text-white">
+            {editing
+              ? `Edit Ball ${editing.overNumber}.${editing.ballInOver}`
+              : 'Ball-by-Ball Audit & Edit'}
+          </h3>
+          <button
+            type="button"
+            onClick={editing ? () => setEditing(null) : onClose}
+            className="flex min-h-[40px] min-w-[40px] items-center justify-center rounded-lg text-slate-400 hover:text-white"
+            aria-label="Close"
+          >
+            <X className="h-5 w-5" />
+          </button>
+        </div>
+
+        {editing ? (
+          <div className="mt-4 space-y-4">
+            <p className="text-xs text-slate-400">
+              Batter: {playersById[editing.strikerId]?.full_name} · Bowler:{' '}
+              {playersById[editing.bowlerId]?.full_name}
+            </p>
+            <div className="grid grid-cols-2 gap-3">
+              <div>
+                <label className="mb-1 block text-xs text-slate-300">Extra Type</label>
+                <select
+                  value={extraType}
+                  onChange={(e) => {
+                    const next = e.target.value as ExtraType;
+                    setExtraType(next);
+                    if (next === 'wide' || next === 'bye' || next === 'leg_bye') {
+                      setRunsOffBat(0);
+                    }
+                  }}
+                  className="min-h-[42px] w-full rounded-lg border border-slate-700 bg-slate-950 px-3 text-xs text-white"
+                >
+                  <option value="none">Normal Ball</option>
+                  <option value="wide">Wide</option>
+                  <option value="no_ball">No Ball</option>
+                  <option value="bye">Bye</option>
+                  <option value="leg_bye">Leg Bye</option>
+                </select>
+              </div>
+              <div>
+                <label className="mb-1 block text-xs text-slate-300">Runs Off Bat</label>
+                <input
+                  type="number"
+                  min={0}
+                  max={6}
+                  disabled={extraType === 'wide' || extraType === 'bye' || extraType === 'leg_bye'}
+                  value={runsOffBat}
+                  onChange={(e) => setRunsOffBat(Number(e.target.value))}
+                  className="min-h-[42px] w-full rounded-lg border border-slate-700 bg-slate-950 px-3 font-mono-num text-sm text-white disabled:opacity-40"
+                />
+              </div>
+              <div>
+                <label className="mb-1 block text-xs text-slate-300">Additional Extra Runs</label>
+                <input
+                  type="number"
+                  min={0}
+                  max={6}
+                  disabled={extraType === 'none'}
+                  value={extraRuns}
+                  onChange={(e) => setExtraRuns(Number(e.target.value))}
+                  className="min-h-[42px] w-full rounded-lg border border-slate-700 bg-slate-950 px-3 font-mono-num text-sm text-white disabled:opacity-40"
+                />
+              </div>
+              <div>
+                <label className="mb-1 block text-xs text-slate-300">Overthrows</label>
+                <input
+                  type="number"
+                  min={0}
+                  max={6}
+                  value={overthrowRuns}
+                  onChange={(e) => setOverthrowRuns(Number(e.target.value))}
+                  className="min-h-[42px] w-full rounded-lg border border-slate-700 bg-slate-950 px-3 font-mono-num text-sm text-white"
+                />
+              </div>
+            </div>
+
+            <button
+              type="button"
+              disabled={saving}
+              onClick={() => void handleSave()}
+              className="min-h-[46px] w-full rounded-xl bg-lime-400 text-sm font-bold text-slate-950 hover:bg-lime-300 disabled:opacity-50"
+            >
+              {saving ? 'Recalculating Scorecard...' : 'Save & Recalculate'}
+            </button>
+          </div>
+        ) : (
+          <div className="mt-3 divide-y divide-slate-800/80">
+            {deliveries.length === 0 ? (
+              <p className="py-6 text-center text-xs text-slate-400">No balls bowled yet.</p>
+            ) : (
+              deliveries
+                .slice()
+                .reverse()
+                .map((d) => (
+                  <button
+                    key={d.clientDeliveryId}
+                    type="button"
+                    onClick={() => openEdit(d)}
+                    className="flex min-h-[48px] w-full items-center justify-between gap-3 px-2 py-2.5 text-left hover:bg-slate-900"
+                  >
+                    <div className="min-w-0">
+                      <p className="text-xs font-semibold text-white">
+                        <span className="font-mono-num text-lime-400">
+                          {d.overNumber}.{d.ballInOver}
+                        </span>{' '}
+                        · {playersById[d.bowlerId]?.full_name} to{' '}
+                        {playersById[d.strikerId]?.full_name}
+                      </p>
+                      <p className="text-[11px] text-slate-400">
+                        {d.isEdited ? 'Edited · ' : ''}Tap to modify
+                      </p>
+                    </div>
+                    <span className="rounded bg-slate-800 px-2.5 py-1 font-mono-num text-xs font-bold text-white">
+                      {d.label}
+                    </span>
+                  </button>
+                ))
+            )}
+          </div>
+        )}
+      </div>
+    </div>
+  );
+}

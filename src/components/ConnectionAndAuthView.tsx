@@ -1,5 +1,5 @@
 import { useState } from 'react';
-import { AlertTriangle, LogOut, ShieldCheck, UserPlus } from 'lucide-react';
+import { LogOut, ShieldCheck, LogIn } from 'lucide-react';
 import {
   bootstrapFirstAdmin,
   displayUserIdentifier,
@@ -17,6 +17,7 @@ interface ConnectionAndAuthViewProps {
   hasAdmin: boolean | null;
   allProfiles: Profile[];
   onRefresh: () => Promise<void>;
+  standaloneLogin?: boolean;
 }
 
 export function ConnectionAndAuthView({
@@ -25,6 +26,7 @@ export function ConnectionAndAuthView({
   hasAdmin,
   allProfiles,
   onRefresh,
+  standaloneLogin = false,
 }: ConnectionAndAuthViewProps) {
   const [authMode, setAuthMode] = useState<'signin' | 'signup'>('signin');
   const [userIdInput, setUserIdInput] = useState('');
@@ -35,11 +37,7 @@ export function ConnectionAndAuthView({
   const [authNotice, setAuthNotice] = useState<string | null>(null);
   const [roleUpdatingId, setRoleUpdatingId] = useState<string | null>(null);
 
-  const schemaReady = Boolean(
-    schemaStatus?.configured &&
-      schemaStatus.connected &&
-      schemaStatus.missingTables.length === 0
-  );
+  const isConfigured = schemaStatus ? schemaStatus.configured : true;
 
   const handleAuthSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -53,13 +51,13 @@ export function ConnectionAndAuthView({
         const res = await signUpWithEmail(userIdInput, password, fullName);
         if (!res.session) {
           setAuthNotice(
-            'Account created. Turn OFF "Confirm email" in Supabase Authentication → Providers → Email for instant login.'
+            'Account created. Confirm the user in Supabase Authentication or disable email confirmation.'
           );
         }
       }
       await onRefresh();
     } catch (err) {
-      setAuthError(err instanceof Error ? err.message : 'Authentication failed.');
+      setAuthError(err instanceof Error ? err.message : 'Sign in failed.');
     } finally {
       setAuthLoading(false);
     }
@@ -92,45 +90,55 @@ export function ConnectionAndAuthView({
   };
 
   return (
-    <div className="mx-auto max-w-xl space-y-6">
-      <div className="border-b border-slate-800/80 pb-4">
-        <h1 className="font-display text-2xl font-bold tracking-tight text-white">
-          Organizer &amp; Scorer Access
-        </h1>
-        <p className="mt-1 text-sm text-slate-400">
-          Sign in with your User ID and password to manage tournaments or score live matches.
-        </p>
-      </div>
-
-      {schemaStatus && !schemaReady && (
-        <div className="flex items-start gap-2.5 rounded-xl border border-amber-500/30 bg-amber-950/20 p-4 text-xs text-amber-200">
-          <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-amber-400" />
-          <div>
-            <p className="font-semibold">Database environment unavailable</p>
-            <p className="mt-1 text-amber-200/80">
-              {schemaStatus.errorMessage ||
-                'Ensure Supabase environment secrets are set for this deployment.'}
-            </p>
-          </div>
+    <div className={standaloneLogin ? 'mx-auto w-full max-w-md' : 'mx-auto max-w-xl space-y-6'}>
+      {!standaloneLogin && (
+        <div className="border-b border-slate-800/80 pb-4">
+          <h1 className="font-display text-2xl font-bold tracking-tight text-white">
+            Account &amp; Scorer Roles
+          </h1>
+          <p className="mt-1 text-sm text-slate-400">
+            Manage your session and assign admin or scorer permissions.
+          </p>
         </div>
       )}
 
-      <section className="space-y-4 rounded-xl border border-slate-800 bg-[#0d1422] p-6">
-        <div className="flex items-center justify-between gap-3">
-          <h2 className="font-display text-base font-bold text-white">
-            {profile ? 'Signed-In Account' : authMode === 'signin' ? 'Sign In' : 'Create Account'}
-          </h2>
-          {profile && (
-            <button
-              type="button"
-              onClick={() => void signOutUser().then(onRefresh)}
-              className="inline-flex items-center gap-1.5 text-xs font-semibold text-slate-400 hover:text-red-300"
-            >
-              <LogOut className="h-3.5 w-3.5" />
-              Sign Out
-            </button>
-          )}
-        </div>
+      <section className="space-y-5 rounded-xl border border-slate-800 bg-[#0d1422] p-6">
+        {standaloneLogin && (
+          <div className="space-y-1 text-center">
+            <h1 className="font-display text-2xl font-extrabold tracking-tight text-white">
+              CricPulse
+            </h1>
+            <p className="text-xs text-slate-400">
+              Sign in to manage tournaments, teams, and live matches
+            </p>
+          </div>
+        )}
+
+        {!standaloneLogin && (
+          <div className="flex items-center justify-between gap-3">
+            <h2 className="font-display text-base font-bold text-white">
+              {profile ? 'Signed-In Account' : authMode === 'signin' ? 'Sign In' : 'Create Account'}
+            </h2>
+            {profile && (
+              <button
+                type="button"
+                onClick={() => void signOutUser().then(onRefresh)}
+                className="inline-flex items-center gap-1.5 text-xs font-semibold text-slate-400 hover:text-red-300"
+              >
+                <LogOut className="h-3.5 w-3.5" />
+                Sign Out
+              </button>
+            )}
+          </div>
+        )}
+
+        {!isConfigured && (
+          <div className="rounded-lg border border-amber-500/30 bg-amber-950/20 px-3 py-2.5 text-xs text-amber-200">
+            Set <code className="font-mono-num">VITE_SUPABASE_URL</code> and{' '}
+            <code className="font-mono-num">VITE_SUPABASE_ANON_KEY</code> in Secrets (and GitHub
+            Actions Variables) to connect your project.
+          </div>
+        )}
 
         {authError && (
           <div className="rounded-lg border border-red-500/30 bg-red-950/30 px-3 py-2 text-xs text-red-200">
@@ -144,32 +152,7 @@ export function ConnectionAndAuthView({
         )}
 
         {!profile ? (
-          <form onSubmit={handleAuthSubmit} className="space-y-3.5">
-            <div className="grid grid-cols-2 gap-1 rounded-lg bg-slate-950 p-1">
-              <button
-                type="button"
-                onClick={() => setAuthMode('signin')}
-                className={`min-h-[38px] rounded-md text-xs font-semibold transition ${
-                  authMode === 'signin'
-                    ? 'bg-slate-800 text-white'
-                    : 'text-slate-400 hover:text-slate-200'
-                }`}
-              >
-                Sign In
-              </button>
-              <button
-                type="button"
-                onClick={() => setAuthMode('signup')}
-                className={`min-h-[38px] rounded-md text-xs font-semibold transition ${
-                  authMode === 'signup'
-                    ? 'bg-slate-800 text-white'
-                    : 'text-slate-400 hover:text-slate-200'
-                }`}
-              >
-                Create Account
-              </button>
-            </div>
-
+          <form onSubmit={handleAuthSubmit} className="space-y-4">
             {authMode === 'signup' && (
               <div>
                 <label className="mb-1 block text-xs font-medium text-slate-300">
@@ -187,7 +170,7 @@ export function ConnectionAndAuthView({
 
             <div>
               <label className="mb-1 block text-xs font-medium text-slate-300">
-                User ID or Email
+                Email or User ID
               </label>
               <input
                 type="text"
@@ -196,8 +179,8 @@ export function ConnectionAndAuthView({
                 autoCorrect="off"
                 value={userIdInput}
                 onChange={(e) => setUserIdInput(e.target.value)}
-                placeholder="samiran or scorer1"
-                className="min-h-[42px] w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-white placeholder-slate-500 focus:border-lime-400 focus:outline-none"
+                placeholder="you@gmail.com or samiran"
+                className="min-h-[44px] w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-white placeholder-slate-500 focus:border-lime-400 focus:outline-none"
               />
             </div>
 
@@ -210,22 +193,38 @@ export function ConnectionAndAuthView({
                 value={password}
                 onChange={(e) => setPassword(e.target.value)}
                 placeholder="••••••••"
-                className="min-h-[42px] w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-white placeholder-slate-500 focus:border-lime-400 focus:outline-none"
+                className="min-h-[44px] w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-white placeholder-slate-500 focus:border-lime-400 focus:outline-none"
               />
             </div>
 
             <button
               type="submit"
-              disabled={authLoading || !schemaReady}
+              disabled={authLoading || !isConfigured}
               className="inline-flex min-h-[44px] w-full items-center justify-center gap-2 rounded-lg bg-lime-400 px-4 py-2 text-sm font-bold text-slate-950 transition hover:bg-lime-300 disabled:opacity-50"
             >
-              <UserPlus className="h-4 w-4" />
+              <LogIn className="h-4 w-4" />
               {authLoading
-                ? 'Please wait...'
+                ? 'Signing in...'
                 : authMode === 'signin'
                   ? 'Sign In'
                   : 'Create Account'}
             </button>
+
+            <div className="text-center">
+              <button
+                type="button"
+                onClick={() => {
+                  setAuthMode(authMode === 'signin' ? 'signup' : 'signin');
+                  setAuthError(null);
+                  setAuthNotice(null);
+                }}
+                className="text-xs font-medium text-slate-400 hover:text-lime-300"
+              >
+                {authMode === 'signin'
+                  ? 'Need a new account? Create one'
+                  : 'Already have an account? Sign in'}
+              </button>
+            </div>
           </form>
         ) : (
           <div className="space-y-4">
@@ -244,8 +243,8 @@ export function ConnectionAndAuthView({
             {hasAdmin === false && profile.role !== 'admin' && (
               <div className="space-y-3 rounded-lg border border-lime-500/30 bg-lime-950/20 p-4">
                 <p className="text-xs text-lime-200">
-                  No tournament admin exists yet. Claim the initial admin role to create
-                  tournaments and assign scorers.
+                  No tournament admin exists yet. Claim the initial admin role to manage
+                  tournaments, teams, and scorers.
                 </p>
                 <button
                   type="button"

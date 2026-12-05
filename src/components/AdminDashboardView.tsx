@@ -34,6 +34,7 @@ interface AdminDashboardViewProps {
   selectedTournamentId: string | null;
   onSelectTournament: (id: string | null) => void;
   onOpenMatchSetup: (match: MatchWithTeams) => void;
+  onScoreMatch: (matchId: string) => void;
 }
 
 export function AdminDashboardView({
@@ -42,6 +43,7 @@ export function AdminDashboardView({
   selectedTournamentId,
   onSelectTournament,
   onOpenMatchSetup,
+  onScoreMatch,
 }: AdminDashboardViewProps) {
   const isAdmin = profile?.role === 'admin';
   const canCreateMatch = profile?.role === 'admin' || profile?.role === 'scorer';
@@ -772,11 +774,15 @@ export function AdminDashboardView({
                           Match Setup
                         </button>
                       )}
-                      {m.status === 'live' && (
-                        <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-lime-400">
-                          <UserCheck className="h-4 w-4" />
-                          Ready for Stage 3 Scoring
-                        </span>
+                      {canCreateMatch && (m.status === 'live' || m.status === 'innings_break') && (
+                        <button
+                          type="button"
+                          onClick={() => onScoreMatch(m.id)}
+                          className="inline-flex min-h-[40px] items-center gap-1.5 rounded-lg border border-lime-400/50 bg-lime-400/15 px-3.5 py-2 text-xs font-bold text-lime-300 transition hover:bg-lime-400/25 whitespace-nowrap"
+                        >
+                          <UserCheck className="h-3.5 w-3.5" />
+                          Score Live
+                        </button>
                       )}
                       {isAdmin && m.status === 'scheduled' && (
                         <button

@@ -1,7 +1,8 @@
 import { useCallback, useEffect, useState } from 'react';
-import { CalendarDays, Play } from 'lucide-react';
+import { CalendarDays, Play, Radio } from 'lucide-react';
 import { AdminDashboardView } from './components/AdminDashboardView';
 import { ConnectionAndAuthView } from './components/ConnectionAndAuthView';
+import { LiveScoringView } from './components/LiveScoringView';
 import { MatchSetupWizard } from './components/MatchSetupWizard';
 import { TeamCrest } from './components/TeamCrest';
 import { TeamsManagerView } from './components/TeamsManagerView';
@@ -29,6 +30,7 @@ export default function App() {
 
   const [selectedTournamentId, setSelectedTournamentId] = useState<string | null>(null);
   const [setupMatch, setSetupMatch] = useState<MatchWithTeams | null>(null);
+  const [scoringMatchId, setScoringMatchId] = useState<string | null>(null);
 
   const [tournaments, setTournaments] = useState<Tournament[]>([]);
   const [overviewMatches, setOverviewMatches] = useState<MatchWithTeams[]>([]);
@@ -89,16 +91,39 @@ export default function App() {
   }, [loadSessionAndSchema]);
 
   useEffect(() => {
-    if (!schemaReady || !selectedTournamentId) {
+    if (!schemaReady || !selectedTournamentId || !profile) {
       setOverviewMatches([]);
       return;
     }
     listMatchesByTournament(selectedTournamentId)
       .then(setOverviewMatches)
       .catch(() => setOverviewMatches([]));
-  }, [schemaReady, selectedTournamentId, route, setupMatch]);
+  }, [schemaReady, selectedTournamentId, profile, route, setupMatch, scoringMatchId]);
 
-  const canManageMatches = profile?.role === 'admin' || profile?.role === 'scorer';
+  if (loadingInit) {
+    return (
+      <div className="flex min-h-screen items-center justify-center bg-[#070b12] text-sm text-slate-400">
+        Loading CricPulse...
+      </div>
+    );
+  }
+
+  if (!profile) {
+    return (
+      <div className="flex min-h-screen items-center justify-center bg-[#070b12] px-4 py-10 text-slate-100">
+        <ConnectionAndAuthView
+          schemaStatus={schemaStatus}
+          profile={null}
+          hasAdmin={hasAdmin}
+          allProfiles={[]}
+          onRefresh={loadSessionAndSchema}
+          standaloneLogin
+        />
+      </div>
+    );
+  }
+
+  const canManageMatches = profile.role === 'admin' || profile.role === 'scorer';
 
   return (
     <div className="min-h-screen bg-[#070b12] pb-20 text-slate-100 md:pb-8">
@@ -106,23 +131,31 @@ export default function App() {
         activeRoute={route}
         onNavigate={(next) => {
           setSetupMatch(null);
+          setScoringMatchId(null);
           setRoute(next);
         }}
         profile={profile}
         onPrimaryAction={() => {
           setSetupMatch(null);
+          setScoringMatchId(null);
           setRoute('account');
         }}
       />
 
       <main className="px-4 py-6 sm:px-6">
-        {setupMatch ? (
+        {scoringMatchId ? (
+          <LiveScoringView
+            matchId={scoringMatchId}
+            onExit={() => setScoringMatchId(null)}
+          />
+        ) : setupMatch ? (
           <MatchSetupWizard
             match={setupMatch}
             onCancel={() => setSetupMatch(null)}
             onStarted={() => {
+              const startedId = setupMatch.id;
               setSetupMatch(null);
-              setRoute('matches');
+              setScoringMatchId(startedId);
             }}
           />
         ) : route === 'account' ? (
@@ -140,6 +173,7 @@ export default function App() {
             selectedTournamentId={selectedTournamentId}
             onSelectTournament={setSelectedTournamentId}
             onOpenMatchSetup={(m) => setSetupMatch(m)}
+            onScoreMatch={(id) => setScoringMatchId(id)}
           />
         ) : route === 'teams' ? (
           <TeamsManagerView profile={profile} schemaReady={schemaReady} />
@@ -169,17 +203,7 @@ export default function App() {
               )}
             </div>
 
-            {loadingInit ? (
-              <div className="h-44 animate-pulse rounded-xl border border-slate-800 bg-[#0d1422]" />
-            ) : !schemaReady ? (
-              <div className="rounded-xl border border-amber-500/30 bg-[#0d1422] p-6 text-sm text-slate-300">
-                <p className="font-semibold text-white">Database connection pending</p>
-                <p className="mt-1 text-xs text-slate-400">
-                  {schemaStatus?.errorMessage ||
-                    'Verify your Supabase environment secrets are configured.'}
-                </p>
-              </div>
-            ) : overviewMatches.length === 0 ? (
+            {overviewMatches.length === 0 ? (
               <div className="rounded-xl border border-slate-800 bg-[#0d1422] p-10 text-center">
                 <CalendarDays className="mx-auto h-9 w-9 text-slate-600" />
                 <p className="mt-3 text-base font-semibold text-white">No fixtures scheduled yet</p>
@@ -188,10 +212,10 @@ export default function App() {
                 </p>
                 <button
                   type="button"
-                  onClick={() => setRoute(profile ? 'tournaments' : 'account')}
+                  onClick={() => setRoute('tournaments')}
                   className="mt-4 min-h-[42px] rounded-lg bg-lime-400 px-5 py-2 text-xs font-bold text-slate-950 transition hover:bg-lime-300"
                 >
-                  {profile ? 'Open Tournament Admin' : 'Sign In to Manage'}
+                  Open Tournament Admin
                 </button>
               </div>
             ) : (
@@ -258,6 +282,16 @@ export default function App() {
                         >
                           <Play className="h-3.5 w-3.5" />
                           Setup
+                        </button>
+                      )}
+                      {canManageMatches && (m.status === 'live' || m.status === 'innings_break') && (
+                        <button
+                          type="button"
+                          onClick={() => setScoringMatchId(m.id)}
+                          className="inline-flex min-h-[36px] items-center gap-1.5 rounded-lg border border-lime-400/50 bg-lime-400/15 px-3 py-1.5 text-xs font-bold text-lime-300 hover:bg-lime-400/25 whitespace-nowrap"
+                        >
+                          <Radio className="h-3.5 w-3.5" />
+                          Score Live
                         </button>
                       )}
                     </div>
