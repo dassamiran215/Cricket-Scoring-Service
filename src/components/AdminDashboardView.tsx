@@ -10,6 +10,7 @@ import {
   createTournament,
   FORMAT_PRESETS,
   listTeams,
+  listTournaments,
   listTournamentTeams,
   registerTeamInTournament,
   removeTeamFromTournament,
@@ -89,7 +90,6 @@ export function AdminDashboardView({
     setLoading(true);
     setError(null);
     try {
-      const { listTournaments } = await import('../services/tournamentService');
       const [tList, teamList] = await Promise.all([listTournaments(), listTeams()]);
       setTournaments(tList);
       setAllTeams(teamList);
