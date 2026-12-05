@@ -1,0 +1,825 @@
+import type { ExtraType, WicketType } from '../types/database';
+
+export interface InningsRules {
+  totalOvers: number;
+  maxOversPerBowler: number;
+  playersPerSide: number;
+  wideRuns: number;
+  noBallRuns: number;
+  targetRuns: number | null;
+  openingStrikerId: string;
+  openingNonStrikerId: string;
+  openingBowlerId: string;
+}
+
+export interface DeliveryInput {
+  clientDeliveryId: string;
+  sequenceNo: number;
+  bowlerId: string;
+  runsOffBat: number;
+  extraType: ExtraType;
+  extraRuns: number;
+  overthrowRuns?: number;
+  noBallExtraSubType?: 'none' | 'bye' | 'leg_bye';
+  isBoundaryFour?: boolean;
+  isBoundarySix?: boolean;
+  isWicket?: boolean;
+  wicketType?: WicketType | null;
+  dismissedPlayerId?: string | null;
+  fielderId?: string | null;
+  newBatsmanId?: string | null;
+  battersCrossed?: boolean;
+  isEdited?: boolean;
+  isUndone?: boolean;
+  notes?: string;
+}
+
+export interface ComputedDelivery {
+  clientDeliveryId: string;
+  sequenceNo: number;
+  overNumber: number;
+  ballInOver: number;
+  isLegalDelivery: boolean;
+  strikerId: string;
+  nonStrikerId: string;
+  bowlerId: string;
+  runsOffBat: number;
+  extraType: ExtraType;
+  extraRuns: number;
+  overthrowRuns: number;
+  totalRuns: number;
+  bowlerRunsConceded: number;
+  isBoundaryFour: boolean;
+  isBoundarySix: boolean;
+  isWicket: boolean;
+  wicketType: WicketType | null;
+  dismissedPlayerId: string | null;
+  fielderId: string | null;
+  newBatsmanId: string | null;
+  strikeRotated: boolean;
+  label: string;
+  isEdited: boolean;
+}
+
+export interface ComputedBatterStat {
+  playerId: string;
+  battingPosition: number;
+  runs: number;
+  ballsFaced: number;
+  fours: number;
+  sixes: number;
+  strikeRate: number;
+  isOut: boolean;
+  isRetiredHurt: boolean;
+  dismissalType: WicketType | null;
+  dismissalText: string;
+  bowlerId: string | null;
+  fielderId: string | null;
+  isOnStrike: boolean;
+  isAtCrease: boolean;
+}
+
+export interface ComputedBowlerStat {
+  playerId: string;
+  bowlingOrder: number;
+  legalBalls: number;
+  oversDisplay: string;
+  maidens: number;
+  runsConceded: number;
+  wickets: number;
+  wides: number;
+  noBalls: number;
+  foursConceded: number;
+  sixesConceded: number;
+  economy: number;
+  isCurrentBowler: boolean;
+}
+
+export type InningsCompletionReason =
+  | ''
+  | 'all_out'
+  | 'overs_completed'
+  | 'target_achieved'
+  | 'declared';
+
+export interface ComputedInningsState {
+  totalRuns: number;
+  wickets: number;
+  legalBalls: number;
+  oversDisplay: string;
+  currentOverNumber: number;
+  ballsInCurrentOver: number;
+  currentRunRate: number;
+  targetRuns: number | null;
+  runsRequired: number | null;
+  ballsRemaining: number;
+  requiredRunRate: number | null;
+  extrasTotal: number;
+  extrasWides: number;
+  extrasNoBalls: number;
+  extrasByes: number;
+  extrasLegByes: number;
+  extrasPenalty: number;
+  strikerId: string | null;
+  nonStrikerId: string | null;
+  currentBowlerId: string | null;
+  lastCompletedOverBowlerId: string | null;
+  awaitingNewBowler: boolean;
+  isCompleted: boolean;
+  completionReason: InningsCompletionReason;
+  deliveries: ComputedDelivery[];
+  currentOverDeliveries: ComputedDelivery[];
+  lastSixDeliveries: ComputedDelivery[];
+  battingOrder: string[];
+  bowlingOrder: string[];
+  batters: Record<string, ComputedBatterStat>;
+  bowlers: Record<string, ComputedBowlerStat>;
+}
+
+const BOWLER_CREDITED_WICKETS = new Set<WicketType>([
+  'bowled',
+  'caught',
+  'lbw',
+  'stumped',
+  'hit_wicket',
+]);
+
+export function formatOvers(legalBalls: number): string {
+  const safeBalls = Math.max(0, Math.floor(legalBalls));
+  const overs = Math.floor(safeBalls / 6);
+  const rem = safeBalls % 6;
+  return `${overs}.${rem}`;
+}
+
+export function round2(value: number): number {
+  return Math.round((value + Number.EPSILON) * 100) / 100;
+}
+
+function buildDeliveryBadge(d: {
+  runsOffBat: number;
+  extraType: ExtraType;
+  extraRuns: number;
+  overthrowRuns: number;
+  totalRuns: number;
+  isWicket: boolean;
+  wicketType: WicketType | null;
+}): string {
+  if (d.isWicket) {
+    if (d.wicketType === 'retired_hurt') return 'RH';
+    if (d.wicketType === 'retired_out') return 'RO';
+    if (d.extraType === 'wide') return `W+${d.totalRuns}Wd`;
+    if (d.extraType === 'no_ball') return `W+${d.totalRuns}Nb`;
+    return d.totalRuns > 0 ? `W+${d.totalRuns}` : 'W';
+  }
+
+  switch (d.extraType) {
+    case 'wide':
+      return d.totalRuns > 1 ? `${d.totalRuns}Wd` : 'Wd';
+    case 'no_ball':
+      return d.totalRuns > 1 ? `${d.totalRuns}Nb` : 'Nb';
+    case 'bye':
+      return `${d.totalRuns}B`;
+    case 'leg_bye':
+      return `${d.totalRuns}Lb`;
+    case 'penalty':
+      return `${d.totalRuns}P`;
+    default:
+      return String(d.totalRuns);
+  }
+}
+
+function formatDismissalText(
+  wicketType: WicketType,
+  bowlerId: string | null,
+  fielderId: string | null
+): string {
+  switch (wicketType) {
+    case 'bowled':
+      return 'b bowler';
+    case 'caught':
+      return fielderId && bowlerId && fielderId === bowlerId
+        ? 'c & b bowler'
+        : 'c fielder b bowler';
+    case 'lbw':
+      return 'lbw b bowler';
+    case 'stumped':
+      return 'st wk b bowler';
+    case 'hit_wicket':
+      return 'hit wicket b bowler';
+    case 'run_out':
+      return 'run out';
+    case 'retired_hurt':
+      return 'retired hurt';
+    case 'retired_out':
+      return 'retired out';
+    case 'obstructing_field':
+      return 'obstructing the field';
+    case 'timed_out':
+      return 'timed out';
+    default:
+      return 'out';
+  }
+}
+
+function ensureBatter(
+  batters: Record<string, ComputedBatterStat>,
+  battingOrder: string[],
+  playerId: string
+): ComputedBatterStat {
+  if (!batters[playerId]) {
+    const pos = battingOrder.length + 1;
+    battingOrder.push(playerId);
+    batters[playerId] = {
+      playerId,
+      battingPosition: pos,
+      runs: 0,
+      ballsFaced: 0,
+      fours: 0,
+      sixes: 0,
+      strikeRate: 0,
+      isOut: false,
+      isRetiredHurt: false,
+      dismissalType: null,
+      dismissalText: 'not out',
+      bowlerId: null,
+      fielderId: null,
+      isOnStrike: false,
+      isAtCrease: true,
+    };
+  }
+  return batters[playerId];
+}
+
+function ensureBowler(
+  bowlers: Record<string, ComputedBowlerStat>,
+  bowlingOrder: string[],
+  playerId: string
+): ComputedBowlerStat {
+  if (!bowlers[playerId]) {
+    const order = bowlingOrder.length + 1;
+    bowlingOrder.push(playerId);
+    bowlers[playerId] = {
+      playerId,
+      bowlingOrder: order,
+      legalBalls: 0,
+      oversDisplay: '0.0',
+      maidens: 0,
+      runsConceded: 0,
+      wickets: 0,
+      wides: 0,
+      noBalls: 0,
+      foursConceded: 0,
+      sixesConceded: 0,
+      economy: 0,
+      isCurrentBowler: false,
+    };
+  }
+  return bowlers[playerId];
+}
+
+export function replayInnings(
+  rules: InningsRules,
+  rawDeliveries: DeliveryInput[],
+  options?: { declared?: boolean }
+): ComputedInningsState {
+  const activeDeliveries = rawDeliveries
+    .filter((d) => !d.isUndone)
+    .slice()
+    .sort((a, b) => a.sequenceNo - b.sequenceNo);
+
+  const seenClientIds = new Set<string>();
+  const maxWickets = Math.max(1, rules.playersPerSide - 1);
+  const maxLegalBalls = Math.max(1, rules.totalOvers * 6);
+
+  const batters: Record<string, ComputedBatterStat> = {};
+  const battingOrder: string[] = [];
+  const bowlers: Record<string, ComputedBowlerStat> = {};
+  const bowlingOrder: string[] = [];
+
+  ensureBatter(batters, battingOrder, rules.openingStrikerId);
+  ensureBatter(batters, battingOrder, rules.openingNonStrikerId);
+  ensureBowler(bowlers, bowlingOrder, rules.openingBowlerId);
+
+  let strikerId: string | null = rules.openingStrikerId;
+  let nonStrikerId: string | null = rules.openingNonStrikerId;
+  let currentBowlerId: string | null = rules.openingBowlerId;
+  let lastCompletedOverBowlerId: string | null = null;
+  let awaitingNewBowler = false;
+
+  let totalRuns = 0;
+  let wickets = 0;
+  let legalBalls = 0;
+
+  let extrasTotal = 0;
+  let extrasWides = 0;
+  let extrasNoBalls = 0;
+  let extrasByes = 0;
+  let extrasLegByes = 0;
+  let extrasPenalty = 0;
+
+  let isCompleted = false;
+  let completionReason: InningsCompletionReason = '';
+
+  const computedDeliveries: ComputedDelivery[] = [];
+  // Track runs conceded by bowler in each over index for maiden calculation
+  const overBowlerStats = new Map<number, { bowlerId: string; legalCount: number; runsConceded: number }>();
+
+  for (const input of activeDeliveries) {
+    if (seenClientIds.has(input.clientDeliveryId)) {
+      throw new Error(`Duplicate delivery detected: ${input.clientDeliveryId}`);
+    }
+    seenClientIds.add(input.clientDeliveryId);
+
+    if (isCompleted) {
+      throw new Error(
+        `Cannot record delivery seq ${input.sequenceNo}: innings already completed (${completionReason})`
+      );
+    }
+
+    if (!strikerId || !nonStrikerId) {
+      throw new Error(`Missing active batters at delivery seq ${input.sequenceNo}`);
+    }
+
+    const bowlerId: string | null = input.bowlerId || currentBowlerId;
+    if (!bowlerId) {
+      throw new Error(`Missing bowler at delivery seq ${input.sequenceNo}`);
+    }
+
+    // Validate bowler cannot bowl consecutive overs once an over has completed
+    if (awaitingNewBowler && lastCompletedOverBowlerId && bowlerId === lastCompletedOverBowlerId) {
+      throw new Error(
+        `Bowler ${bowlerId} cannot bowl consecutive overs (seq ${input.sequenceNo})`
+      );
+    }
+
+    const bowler = ensureBowler(bowlers, bowlingOrder, bowlerId);
+    const striker = ensureBatter(batters, battingOrder, strikerId);
+    // Resuming retired hurt batter clears retiredHurt state if they re-enter
+    striker.isRetiredHurt = false;
+    striker.isAtCrease = true;
+    ensureBatter(batters, battingOrder, nonStrikerId).isAtCrease = true;
+
+    const extraType = input.extraType ?? 'none';
+    const runsOffBat = Math.max(0, input.runsOffBat ?? 0);
+    const extraRuns = Math.max(0, input.extraRuns ?? 0);
+    const overthrowRuns = Math.max(0, input.overthrowRuns ?? 0);
+
+    if (extraType === 'wide' && runsOffBat > 0) {
+      throw new Error(`Wide delivery cannot have runs off bat (seq ${input.sequenceNo})`);
+    }
+    if ((extraType === 'bye' || extraType === 'leg_bye') && runsOffBat > 0) {
+      throw new Error(`${extraType} delivery cannot have runs off bat (seq ${input.sequenceNo})`);
+    }
+
+    const isRetiredEvent =
+      Boolean(input.isWicket) &&
+      (input.wicketType === 'retired_hurt' || input.wicketType === 'retired_out');
+
+    const isPenaltyEvent = extraType === 'penalty';
+
+    // Determine whether delivery counts as a legal ball in the over
+    const isLegalDelivery =
+      !isRetiredEvent &&
+      !isPenaltyEvent &&
+      extraType !== 'wide' &&
+      extraType !== 'no_ball';
+
+    if (isLegalDelivery && bowler.legalBalls >= rules.maxOversPerBowler * 6) {
+      throw new Error(
+        `Bowler ${bowlerId} exceeded max overs limit (${rules.maxOversPerBowler})`
+      );
+    }
+
+    const currentOverNumber = Math.floor(legalBalls / 6);
+    const ballInOver = isLegalDelivery ? (legalBalls % 6) + 1 : legalBalls % 6;
+
+    // Calculate runs breakdown
+    let deliveryTotalRuns = 0;
+    let deliveryBowlerRuns = 0;
+    let batterRunsAdded = 0;
+
+    if (extraType === 'none') {
+      batterRunsAdded = runsOffBat + overthrowRuns;
+      deliveryTotalRuns = batterRunsAdded;
+      deliveryBowlerRuns = batterRunsAdded;
+    } else if (extraType === 'wide') {
+      const wideTotal = rules.wideRuns + extraRuns + overthrowRuns;
+      deliveryTotalRuns = wideTotal;
+      deliveryBowlerRuns = wideTotal;
+      extrasWides += wideTotal;
+      extrasTotal += wideTotal;
+      bowler.wides += 1;
+    } else if (extraType === 'no_ball') {
+      const nbPenalty = rules.noBallRuns;
+      const nbSubType = input.noBallExtraSubType ?? 'none';
+      const batPart = runsOffBat + (nbSubType === 'none' ? overthrowRuns : 0);
+      const byePart = nbSubType !== 'none' ? extraRuns + overthrowRuns : extraRuns;
+
+      batterRunsAdded = batPart;
+      deliveryTotalRuns = nbPenalty + batPart + byePart;
+      deliveryBowlerRuns = nbPenalty + batPart;
+
+      extrasNoBalls += nbPenalty;
+      if (nbSubType === 'bye') {
+        extrasByes += byePart;
+      } else if (nbSubType === 'leg_bye') {
+        extrasLegByes += byePart;
+      } else {
+        extrasNoBalls += byePart;
+      }
+      extrasTotal += nbPenalty + byePart;
+      bowler.noBalls += 1;
+    } else if (extraType === 'bye') {
+      const byeTotal = extraRuns + overthrowRuns;
+      deliveryTotalRuns = byeTotal;
+      deliveryBowlerRuns = 0;
+      extrasByes += byeTotal;
+      extrasTotal += byeTotal;
+    } else if (extraType === 'leg_bye') {
+      const lbTotal = extraRuns + overthrowRuns;
+      deliveryTotalRuns = lbTotal;
+      deliveryBowlerRuns = 0;
+      extrasLegByes += lbTotal;
+      extrasTotal += lbTotal;
+    } else if (extraType === 'penalty') {
+      deliveryTotalRuns = extraRuns;
+      deliveryBowlerRuns = 0;
+      extrasPenalty += extraRuns;
+      extrasTotal += extraRuns;
+    }
+
+    // Boundary flags (explicit or inferred from clean 4/6 off bat)
+    const isBoundaryFour =
+      input.isBoundaryFour ?? (batterRunsAdded === 4 && overthrowRuns === 0 && runsOffBat === 4);
+    const isBoundarySix =
+      input.isBoundarySix ?? (batterRunsAdded === 6 && overthrowRuns === 0 && runsOffBat === 6);
+
+    // Update team & batter & bowler totals
+    totalRuns += deliveryTotalRuns;
+    striker.runs += batterRunsAdded;
+
+    // In standard cricket, wides and retired/penalty events do NOT count as ball faced; no-balls DO count.
+    if (!isRetiredEvent && !isPenaltyEvent && extraType !== 'wide') {
+      striker.ballsFaced += 1;
+    }
+    if (isBoundaryFour) {
+      striker.fours += 1;
+      bowler.foursConceded += 1;
+    }
+    if (isBoundarySix) {
+      striker.sixes += 1;
+      bowler.sixesConceded += 1;
+    }
+
+    bowler.runsConceded += deliveryBowlerRuns;
+    if (isLegalDelivery) {
+      bowler.legalBalls += 1;
+      legalBalls += 1;
+    }
+
+    // Track over maiden progress
+    if (!isRetiredEvent && !isPenaltyEvent) {
+      const overRec = overBowlerStats.get(currentOverNumber) ?? {
+        bowlerId,
+        legalCount: 0,
+        runsConceded: 0,
+      };
+      overRec.bowlerId = bowlerId;
+      overRec.runsConceded += deliveryBowlerRuns;
+      if (isLegalDelivery) {
+        overRec.legalCount += 1;
+      }
+      overBowlerStats.set(currentOverNumber, overRec);
+
+      if (isLegalDelivery && legalBalls % 6 === 0 && overRec.legalCount === 6 && overRec.runsConceded === 0) {
+        bowler.maidens += 1;
+      }
+    }
+
+    // Determine physical crossing on the pitch before any wicket / over-end swap
+    let physicalRunsCrossed = 0;
+    if (extraType === 'none') {
+      physicalRunsCrossed = runsOffBat + overthrowRuns;
+    } else if (extraType === 'wide') {
+      physicalRunsCrossed = extraRuns + overthrowRuns;
+    } else if (extraType === 'no_ball') {
+      physicalRunsCrossed = runsOffBat + extraRuns + overthrowRuns;
+    } else if (extraType === 'bye' || extraType === 'leg_bye') {
+      physicalRunsCrossed = extraRuns + overthrowRuns;
+    }
+
+    let crossedOnDelivery =
+      typeof input.battersCrossed === 'boolean'
+        ? input.battersCrossed
+        : physicalRunsCrossed % 2 === 1;
+
+    // Handle wickets & retirements
+    const isWicket = Boolean(input.isWicket && input.wicketType);
+    const wicketType = isWicket ? (input.wicketType ?? null) : null;
+    const dismissedPlayerId: string | null = isWicket ? (input.dismissedPlayerId ?? strikerId) : null;
+    const fielderId = isWicket ? (input.fielderId ?? null) : null;
+    const newBatsmanId = isWicket ? (input.newBatsmanId ?? null) : null;
+
+    let nextStrikerId: string | null = strikerId;
+    let nextNonStrikerId: string | null = nonStrikerId;
+
+    if (crossedOnDelivery) {
+      nextStrikerId = nonStrikerId;
+      nextNonStrikerId = strikerId;
+    }
+
+    if (isWicket && wicketType && dismissedPlayerId) {
+      const dismissedBatter = ensureBatter(batters, battingOrder, dismissedPlayerId);
+      dismissedBatter.isAtCrease = false;
+      dismissedBatter.dismissalType = wicketType;
+      dismissedBatter.fielderId = fielderId;
+
+      if (wicketType === 'retired_hurt') {
+        dismissedBatter.isOut = false;
+        dismissedBatter.isRetiredHurt = true;
+        dismissedBatter.dismissalText = 'retired hurt';
+      } else {
+        dismissedBatter.isOut = true;
+        dismissedBatter.isRetiredHurt = false;
+        dismissedBatter.bowlerId = BOWLER_CREDITED_WICKETS.has(wicketType) ? bowlerId : null;
+        dismissedBatter.dismissalText = formatDismissalText(
+          wicketType,
+          dismissedBatter.bowlerId,
+          fielderId
+        );
+        wickets += 1;
+        if (BOWLER_CREDITED_WICKETS.has(wicketType)) {
+          bowler.wickets += 1;
+        }
+      }
+
+      // Place incoming batter at the vacated end
+      if (wickets < maxWickets) {
+        if (nextStrikerId === dismissedPlayerId) {
+          nextStrikerId = newBatsmanId;
+        } else if (nextNonStrikerId === dismissedPlayerId) {
+          nextNonStrikerId = newBatsmanId;
+        }
+        if (newBatsmanId) {
+          const incoming = ensureBatter(batters, battingOrder, newBatsmanId);
+          incoming.isRetiredHurt = false;
+          incoming.isAtCrease = true;
+        }
+      } else {
+        if (nextStrikerId === dismissedPlayerId) nextStrikerId = null;
+        if (nextNonStrikerId === dismissedPlayerId) nextNonStrikerId = null;
+      }
+    }
+
+    // Check end-of-over strike rotation (after wicket placement, per MCC laws)
+    const isEndOfOver = isLegalDelivery && legalBalls % 6 === 0;
+    if (isEndOfOver && nextStrikerId && nextNonStrikerId) {
+      const tmp: string = nextStrikerId;
+      nextStrikerId = nextNonStrikerId;
+      nextNonStrikerId = tmp;
+    }
+
+    const strikeRotated = nextStrikerId !== strikerId;
+
+    // Record computed delivery
+    computedDeliveries.push({
+      clientDeliveryId: input.clientDeliveryId,
+      sequenceNo: input.sequenceNo,
+      overNumber: currentOverNumber,
+      ballInOver,
+      isLegalDelivery,
+      strikerId,
+      nonStrikerId,
+      bowlerId,
+      runsOffBat,
+      extraType,
+      extraRuns,
+      overthrowRuns,
+      totalRuns: deliveryTotalRuns,
+      bowlerRunsConceded: deliveryBowlerRuns,
+      isBoundaryFour,
+      isBoundarySix,
+      isWicket,
+      wicketType,
+      dismissedPlayerId,
+      fielderId,
+      newBatsmanId,
+      strikeRotated,
+      label: buildDeliveryBadge({
+        runsOffBat,
+        extraType,
+        extraRuns,
+        overthrowRuns,
+        totalRuns: deliveryTotalRuns,
+        isWicket,
+        wicketType,
+      }),
+      isEdited: Boolean(input.isEdited),
+    });
+
+    strikerId = nextStrikerId;
+    nonStrikerId = nextNonStrikerId;
+    currentBowlerId = bowlerId;
+
+    if (isEndOfOver) {
+      lastCompletedOverBowlerId = bowlerId;
+      awaitingNewBowler = true;
+    } else if (!isRetiredEvent && !isPenaltyEvent) {
+      awaitingNewBowler = false;
+    }
+
+    // Check innings completion conditions
+    if (rules.targetRuns !== null && totalRuns >= rules.targetRuns) {
+      isCompleted = true;
+      completionReason = 'target_achieved';
+    } else if (wickets >= maxWickets) {
+      isCompleted = true;
+      completionReason = 'all_out';
+    } else if (legalBalls >= maxLegalBalls) {
+      isCompleted = true;
+      completionReason = 'overs_completed';
+    }
+  }
+
+  if (options?.declared && !isCompleted) {
+    isCompleted = true;
+    completionReason = 'declared';
+  }
+
+  // Finalize derived batter & bowler rates and flags
+  for (const id of battingOrder) {
+    const b = batters[id];
+    b.strikeRate = b.ballsFaced > 0 ? round2((b.runs * 100) / b.ballsFaced) : 0;
+    b.isOnStrike = !isCompleted && strikerId === id;
+    b.isAtCrease = !b.isOut && !b.isRetiredHurt && (strikerId === id || nonStrikerId === id);
+  }
+
+  for (const id of bowlingOrder) {
+    const bw = bowlers[id];
+    bw.oversDisplay = formatOvers(bw.legalBalls);
+    bw.economy = bw.legalBalls > 0 ? round2((bw.runsConceded * 6) / bw.legalBalls) : 0;
+    bw.isCurrentBowler = !isCompleted && currentBowlerId === id;
+  }
+
+  const currentOverNumber = Math.floor(legalBalls / 6);
+  const ballsInCurrentOver = legalBalls % 6;
+  const currentRunRate = legalBalls > 0 ? round2((totalRuns * 6) / legalBalls) : 0;
+  const ballsRemaining = Math.max(0, maxLegalBalls - legalBalls);
+  const runsRequired =
+    rules.targetRuns !== null ? Math.max(0, rules.targetRuns - totalRuns) : null;
+  const requiredRunRate =
+    rules.targetRuns !== null && runsRequired !== null
+      ? runsRequired === 0
+        ? 0
+        : ballsRemaining > 0
+          ? round2((runsRequired * 6) / ballsRemaining)
+          : null
+      : null;
+
+  const currentOverDeliveries =
+    ballsInCurrentOver === 0 && awaitingNewBowler
+      ? []
+      : computedDeliveries.filter((d) => d.overNumber === currentOverNumber);
+
+  const lastSixDeliveries = computedDeliveries.slice(-6);
+
+  return {
+    totalRuns,
+    wickets,
+    legalBalls,
+    oversDisplay: formatOvers(legalBalls),
+    currentOverNumber,
+    ballsInCurrentOver,
+    currentRunRate,
+    targetRuns: rules.targetRuns,
+    runsRequired,
+    ballsRemaining,
+    requiredRunRate,
+    extrasTotal,
+    extrasWides,
+    extrasNoBalls,
+    extrasByes,
+    extrasLegByes,
+    extrasPenalty,
+    strikerId,
+    nonStrikerId,
+    currentBowlerId,
+    lastCompletedOverBowlerId,
+    awaitingNewBowler: !isCompleted && awaitingNewBowler,
+    isCompleted,
+    completionReason,
+    deliveries: computedDeliveries,
+    currentOverDeliveries,
+    lastSixDeliveries,
+    battingOrder,
+    bowlingOrder,
+    batters,
+    bowlers,
+  };
+}
+
+export function undoLastDelivery(
+  rules: InningsRules,
+  deliveries: DeliveryInput[]
+): { updatedDeliveries: DeliveryInput[]; state: ComputedInningsState } {
+  const active = deliveries
+    .filter((d) => !d.isUndone)
+    .slice()
+    .sort((a, b) => a.sequenceNo - b.sequenceNo);
+
+  if (active.length === 0) {
+    return {
+      updatedDeliveries: deliveries,
+      state: replayInnings(rules, deliveries),
+    };
+  }
+
+  const lastSeq = active[active.length - 1].sequenceNo;
+  const updatedDeliveries = deliveries.map((d) =>
+    d.sequenceNo === lastSeq && !d.isUndone ? { ...d, isUndone: true } : d
+  );
+
+  return {
+    updatedDeliveries,
+    state: replayInnings(rules, updatedDeliveries),
+  };
+}
+
+export function editDeliveryAndRecalculate(
+  rules: InningsRules,
+  deliveries: DeliveryInput[],
+  sequenceNo: number,
+  patch: Partial<DeliveryInput>
+): { updatedDeliveries: DeliveryInput[]; state: ComputedInningsState } {
+  const updatedDeliveries = deliveries.map((d) =>
+    d.sequenceNo === sequenceNo && !d.isUndone
+      ? { ...d, ...patch, isEdited: true }
+      : d
+  );
+
+  return {
+    updatedDeliveries,
+    state: replayInnings(rules, updatedDeliveries),
+  };
+}
+
+export interface MatchResultSummary {
+  winnerTeamId: string | null;
+  resultType: 'runs' | 'wickets' | 'tie';
+  resultMargin: number;
+  summaryText: string;
+}
+
+export function computeMatchResult(params: {
+  team1Id: string;
+  team1Name: string;
+  team1Runs: number;
+  team2Id: string;
+  team2Name: string;
+  team2Runs: number;
+  team2Wickets: number;
+  playersPerSide: number;
+}): MatchResultSummary {
+  const { team1Id, team1Name, team1Runs, team2Id, team2Name, team2Runs, team2Wickets, playersPerSide } =
+    params;
+  const maxWickets = Math.max(1, playersPerSide - 1);
+
+  if (team2Runs > team1Runs) {
+    const wicketsRemaining = Math.max(1, maxWickets - team2Wickets);
+    return {
+      winnerTeamId: team2Id,
+      resultType: 'wickets',
+      resultMargin: wicketsRemaining,
+      summaryText: `${team2Name} won by ${wicketsRemaining} wicket${wicketsRemaining === 1 ? '' : 's'}`,
+    };
+  }
+
+  if (team1Runs > team2Runs) {
+    const runMargin = team1Runs - team2Runs;
+    return {
+      winnerTeamId: team1Id,
+      resultType: 'runs',
+      resultMargin: runMargin,
+      summaryText: `${team1Name} won by ${runMargin} run${runMargin === 1 ? '' : 's'}`,
+    };
+  }
+
+  return {
+    winnerTeamId: null,
+    resultType: 'tie',
+    resultMargin: 0,
+    summaryText: 'Match tied',
+  };
+}
+
+export function computeNetRunRate(params: {
+  runsScored: number;
+  ballsFaced: number;
+  runsConceded: number;
+  ballsBowled: number;
+}): number {
+  const { runsScored, ballsFaced, runsConceded, ballsBowled } = params;
+  const forRate = ballsFaced > 0 ? (runsScored * 6) / ballsFaced : 0;
+  const againstRate = ballsBowled > 0 ? (runsConceded * 6) / ballsBowled : 0;
+  return Math.round((forRate - againstRate + Number.EPSILON) * 10000) / 10000;
+}

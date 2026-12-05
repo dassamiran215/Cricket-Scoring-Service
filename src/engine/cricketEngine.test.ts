@@ -1,0 +1,281 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import {
+  computeMatchResult,
+  computeNetRunRate,
+  editDeliveryAndRecalculate,
+  replayInnings,
+  undoLastDelivery,
+  type DeliveryInput,
+  type InningsRules,
+} from './cricketEngine.ts';
+
+const baseRules: InningsRules = {
+  totalOvers: 5,
+  maxOversPerBowler: 2,
+  playersPerSide: 11,
+  wideRuns: 1,
+  noBallRuns: 1,
+  targetRuns: null,
+  openingStrikerId: 'p1',
+  openingNonStrikerId: 'p2',
+  openingBowlerId: 'b1',
+};
+
+function ball(
+  seq: number,
+  overrides: Partial<DeliveryInput> = {}
+): DeliveryInput {
+  return {
+    clientDeliveryId: `cid-${seq}`,
+    sequenceNo: seq,
+    bowlerId: 'b1',
+    runsOffBat: 0,
+    extraType: 'none',
+    extraRuns: 0,
+    ...overrides,
+  };
+}
+
+test('normal deliveries and strike rotation (0, 1, 2, 3, 4, 6)', () => {
+  const deliveries: DeliveryInput[] = [
+    ball(1, { runsOffBat: 1 }), // p1 -> 1, strike -> p2
+    ball(2, { runsOffBat: 4 }), // p2 -> 4, strike stays p2
+    ball(3, { runsOffBat: 3 }), // p2 -> 7, strike -> p1
+    ball(4, { runsOffBat: 6 }), // p1 -> 7, strike stays p1
+    ball(5, { runsOffBat: 2 }), // p1 -> 9, strike stays p1
+    ball(6, { runsOffBat: 0 }), // p1 -> 9, over ends -> strike rotates to p2!
+  ];
+
+  const state = replayInnings(baseRules, deliveries);
+  assert.equal(state.totalRuns, 16);
+  assert.equal(state.wickets, 0);
+  assert.equal(state.legalBalls, 6);
+  assert.equal(state.oversDisplay, '1.0');
+  assert.equal(state.batters['p1'].runs, 9);
+  assert.equal(state.batters['p1'].ballsFaced, 4);
+  assert.equal(state.batters['p1'].sixes, 1);
+  assert.equal(state.batters['p2'].runs, 7);
+  assert.equal(state.batters['p2'].ballsFaced, 2);
+  assert.equal(state.batters['p2'].fours, 1);
+  assert.equal(state.strikerId, 'p2');
+  assert.equal(state.nonStrikerId, 'p1');
+  assert.equal(state.awaitingNewBowler, true);
+  assert.equal(state.bowlers['b1'].oversDisplay, '1.0');
+  assert.equal(state.bowlers['b1'].runsConceded, 16);
+  assert.equal(state.bowlers['b1'].maidens, 0);
+});
+
+test('wides, no-balls, byes, leg-byes, and maiden preservation on byes', () => {
+  const deliveries: DeliveryInput[] = [
+    // Over 1 by b1: only byes/leg-byes scored -> should STILL be a maiden for b1!
+    ball(1, { extraType: 'bye', extraRuns: 1 }), // strike -> p2
+    ball(2, { extraType: 'leg_bye', extraRuns: 2 }), // strike stays p2
+    ball(3, { extraType: 'none', runsOffBat: 0 }),
+    ball(4, { extraType: 'none', runsOffBat: 0 }),
+    ball(5, { extraType: 'none', runsOffBat: 0 }),
+    ball(6, { extraType: 'none', runsOffBat: 0 }), // end of over 1 -> strike -> p1
+    // Over 2 by b2: wide + 1 run, no-ball + 4 off bat
+    ball(7, { bowlerId: 'b2', extraType: 'wide', extraRuns: 1 }), // 2 wides, crossed -> p2
+    ball(8, { bowlerId: 'b2', extraType: 'no_ball', runsOffBat: 4 }), // 1 NB + 4 bat = 5 runs, p2 faces ball
+  ];
+
+  const state = replayInnings(baseRules, deliveries);
+  assert.equal(state.totalRuns, 10);
+  assert.equal(state.legalBalls, 6);
+  assert.equal(state.oversDisplay, '1.0');
+  assert.equal(state.extrasTotal, 6); // 1B + 2Lb + 2Wd + 1Nb
+  assert.equal(state.extrasByes, 1);
+  assert.equal(state.extrasLegByes, 2);
+  assert.equal(state.extrasWides, 2);
+  assert.equal(state.extrasNoBalls, 1);
+
+  assert.equal(state.bowlers['b1'].maidens, 1);
+  assert.equal(state.bowlers['b1'].runsConceded, 0);
+
+  assert.equal(state.bowlers['b2'].legalBalls, 0);
+  assert.equal(state.bowlers['b2'].wides, 1);
+  assert.equal(state.bowlers['b2'].noBalls, 1);
+  assert.equal(state.bowlers['b2'].runsConceded, 7); // 2Wd + 1Nb + 4 bat
+
+  // p2 faced ball 2 (Lb), ball 3-6 (0s), and ball 8 (Nb + 4) -> 6 balls faced, 4 runs
+  assert.equal(state.batters['p2'].runs, 4);
+  assert.equal(state.batters['p2'].ballsFaced, 6);
+  assert.equal(state.batters['p2'].fours, 1);
+});
+
+test('wickets: bowled, stumped off wide, and run-out with runs completed', () => {
+  const deliveries: DeliveryInput[] = [
+    // Ball 1: p1 bowled by b1, p3 comes in at striker end
+    ball(1, {
+      isWicket: true,
+      wicketType: 'bowled',
+      dismissedPlayerId: 'p1',
+      newBatsmanId: 'p3',
+    }),
+    // Wide + stumped: legal balls stay at 1, b1 gets wicket, p4 enters
+    ball(2, {
+      extraType: 'wide',
+      extraRuns: 0,
+      isWicket: true,
+      wicketType: 'stumped',
+      dismissedPlayerId: 'p3',
+      fielderId: 'wk1',
+      newBatsmanId: 'p4',
+    }),
+    // Ball 2 (legal): p4 hits 1 and p2 is run out at striker's end going for 2nd!
+    // Since 1 run completed, p4 crossed to non-striker end and p2 crossed to striker end.
+    // p2 is dismissed -> new batsman p5 enters at striker end!
+    ball(3, {
+      runsOffBat: 1,
+      isWicket: true,
+      wicketType: 'run_out',
+      dismissedPlayerId: 'p2',
+      fielderId: 'f1',
+      newBatsmanId: 'p5',
+    }),
+  ];
+
+  const state = replayInnings(baseRules, deliveries);
+  assert.equal(state.wickets, 3);
+  assert.equal(state.legalBalls, 2);
+  assert.equal(state.totalRuns, 2); // 1 wide + 1 run off bat
+  assert.equal(state.bowlers['b1'].wickets, 2); // bowled + stumped, NOT run_out
+  assert.equal(state.batters['p4'].runs, 1);
+  assert.equal(state.strikerId, 'p5');
+  assert.equal(state.nonStrikerId, 'p4');
+});
+
+test('retired hurt does not count as wicket and retired out counts as wicket', () => {
+  const deliveries: DeliveryInput[] = [
+    ball(1, { runsOffBat: 2 }),
+    ball(2, {
+      isWicket: true,
+      wicketType: 'retired_hurt',
+      dismissedPlayerId: 'p1',
+      newBatsmanId: 'p3',
+    }),
+    ball(3, {
+      isWicket: true,
+      wicketType: 'retired_out',
+      dismissedPlayerId: 'p3',
+      newBatsmanId: 'p4',
+    }),
+  ];
+
+  const state = replayInnings(baseRules, deliveries);
+  assert.equal(state.wickets, 1); // only retired_out counts
+  assert.equal(state.legalBalls, 1); // retirements do not consume legal balls
+  assert.equal(state.batters['p1'].isRetiredHurt, true);
+  assert.equal(state.batters['p1'].isOut, false);
+  assert.equal(state.batters['p3'].isOut, true);
+  assert.equal(state.strikerId, 'p4');
+});
+
+test('undo last delivery and edit previous delivery recalculate entire scorecard accurately', () => {
+  const initial: DeliveryInput[] = [
+    ball(1, { runsOffBat: 1 }),
+    ball(2, { runsOffBat: 4 }),
+    ball(3, { runsOffBat: 6 }),
+  ];
+
+  // Edit ball 2 from 4 to 0 -> strike & totals recalculate
+  const { updatedDeliveries, state: editedState } = editDeliveryAndRecalculate(
+    baseRules,
+    initial,
+    2,
+    { runsOffBat: 0 }
+  );
+  assert.equal(editedState.totalRuns, 7);
+  assert.equal(editedState.batters['p2'].runs, 6);
+  assert.equal(editedState.batters['p2'].fours, 0);
+  assert.equal(editedState.deliveries[1].isEdited, true);
+
+  // Undo ball 3
+  const { state: undoneState } = undoLastDelivery(baseRules, updatedDeliveries);
+  assert.equal(undoneState.totalRuns, 1);
+  assert.equal(undoneState.legalBalls, 2);
+  assert.equal(undoneState.batters['p2'].sixes, 0);
+});
+
+test('innings completion: target chased mid-over, all out, and overs completed', () => {
+  // 1. Target achieved in 2nd innings
+  const chaseRules: InningsRules = {
+    ...baseRules,
+    totalOvers: 2,
+    targetRuns: 10,
+  };
+  const chaseState = replayInnings(chaseRules, [
+    ball(1, { runsOffBat: 6 }),
+    ball(2, { runsOffBat: 4 }),
+  ]);
+  assert.equal(chaseState.isCompleted, true);
+  assert.equal(chaseState.completionReason, 'target_achieved');
+  assert.equal(chaseState.runsRequired, 0);
+
+  // 2. All out (3 players per side -> 2 wickets max)
+  const smallSideRules: InningsRules = { ...baseRules, playersPerSide: 3 };
+  const allOutState = replayInnings(smallSideRules, [
+    ball(1, { isWicket: true, wicketType: 'bowled', dismissedPlayerId: 'p1', newBatsmanId: 'p3' }),
+    ball(2, { isWicket: true, wicketType: 'lbw', dismissedPlayerId: 'p3' }),
+  ]);
+  assert.equal(allOutState.isCompleted, true);
+  assert.equal(allOutState.completionReason, 'all_out');
+
+  // 3. Overs completed (1 over match)
+  const oneOverRules: InningsRules = { ...baseRules, totalOvers: 1 };
+  const overEndState = replayInnings(oneOverRules, [
+    ball(1), ball(2), ball(3), ball(4), ball(5), ball(6),
+  ]);
+  assert.equal(overEndState.isCompleted, true);
+  assert.equal(overEndState.completionReason, 'overs_completed');
+  assert.equal(overEndState.awaitingNewBowler, false);
+});
+
+test('duplicate delivery prevention and consecutive bowler enforcement', () => {
+  assert.throws(
+    () =>
+      replayInnings(baseRules, [
+        ball(1, { clientDeliveryId: 'same-id' }),
+        ball(2, { clientDeliveryId: 'same-id' }),
+      ]),
+    /Duplicate delivery/
+  );
+
+  assert.throws(
+    () =>
+      replayInnings(baseRules, [
+        ball(1, { bowlerId: 'b1' }),
+        ball(2, { bowlerId: 'b1' }),
+        ball(3, { bowlerId: 'b1' }),
+        ball(4, { bowlerId: 'b1' }),
+        ball(5, { bowlerId: 'b1' }),
+        ball(6, { bowlerId: 'b1' }),
+        ball(7, { bowlerId: 'b1' }), // consecutive over!
+      ]),
+    /cannot bowl consecutive overs/
+  );
+});
+
+test('match result summary and Net Run Rate calculation', () => {
+  const winByWickets = computeMatchResult({
+    team1Id: 't1',
+    team1Name: 'Royal Strikers',
+    team1Runs: 105,
+    team2Id: 't2',
+    team2Name: 'Village XI',
+    team2Runs: 108,
+    team2Wickets: 3,
+    playersPerSide: 11,
+  });
+  assert.equal(winByWickets.winnerTeamId, 't2');
+  assert.equal(winByWickets.summaryText, 'Village XI won by 7 wickets');
+
+  const nrr = computeNetRunRate({
+    runsScored: 120,
+    ballsFaced: 60,
+    runsConceded: 90,
+    ballsBowled: 60,
+  });
+  assert.equal(nrr, 3);
+});

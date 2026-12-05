@@ -1,0 +1,267 @@
+import { getSupabaseClient } from '../lib/supabase';
+import type {
+  Match,
+  MatchFormat,
+  MatchInnings,
+  MatchStage,
+  Team,
+} from '../types/database';
+
+function requireClient() {
+  const client = getSupabaseClient();
+  if (!client) throw new Error('Supabase is not connected.');
+  return client;
+}
+
+export interface MatchWithTeams extends Match {
+  team_a: Team;
+  team_b: Team;
+  innings?: MatchInnings[];
+}
+
+export async function listMatchesByTournament(
+  tournamentId: string
+): Promise<MatchWithTeams[]> {
+  const client = requireClient();
+  const { data, error } = await client
+    .from('matches')
+    .select(
+      '*, team_a:teams!matches_team_a_id_fkey(*), team_b:teams!matches_team_b_id_fkey(*), innings:match_innings(*)'
+    )
+    .eq('tournament_id', tournamentId)
+    .order('match_number', { ascending: true })
+    .order('created_at', { ascending: true });
+
+  if (error) throw error;
+  return (data ?? []) as MatchWithTeams[];
+}
+
+export interface CreateMatchFixtureInput {
+  tournamentId: string;
+  matchNumber: number;
+  stage: MatchStage;
+  venue: string;
+  scheduledAt?: string;
+  matchFormat: MatchFormat;
+  oversPerInnings: number;
+  maxOversPerBowler: number;
+  playersPerSide: number;
+  teamAId: string;
+  teamBId: string;
+  scorerId?: string | null;
+}
+
+export async function createMatchFixture(input: CreateMatchFixtureInput): Promise<Match> {
+  const client = requireClient();
+  if (input.teamAId === input.teamBId) {
+    throw new Error('Team A and Team B must be different teams.');
+  }
+
+  const {
+    data: { user },
+  } = await client.auth.getUser();
+
+  const { data, error } = await client
+    .from('matches')
+    .insert({
+      tournament_id: input.tournamentId,
+      match_number: input.matchNumber,
+      stage: input.stage,
+      venue: input.venue.trim(),
+      scheduled_at: input.scheduledAt ? new Date(input.scheduledAt).toISOString() : null,
+      match_format: input.matchFormat,
+      overs_per_innings: input.oversPerInnings,
+      max_overs_per_bowler: input.maxOversPerBowler,
+      players_per_side: input.playersPerSide,
+      team_a_id: input.teamAId,
+      team_b_id: input.teamBId,
+      scorer_id: input.scorerId ?? user?.id ?? null,
+      status: 'scheduled',
+      created_by: user?.id ?? null,
+    })
+    .select()
+    .single();
+
+  if (error) throw error;
+  return data as Match;
+}
+
+export async function deleteMatchFixture(matchId: string): Promise<void> {
+  const client = requireClient();
+  const { error } = await client.from('matches').delete().eq('id', matchId);
+  if (error) throw error;
+}
+
+export interface StartMatchSetupInput {
+  match: Match;
+  oversPerInnings: number;
+  maxOversPerBowler: number;
+  playersPerSide: number;
+  teamAPlayingXI: string[];
+  teamBPlayingXI: string[];
+  tossWinnerTeamId: string;
+  tossDecision: 'bat' | 'bowl';
+  openingStrikerId: string;
+  openingNonStrikerId: string;
+  openingBowlerId: string;
+}
+
+export async function saveMatchSetupAndStart(
+  input: StartMatchSetupInput
+): Promise<{ match: Match; innings: MatchInnings }> {
+  const client = requireClient();
+  const { match } = input;
+
+  if (input.teamAPlayingXI.length < 2 || input.teamAPlayingXI.length > input.playersPerSide) {
+    throw new Error(`Team A Playing XI must have between 2 and ${input.playersPerSide} players.`);
+  }
+  if (input.teamBPlayingXI.length < 2 || input.teamBPlayingXI.length > input.playersPerSide) {
+    throw new Error(`Team B Playing XI must have between 2 and ${input.playersPerSide} players.`);
+  }
+
+  const battingFirstTeamId =
+    input.tossDecision === 'bat'
+      ? input.tossWinnerTeamId
+      : input.tossWinnerTeamId === match.team_a_id
+        ? match.team_b_id
+        : match.team_a_id;
+
+  const bowlingFirstTeamId =
+    battingFirstTeamId === match.team_a_id ? match.team_b_id : match.team_a_id;
+
+  const battingXI =
+    battingFirstTeamId === match.team_a_id ? input.teamAPlayingXI : input.teamBPlayingXI;
+  const bowlingXI =
+    bowlingFirstTeamId === match.team_a_id ? input.teamAPlayingXI : input.teamBPlayingXI;
+
+  if (
+    !battingXI.includes(input.openingStrikerId) ||
+    !battingXI.includes(input.openingNonStrikerId)
+  ) {
+    throw new Error('Opening batters must belong to the batting team Playing XI.');
+  }
+  if (input.openingStrikerId === input.openingNonStrikerId) {
+    throw new Error('Opening striker and non-striker must be different players.');
+  }
+  if (!bowlingXI.includes(input.openingBowlerId)) {
+    throw new Error('Opening bowler must belong to the bowling team Playing XI.');
+  }
+
+  // 1. Update match metadata and start match
+  const { data: updatedMatch, error: matchErr } = await client
+    .from('matches')
+    .update({
+      overs_per_innings: input.oversPerInnings,
+      max_overs_per_bowler: input.maxOversPerBowler,
+      players_per_side: input.playersPerSide,
+      team_a_playing_xi: input.teamAPlayingXI,
+      team_b_playing_xi: input.teamBPlayingXI,
+      toss_winner_team_id: input.tossWinnerTeamId,
+      toss_decision: input.tossDecision,
+      batting_first_team_id: battingFirstTeamId,
+      current_innings_number: 1,
+      status: 'live',
+      started_at: new Date().toISOString(),
+    })
+    .eq('id', match.id)
+    .select()
+    .single();
+
+  if (matchErr) throw matchErr;
+
+  // 2. Create or reset Innings 1
+  const { data: innings, error: innErr } = await client
+    .from('match_innings')
+    .upsert(
+      {
+        tournament_id: match.tournament_id,
+        match_id: match.id,
+        innings_number: 1,
+        batting_team_id: battingFirstTeamId,
+        bowling_team_id: bowlingFirstTeamId,
+        total_runs: 0,
+        wickets: 0,
+        legal_balls: 0,
+        extras_total: 0,
+        extras_wides: 0,
+        extras_no_balls: 0,
+        extras_byes: 0,
+        extras_leg_byes: 0,
+        extras_penalty: 0,
+        target_runs: null,
+        striker_id: input.openingStrikerId,
+        non_striker_id: input.openingNonStrikerId,
+        current_bowler_id: input.openingBowlerId,
+        is_completed: false,
+        completion_reason: '',
+      },
+      { onConflict: 'match_id,innings_number' }
+    )
+    .select()
+    .single();
+
+  if (innErr) throw innErr;
+
+  // 3. Seed opening batting & bowling scorecard rows
+  const typedInnings = innings as MatchInnings;
+
+  const { error: batErr } = await client.from('batting_scorecards').upsert(
+    [
+      {
+        tournament_id: match.tournament_id,
+        match_id: match.id,
+        innings_id: typedInnings.id,
+        player_id: input.openingStrikerId,
+        batting_position: 1,
+        is_on_strike: true,
+        is_at_crease: true,
+        dismissal_text: 'not out',
+      },
+      {
+        tournament_id: match.tournament_id,
+        match_id: match.id,
+        innings_id: typedInnings.id,
+        player_id: input.openingNonStrikerId,
+        batting_position: 2,
+        is_on_strike: false,
+        is_at_crease: true,
+        dismissal_text: 'not out',
+      },
+    ],
+    { onConflict: 'innings_id,player_id' }
+  );
+  if (batErr) throw batErr;
+
+  const { error: bowlErr } = await client.from('bowling_scorecards').upsert(
+    {
+      tournament_id: match.tournament_id,
+      match_id: match.id,
+      innings_id: typedInnings.id,
+      player_id: input.openingBowlerId,
+      bowling_order: 1,
+      is_current_bowler: true,
+    },
+    { onConflict: 'innings_id,player_id' }
+  );
+  if (bowlErr) throw bowlErr;
+
+  // 4. Mark tournament live if it was upcoming & record broadcast events
+  await client
+    .from('tournaments')
+    .update({ status: 'live' })
+    .eq('id', match.tournament_id)
+    .eq('status', 'upcoming');
+
+  await client.from('match_events').insert([
+    {
+      tournament_id: match.tournament_id,
+      match_id: match.id,
+      innings_id: typedInnings.id,
+      event_type: 'match_start',
+      title: 'Match Started',
+      subtitle: '1st Innings Underway',
+    },
+  ]);
+
+  return { match: updatedMatch as Match, innings: typedInnings };
+}

@@ -1,0 +1,174 @@
+import { getSupabaseClient, isSupabaseConfigured } from '../lib/supabase';
+import type { Profile, UserRole } from '../types/database';
+
+export interface SchemaVerificationResult {
+  configured: boolean;
+  connected: boolean;
+  missingTables: string[];
+  verifiedTables: string[];
+  errorMessage?: string;
+}
+
+const REQUIRED_TABLES = [
+  'profiles',
+  'tournaments',
+  'teams',
+  'players',
+  'tournament_teams',
+  'matches',
+  'match_innings',
+  'match_deliveries',
+  'batting_scorecards',
+  'bowling_scorecards',
+  'tournament_points',
+  'match_events',
+] as const;
+
+export async function verifySchemaReadiness(): Promise<SchemaVerificationResult> {
+  const client = getSupabaseClient();
+  if (!isSupabaseConfigured || !client) {
+    return {
+      configured: false,
+      connected: false,
+      missingTables: [...REQUIRED_TABLES],
+      verifiedTables: [],
+      errorMessage: 'VITE_SUPABASE_URL and VITE_SUPABASE_ANON_KEY are not configured yet.',
+    };
+  }
+
+  const verifiedTables: string[] = [];
+  const missingTables: string[] = [];
+
+  try {
+    for (const table of REQUIRED_TABLES) {
+      const { error } = await client
+        .from(table)
+        .select('id', { count: 'exact', head: true })
+        .limit(1);
+
+      // PGRST205 / 42P01 indicates missing table in schema cache or Postgres.
+      if (error && (error.code === 'PGRST205' || error.code === '42P01')) {
+        missingTables.push(table);
+      } else if (error && error.message?.toLowerCase().includes('fetch')) {
+        return {
+          configured: true,
+          connected: false,
+          missingTables: [...REQUIRED_TABLES],
+          verifiedTables: [],
+          errorMessage: error.message,
+        };
+      } else {
+        verifiedTables.push(table);
+      }
+    }
+
+    return {
+      configured: true,
+      connected: true,
+      missingTables,
+      verifiedTables,
+    };
+  } catch (err) {
+    return {
+      configured: true,
+      connected: false,
+      missingTables: [...REQUIRED_TABLES],
+      verifiedTables: [],
+      errorMessage: err instanceof Error ? err.message : 'Unable to reach Supabase project.',
+    };
+  }
+}
+
+export async function signInWithEmail(email: string, password: string) {
+  const client = getSupabaseClient();
+  if (!client) throw new Error('Supabase is not configured.');
+  const { data, error } = await client.auth.signInWithPassword({ email: email.trim(), password });
+  if (error) throw error;
+  return data;
+}
+
+export async function signUpWithEmail(email: string, password: string, fullName: string) {
+  const client = getSupabaseClient();
+  if (!client) throw new Error('Supabase is not configured.');
+  const { data, error } = await client.auth.signUp({
+    email: email.trim(),
+    password,
+    options: {
+      data: {
+        full_name: fullName.trim(),
+      },
+    },
+  });
+  if (error) throw error;
+  return data;
+}
+
+export async function signOutUser() {
+  const client = getSupabaseClient();
+  if (!client) return;
+  const { error } = await client.auth.signOut();
+  if (error) throw error;
+}
+
+export async function fetchCurrentProfile(): Promise<Profile | null> {
+  const client = getSupabaseClient();
+  if (!client) return null;
+
+  const {
+    data: { user },
+  } = await client.auth.getUser();
+  if (!user) return null;
+
+  const { data, error } = await client
+    .from('profiles')
+    .select('*')
+    .eq('id', user.id)
+    .maybeSingle();
+
+  if (error) throw error;
+  return (data as Profile | null) ?? null;
+}
+
+export async function checkHasAnyAdmin(): Promise<boolean> {
+  const client = getSupabaseClient();
+  if (!client) return false;
+
+  const { data, error } = await client.rpc('has_any_admin');
+  if (error) throw error;
+  return Boolean(data);
+}
+
+export async function bootstrapFirstAdmin(): Promise<Profile> {
+  const client = getSupabaseClient();
+  if (!client) throw new Error('Supabase is not configured.');
+
+  const { data, error } = await client.rpc('bootstrap_first_admin');
+  if (error) throw error;
+  return data as Profile;
+}
+
+export async function listProfiles(): Promise<Profile[]> {
+  const client = getSupabaseClient();
+  if (!client) throw new Error('Supabase is not configured.');
+
+  const { data, error } = await client
+    .from('profiles')
+    .select('*')
+    .order('created_at', { ascending: true });
+
+  if (error) throw error;
+  return (data ?? []) as Profile[];
+}
+
+export async function setUserRole(targetUserId: string, newRole: UserRole): Promise<Profile> {
+  const client = getSupabaseClient();
+  if (!client) throw new Error('Supabase is not configured.');
+
+  const { data, error } = await client.rpc('set_user_role', {
+    target_user_id: targetUserId,
+    new_role: newRole,
+  });
+
+  if (error) throw error;
+  return data as Profile;
+}

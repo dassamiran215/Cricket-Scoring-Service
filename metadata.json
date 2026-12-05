@@ -1,0 +1,6 @@
+{
+  "name": "CricPulse — Cricket Scoring & OBS Broadcast",
+  "description": "Mobile-first cricket tournament management, ball-by-ball live scoring, and real-time OBS Studio broadcast overlay platform.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

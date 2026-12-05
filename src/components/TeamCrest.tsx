@@ -1,0 +1,47 @@
+import { useState } from 'react';
+
+interface TeamCrestProps {
+  name: string;
+  shortCode: string;
+  logoUrl?: string;
+  primaryColor?: string;
+  size?: 'sm' | 'md' | 'lg';
+}
+
+const SIZE_CLASSES = {
+  sm: 'h-8 w-8 text-[11px]',
+  md: 'h-10 w-10 text-xs',
+  lg: 'h-12 w-12 text-sm',
+};
+
+export function TeamCrest({
+  name,
+  shortCode,
+  logoUrl,
+  primaryColor = '#84cc16',
+  size = 'md',
+}: TeamCrestProps) {
+  const [imgFailed, setImgFailed] = useState(false);
+
+  if (logoUrl && !imgFailed) {
+    return (
+      <img
+        src={logoUrl}
+        alt={`${name} crest`}
+        referrerPolicy="no-referrer"
+        onError={() => setImgFailed(true)}
+        className={`${SIZE_CLASSES[size]} shrink-0 rounded-lg border border-slate-700/80 bg-slate-900 object-cover`}
+      />
+    );
+  }
+
+  return (
+    <div
+      className={`${SIZE_CLASSES[size]} flex shrink-0 items-center justify-center rounded-lg border border-slate-700/80 bg-slate-900 font-display font-bold tracking-tight text-white`}
+      style={{ boxShadow: `inset 0 0 0 1px ${primaryColor}33` }}
+      aria-label={`${name} crest`}
+    >
+      <span style={{ color: primaryColor }}>{shortCode.slice(0, 4)}</span>
+    </div>
+  );
+}
