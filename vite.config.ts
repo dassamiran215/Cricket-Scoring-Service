@@ -7,7 +7,12 @@ import {defineConfig, loadEnv} from 'vite';
 export default defineConfig(({mode}) => {
   const env = loadEnv(mode, process.cwd(), '');
 
-  const rawBase = (process.env.VITE_BASE_PATH || env.VITE_BASE_PATH || '').trim();
+  const ghRepoName = process.env.GITHUB_REPOSITORY?.split('/')[1];
+  const rawBase = (
+    process.env.VITE_BASE_PATH ||
+    env.VITE_BASE_PATH ||
+    (process.env.GITHUB_ACTIONS && ghRepoName ? `/${ghRepoName}` : '')
+  ).trim();
   const base = rawBase
     ? rawBase.endsWith('/')
       ? rawBase
