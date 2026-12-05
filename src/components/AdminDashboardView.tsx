@@ -236,7 +236,7 @@ export function AdminDashboardView({
   if (!schemaReady) {
     return (
       <div className="mx-auto max-w-6xl rounded-xl border border-slate-800 bg-[#0d1422] p-6 text-sm text-slate-300">
-        Connect your Supabase database on the Access tab to create tournaments and match fixtures.
+        Database connection is not available yet. Verify your Supabase environment secrets.
       </div>
     );
   }

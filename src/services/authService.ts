@@ -79,23 +79,51 @@ export async function verifySchemaReadiness(): Promise<SchemaVerificationResult>
   }
 }
 
-export async function signInWithEmail(email: string, password: string) {
+export function normalizeLoginIdentifier(raw: string): string {
+  const cleaned = raw.trim().toLowerCase();
+  if (!cleaned) {
+    throw new Error('Please enter a User ID or email.');
+  }
+  if (cleaned.includes('@')) {
+    return cleaned;
+  }
+  if (!/^[a-z0-9._-]{3,32}$/.test(cleaned)) {
+    throw new Error(
+      'User ID must be 3–32 characters using letters, numbers, dots, dashes, or underscores.'
+    );
+  }
+  return `${cleaned}@cricpulse.local`;
+}
+
+export function displayUserIdentifier(email: string): string {
+  if (email.endsWith('@cricpulse.local')) {
+    return email.slice(0, -'@cricpulse.local'.length);
+  }
+  return email;
+}
+
+export async function signInWithEmail(idOrEmail: string, password: string) {
   const client = getSupabaseClient();
   if (!client) throw new Error('Supabase is not configured.');
-  const { data, error } = await client.auth.signInWithPassword({ email: email.trim(), password });
+  const normalizedEmail = normalizeLoginIdentifier(idOrEmail);
+  const { data, error } = await client.auth.signInWithPassword({
+    email: normalizedEmail,
+    password,
+  });
   if (error) throw error;
   return data;
 }
 
-export async function signUpWithEmail(email: string, password: string, fullName: string) {
+export async function signUpWithEmail(idOrEmail: string, password: string, fullName: string) {
   const client = getSupabaseClient();
   if (!client) throw new Error('Supabase is not configured.');
+  const normalizedEmail = normalizeLoginIdentifier(idOrEmail);
   const { data, error } = await client.auth.signUp({
-    email: email.trim(),
+    email: normalizedEmail,
     password,
     options: {
       data: {
-        full_name: fullName.trim(),
+        full_name: fullName.trim() || displayUserIdentifier(normalizedEmail),
       },
     },
   });

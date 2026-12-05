@@ -167,7 +167,7 @@ export function TeamsManagerView({ profile, schemaReady }: TeamsManagerViewProps
   if (!schemaReady) {
     return (
       <div className="mx-auto max-w-6xl rounded-xl border border-slate-800 bg-[#0d1422] p-6 text-sm text-slate-300">
-        Connect your Supabase database on the Access tab to manage club teams and player squads.
+        Database connection is not available yet. Verify your Supabase environment secrets.
       </div>
     );
   }

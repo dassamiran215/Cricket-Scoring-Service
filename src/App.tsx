@@ -21,7 +21,7 @@ import type { Profile, Tournament } from './types/database';
 export default function App() {
   const [route, setRoute] = useState<AppRoute>('matches');
   const [schemaStatus, setSchemaStatus] = useState<SchemaVerificationResult | null>(null);
-  const [checkingSchema, setCheckingSchema] = useState(false);
+  const [loadingInit, setLoadingInit] = useState(true);
 
   const [profile, setProfile] = useState<Profile | null>(null);
   const [hasAdmin, setHasAdmin] = useState<boolean | null>(null);
@@ -30,7 +30,6 @@ export default function App() {
   const [selectedTournamentId, setSelectedTournamentId] = useState<string | null>(null);
   const [setupMatch, setSetupMatch] = useState<MatchWithTeams | null>(null);
 
-  // Matches overview state
   const [tournaments, setTournaments] = useState<Tournament[]>([]);
   const [overviewMatches, setOverviewMatches] = useState<MatchWithTeams[]>([]);
 
@@ -41,7 +40,6 @@ export default function App() {
   );
 
   const loadSessionAndSchema = useCallback(async () => {
-    setCheckingSchema(true);
     try {
       const readiness = await verifySchemaReadiness();
       setSchemaStatus(readiness);
@@ -72,7 +70,7 @@ export default function App() {
         setTournaments([]);
       }
     } finally {
-      setCheckingSchema(false);
+      setLoadingInit(false);
     }
   }, [selectedTournamentId]);
 
@@ -130,7 +128,6 @@ export default function App() {
         ) : route === 'account' ? (
           <ConnectionAndAuthView
             schemaStatus={schemaStatus}
-            checkingSchema={checkingSchema}
             profile={profile}
             hasAdmin={hasAdmin}
             allProfiles={allProfiles}
@@ -172,24 +169,15 @@ export default function App() {
               )}
             </div>
 
-            {!schemaReady ? (
-              <div className="flex flex-col items-start justify-between gap-4 rounded-xl border border-slate-800 bg-[#0d1422] p-6 sm:flex-row sm:items-center">
-                <div>
-                  <h2 className="font-display text-base font-bold text-white">
-                    Connect Your Supabase Project
-                  </h2>
-                  <p className="mt-1 text-sm text-slate-400">
-                    You have run the SQL migrations. Enter your Supabase Project URL and anon public
-                    key in the Access tab to start creating tournaments and matches.
-                  </p>
-                </div>
-                <button
-                  type="button"
-                  onClick={() => setRoute('account')}
-                  className="min-h-[42px] shrink-0 rounded-lg bg-lime-400 px-5 py-2 text-xs font-bold text-slate-950 transition hover:bg-lime-300"
-                >
-                  Connect Supabase
-                </button>
+            {loadingInit ? (
+              <div className="h-44 animate-pulse rounded-xl border border-slate-800 bg-[#0d1422]" />
+            ) : !schemaReady ? (
+              <div className="rounded-xl border border-amber-500/30 bg-[#0d1422] p-6 text-sm text-slate-300">
+                <p className="font-semibold text-white">Database connection pending</p>
+                <p className="mt-1 text-xs text-slate-400">
+                  {schemaStatus?.errorMessage ||
+                    'Verify your Supabase environment secrets are configured.'}
+                </p>
               </div>
             ) : overviewMatches.length === 0 ? (
               <div className="rounded-xl border border-slate-800 bg-[#0d1422] p-10 text-center">
@@ -200,10 +188,10 @@ export default function App() {
                 </p>
                 <button
                   type="button"
-                  onClick={() => setRoute('tournaments')}
+                  onClick={() => setRoute(profile ? 'tournaments' : 'account')}
                   className="mt-4 min-h-[42px] rounded-lg bg-lime-400 px-5 py-2 text-xs font-bold text-slate-950 transition hover:bg-lime-300"
                 >
-                  Open Tournament Admin
+                  {profile ? 'Open Tournament Admin' : 'Sign In to Manage'}
                 </button>
               </div>
             ) : (
