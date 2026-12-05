@@ -377,8 +377,9 @@ export async function recordDeliveryInDb(params: {
   const computed = state.deliveries[state.deliveries.length - 1];
 
   const {
-    data: { user },
-  } = await client.auth.getUser();
+    data: { session },
+  } = await client.auth.getSession();
+  const user = session?.user ?? null;
 
   const { error: insertErr } = await client.from('match_deliveries').upsert(
     {

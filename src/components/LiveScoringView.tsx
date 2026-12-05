@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   ArrowLeft,
   ArrowLeftRight,
@@ -7,7 +7,6 @@ import {
   Flag,
   RefreshCw,
   RotateCcw,
-  WifiOff,
 } from 'lucide-react';
 import {
   computeMatchResult,
@@ -41,43 +40,52 @@ interface LiveScoringViewProps {
   onExit: () => void;
 }
 
-type SyncState = 'synced' | 'syncing' | 'offline';
+type SyncState = 'online' | 'saving';
 
-function getQueueKey(inningsId: string): string {
-  return `cricpulse_queue_${inningsId}`;
-}
-
-function readPendingQueue(inningsId: string): DeliveryInput[] {
-  try {
-    const raw = window.localStorage.getItem(getQueueKey(inningsId));
-    return raw ? (JSON.parse(raw) as DeliveryInput[]) : [];
-  } catch {
-    return [];
+function formatErrorMessage(err: unknown, fallback: string): string {
+  if (err instanceof Error && err.message) {
+    return err.message;
   }
+  if (err && typeof err === 'object') {
+    const obj = err as { message?: unknown; details?: unknown; hint?: unknown };
+    const parts = [obj.message, obj.details, obj.hint]
+      .filter((v): v is string => typeof v === 'string' && v.trim().length > 0);
+    if (parts.length > 0) {
+      return parts.join(' — ');
+    }
+  }
+  return fallback;
 }
 
-function writePendingQueue(inningsId: string, queue: DeliveryInput[]): void {
+function clearLegacyOfflineQueue(inningsId?: string): void {
   try {
-    if (queue.length === 0) {
-      window.localStorage.removeItem(getQueueKey(inningsId));
-    } else {
-      window.localStorage.setItem(getQueueKey(inningsId), JSON.stringify(queue));
+    if (inningsId) {
+      window.localStorage.removeItem(`cricpulse_queue_${inningsId}`);
+    }
+    const keysToRemove: string[] = [];
+    for (let i = 0; i < window.localStorage.length; i += 1) {
+      const k = window.localStorage.key(i);
+      if (k && k.startsWith('cricpulse_queue_')) {
+        keysToRemove.push(k);
+      }
+    }
+    for (const k of keysToRemove) {
+      window.localStorage.removeItem(k);
     }
   } catch {
-    // ignore storage quota issues
+    // ignore storage access issues
   }
 }
 
 export function LiveScoringView({ matchId, onExit }: LiveScoringViewProps) {
   const [bundle, setBundle] = useState<LiveMatchBundle | null>(null);
   const [deliveries, setDeliveries] = useState<DeliveryInput[]>([]);
-  const [pendingQueue, setPendingQueue] = useState<DeliveryInput[]>([]);
   const [selectedBowlerId, setSelectedBowlerId] = useState<string>('');
   const [overthrowPending, setOverthrowPending] = useState<number>(0);
 
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
-  const [syncState, setSyncState] = useState<SyncState>('synced');
+  const [syncState, setSyncState] = useState<SyncState>('online');
 
   // Modals
   const [extrasModal, setExtrasModal] = useState<'wide' | 'no_ball' | 'bye' | 'leg_bye' | null>(
@@ -94,31 +102,20 @@ export function LiveScoringView({ matchId, onExit }: LiveScoringViewProps) {
   const [potmId, setPotmId] = useState('');
   const [transitioning, setTransitioning] = useState(false);
 
-  const flushingRef = useRef(false);
-
   const loadData = useCallback(async () => {
     setError(null);
     try {
       const data = await loadLiveMatchBundle(matchId);
       setBundle(data);
-
-      const innId = data.activeInnings?.id;
-      const queued = innId ? readPendingQueue(innId) : [];
-      setPendingQueue(queued);
-
-      // Merge DB deliveries + any unsynced local deliveries deduplicated by clientDeliveryId
-      const seen = new Set(data.deliveries.map((d) => d.clientDeliveryId));
-      const merged = [...data.deliveries, ...queued.filter((q) => !seen.has(q.clientDeliveryId))];
-      setDeliveries(merged);
+      clearLegacyOfflineQueue(data.activeInnings?.id);
+      setDeliveries(data.deliveries);
 
       if (data.activeInnings?.current_bowler_id) {
         setSelectedBowlerId(data.activeInnings.current_bowler_id);
       }
-      if (queued.length > 0) {
-        setSyncState('offline');
-      }
+      setSyncState('online');
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Failed to load match.');
+      setError(formatErrorMessage(err, 'Failed to load match.'));
     } finally {
       setLoading(false);
     }
@@ -190,54 +187,6 @@ export function LiveScoringView({ matchId, onExit }: LiveScoringViewProps) {
     }
   }, [bundle, state?.isCompleted]);
 
-  // Flush queued offline deliveries when network returns
-  const flushOfflineQueue = useCallback(async () => {
-    if (!bundle || !bundle.activeInnings || !rules || flushingRef.current) return;
-    const innId = bundle.activeInnings.id;
-    const queue = readPendingQueue(innId);
-    if (queue.length === 0) return;
-
-    flushingRef.current = true;
-    setSyncState('syncing');
-    try {
-      let currentPrior = deliveries.filter(
-        (d) => !queue.some((q) => q.clientDeliveryId === d.clientDeliveryId)
-      );
-      const remaining = [...queue];
-
-      while (remaining.length > 0) {
-        const nextItem = remaining[0];
-        const res = await recordDeliveryInDb({
-          tournament: bundle.tournament,
-          match: bundle.match,
-          innings: bundle.activeInnings,
-          rules,
-          priorDeliveries: currentPrior,
-          newDelivery: nextItem,
-          playersById: bundle.playersById,
-        });
-        currentPrior = res.updatedDeliveries;
-        remaining.shift();
-        writePendingQueue(innId, remaining);
-        setPendingQueue([...remaining]);
-      }
-      setSyncState('synced');
-      await loadData();
-    } catch {
-      setSyncState('offline');
-    } finally {
-      flushingRef.current = false;
-    }
-  }, [bundle, rules, deliveries, loadData]);
-
-  useEffect(() => {
-    const onOnline = () => {
-      void flushOfflineQueue();
-    };
-    window.addEventListener('online', onOnline);
-    return () => window.removeEventListener('online', onOnline);
-  }, [flushOfflineQueue]);
-
   // Realtime sync across multiple scoring/viewing devices
   useEffect(() => {
     const client = getSupabaseClient();
@@ -248,7 +197,7 @@ export function LiveScoringView({ matchId, onExit }: LiveScoringViewProps) {
         'postgres_changes',
         { event: '*', schema: 'public', table: 'match_deliveries', filter: `match_id=eq.${matchId}` },
         () => {
-          if (!flushingRef.current && pendingQueue.length === 0) {
+          if (syncState !== 'saving') {
             void loadData();
           }
         }
@@ -258,7 +207,7 @@ export function LiveScoringView({ matchId, onExit }: LiveScoringViewProps) {
     return () => {
       void client.removeChannel(channel);
     };
-  }, [matchId, pendingQueue.length, loadData]);
+  }, [matchId, syncState, loadData]);
 
   const submitDelivery = async (partial: {
     runsOffBat: number;
@@ -274,7 +223,7 @@ export function LiveScoringView({ matchId, onExit }: LiveScoringViewProps) {
     battersCrossed?: boolean;
   }) => {
     if (!bundle || !bundle.activeInnings || !rules || !state) return;
-    if (state.isCompleted) return;
+    if (state.isCompleted || syncState === 'saving') return;
 
     const bowlerToUse =
       state.awaitingNewBowler || !selectedBowlerId
@@ -292,6 +241,7 @@ export function LiveScoringView({ matchId, onExit }: LiveScoringViewProps) {
     const nextSeq =
       deliveries.filter((d) => !d.isUndone).reduce((max, d) => Math.max(max, d.sequenceNo), 0) + 1;
 
+    const appliedOverthrow = partial.overthrowRuns ?? overthrowPending;
     const newDelivery: DeliveryInput = {
       clientDeliveryId: crypto.randomUUID(),
       sequenceNo: nextSeq,
@@ -299,7 +249,7 @@ export function LiveScoringView({ matchId, onExit }: LiveScoringViewProps) {
       runsOffBat: partial.runsOffBat,
       extraType: partial.extraType,
       extraRuns: partial.extraRuns,
-      overthrowRuns: partial.overthrowRuns ?? overthrowPending,
+      overthrowRuns: appliedOverthrow,
       noBallExtraSubType: partial.noBallExtraSubType,
       isWicket: partial.isWicket,
       wicketType: partial.wicketType ?? null,
@@ -309,21 +259,19 @@ export function LiveScoringView({ matchId, onExit }: LiveScoringViewProps) {
       battersCrossed: partial.battersCrossed,
     };
 
-    setOverthrowPending(0);
-
-    // Validate optimistically before writing
+    // Validate before writing online
     try {
       replayInnings(rules, [...deliveries, newDelivery]);
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Invalid delivery.');
+      setError(formatErrorMessage(err, 'Invalid delivery.'));
       return;
     }
 
     setError(null);
+    setOverthrowPending(0);
     const prior = deliveries;
-    const optimistic = [...deliveries, newDelivery];
-    setDeliveries(optimistic);
-    setSyncState('syncing');
+    setDeliveries([...deliveries, newDelivery]);
+    setSyncState('saving');
 
     try {
       const res = await recordDeliveryInDb({
@@ -336,29 +284,19 @@ export function LiveScoringView({ matchId, onExit }: LiveScoringViewProps) {
         playersById: bundle.playersById,
       });
       setDeliveries(res.updatedDeliveries);
-      setSyncState('synced');
-    } catch {
-      const innId = bundle.activeInnings.id;
-      const updatedQueue = [...readPendingQueue(innId), newDelivery];
-      writePendingQueue(innId, updatedQueue);
-      setPendingQueue(updatedQueue);
-      setSyncState('offline');
+      setSyncState('online');
+    } catch (err) {
+      setDeliveries(prior);
+      setOverthrowPending(appliedOverthrow);
+      setSyncState('online');
+      setError(formatErrorMessage(err, 'Failed to save delivery online. Check connection and retry.'));
     }
   };
 
   const handleUndo = async () => {
-    if (!bundle || !bundle.activeInnings || !rules) return;
-    if (pendingQueue.length > 0) {
-      // Remove last queued delivery locally if offline
-      const nextQ = pendingQueue.slice(0, -1);
-      writePendingQueue(bundle.activeInnings.id, nextQ);
-      setPendingQueue(nextQ);
-      setDeliveries(deliveries.slice(0, -1));
-      if (nextQ.length === 0) setSyncState('synced');
-      return;
-    }
+    if (!bundle || !bundle.activeInnings || !rules || syncState === 'saving') return;
 
-    setSyncState('syncing');
+    setSyncState('saving');
     setError(null);
     try {
       const res = await undoLastDeliveryInDb({
@@ -372,10 +310,10 @@ export function LiveScoringView({ matchId, onExit }: LiveScoringViewProps) {
       if (res.state.currentBowlerId) {
         setSelectedBowlerId(res.state.currentBowlerId);
       }
-      setSyncState('synced');
+      setSyncState('online');
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Failed to undo last ball.');
-      setSyncState('offline');
+      setSyncState('online');
+      setError(formatErrorMessage(err, 'Failed to undo last ball online.'));
     }
   };
 
@@ -388,8 +326,8 @@ export function LiveScoringView({ matchId, onExit }: LiveScoringViewProps) {
       overthrowRuns: number;
     }
   ) => {
-    if (!bundle || !bundle.activeInnings || !rules) return;
-    setSyncState('syncing');
+    if (!bundle || !bundle.activeInnings || !rules || syncState === 'saving') return;
+    setSyncState('saving');
     setError(null);
     try {
       const res = await editDeliveryInDb({
@@ -402,10 +340,10 @@ export function LiveScoringView({ matchId, onExit }: LiveScoringViewProps) {
         playersById: bundle.playersById,
       });
       setDeliveries(res.updatedDeliveries);
-      setSyncState('synced');
+      setSyncState('online');
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Failed to edit delivery.');
-      setSyncState('offline');
+      setSyncState('online');
+      setError(formatErrorMessage(err, 'Failed to edit delivery online.'));
     }
   };
 
@@ -420,7 +358,7 @@ export function LiveScoringView({ matchId, onExit }: LiveScoringViewProps) {
       });
       await loadData();
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Unable to end innings.');
+      setError(formatErrorMessage(err, 'Unable to end innings.'));
     } finally {
       setTransitioning(false);
     }
@@ -442,7 +380,7 @@ export function LiveScoringView({ matchId, onExit }: LiveScoringViewProps) {
       setSelectedBowlerId(inn2BowlerId);
       await loadData();
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Failed to start 2nd innings.');
+      setError(formatErrorMessage(err, 'Failed to start 2nd innings.'));
     } finally {
       setTransitioning(false);
     }
@@ -474,7 +412,7 @@ export function LiveScoringView({ matchId, onExit }: LiveScoringViewProps) {
       });
       onExit();
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Failed to finalize match.');
+      setError(formatErrorMessage(err, 'Failed to finalize match.'));
     } finally {
       setTransitioning(false);
     }
@@ -549,25 +487,16 @@ export function LiveScoringView({ matchId, onExit }: LiveScoringViewProps) {
         </button>
 
         <div className="flex items-center gap-2">
-          {syncState === 'synced' ? (
+          {syncState === 'online' ? (
             <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-lime-400">
               <CheckCircle2 className="h-4 w-4" />
-              Synced
-            </span>
-          ) : syncState === 'syncing' ? (
-            <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-sky-400">
-              <RefreshCw className="h-3.5 w-3.5 animate-spin" />
-              Syncing...
+              Online
             </span>
           ) : (
-            <button
-              type="button"
-              onClick={() => void flushOfflineQueue()}
-              className="inline-flex min-h-[36px] items-center gap-1.5 rounded-lg border border-amber-500/40 bg-amber-950/30 px-2.5 text-xs font-semibold text-amber-300"
-            >
-              <WifiOff className="h-3.5 w-3.5" />
-              Offline · {pendingQueue.length} pending (Retry)
-            </button>
+            <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-sky-400">
+              <RefreshCw className="h-3.5 w-3.5 animate-spin" />
+              Saving...
+            </span>
           )}
         </div>
       </div>
@@ -872,6 +801,7 @@ export function LiveScoringView({ matchId, onExit }: LiveScoringViewProps) {
               <button
                 key={runs}
                 type="button"
+                disabled={syncState === 'saving'}
                 onClick={() =>
                   void submitDelivery({
                     runsOffBat: runs,
@@ -879,7 +809,7 @@ export function LiveScoringView({ matchId, onExit }: LiveScoringViewProps) {
                     extraRuns: 0,
                   })
                 }
-                className={`min-h-[60px] rounded-xl border font-mono-num text-xl font-extrabold transition active:scale-[0.97] ${
+                className={`min-h-[60px] rounded-xl border font-mono-num text-xl font-extrabold transition active:scale-[0.97] disabled:opacity-60 ${
                   runs === 4
                     ? 'border-sky-400/50 bg-sky-500/15 text-sky-200 hover:bg-sky-500/25'
                     : runs === 6
@@ -896,36 +826,41 @@ export function LiveScoringView({ matchId, onExit }: LiveScoringViewProps) {
           <div className="grid grid-cols-5 gap-2">
             <button
               type="button"
+              disabled={syncState === 'saving'}
               onClick={() => setExtrasModal('wide')}
-              className="min-h-[52px] rounded-xl border border-amber-400/40 bg-amber-500/10 text-xs font-extrabold text-amber-200 active:scale-[0.97]"
+              className="min-h-[52px] rounded-xl border border-amber-400/40 bg-amber-500/10 text-xs font-extrabold text-amber-200 active:scale-[0.97] disabled:opacity-60"
             >
               WD
             </button>
             <button
               type="button"
+              disabled={syncState === 'saving'}
               onClick={() => setExtrasModal('no_ball')}
-              className="min-h-[52px] rounded-xl border border-amber-400/40 bg-amber-500/10 text-xs font-extrabold text-amber-200 active:scale-[0.97]"
+              className="min-h-[52px] rounded-xl border border-amber-400/40 bg-amber-500/10 text-xs font-extrabold text-amber-200 active:scale-[0.97] disabled:opacity-60"
             >
               NB
             </button>
             <button
               type="button"
+              disabled={syncState === 'saving'}
               onClick={() => setExtrasModal('bye')}
-              className="min-h-[52px] rounded-xl border border-slate-700 bg-slate-900 text-xs font-bold text-slate-200 active:scale-[0.97]"
+              className="min-h-[52px] rounded-xl border border-slate-700 bg-slate-900 text-xs font-bold text-slate-200 active:scale-[0.97] disabled:opacity-60"
             >
               BYE
             </button>
             <button
               type="button"
+              disabled={syncState === 'saving'}
               onClick={() => setExtrasModal('leg_bye')}
-              className="min-h-[52px] rounded-xl border border-slate-700 bg-slate-900 text-xs font-bold text-slate-200 active:scale-[0.97]"
+              className="min-h-[52px] rounded-xl border border-slate-700 bg-slate-900 text-xs font-bold text-slate-200 active:scale-[0.97] disabled:opacity-60"
             >
               LB
             </button>
             <button
               type="button"
+              disabled={syncState === 'saving'}
               onClick={() => setShowWicketModal(true)}
-              className="min-h-[52px] rounded-xl border border-red-500 bg-red-600 text-sm font-extrabold text-white hover:bg-red-500 active:scale-[0.97]"
+              className="min-h-[52px] rounded-xl border border-red-500 bg-red-600 text-sm font-extrabold text-white hover:bg-red-500 active:scale-[0.97] disabled:opacity-60"
             >
               W
             </button>
@@ -935,7 +870,7 @@ export function LiveScoringView({ matchId, onExit }: LiveScoringViewProps) {
           <div className="grid grid-cols-2 gap-2 pt-1 sm:grid-cols-4">
             <button
               type="button"
-              disabled={deliveries.filter((d) => !d.isUndone).length === 0}
+              disabled={syncState === 'saving' || deliveries.filter((d) => !d.isUndone).length === 0}
               onClick={() => void handleUndo()}
               className="inline-flex min-h-[44px] items-center justify-center gap-1.5 rounded-lg border border-slate-700 bg-slate-950 text-xs font-semibold text-slate-200 hover:text-white disabled:opacity-40"
             >
@@ -944,22 +879,24 @@ export function LiveScoringView({ matchId, onExit }: LiveScoringViewProps) {
             </button>
             <button
               type="button"
+              disabled={syncState === 'saving'}
               onClick={() => setShowEditModal(true)}
-              className="inline-flex min-h-[44px] items-center justify-center gap-1.5 rounded-lg border border-slate-700 bg-slate-950 text-xs font-semibold text-slate-200 hover:text-white"
+              className="inline-flex min-h-[44px] items-center justify-center gap-1.5 rounded-lg border border-slate-700 bg-slate-950 text-xs font-semibold text-slate-200 hover:text-white disabled:opacity-40"
             >
               <Edit3 className="h-3.5 w-3.5" />
               Edit Balls
             </button>
             <button
               type="button"
+              disabled={syncState === 'saving'}
               onClick={() => setOverthrowPending((v) => (v + 1) % 5)}
-              className="inline-flex min-h-[44px] items-center justify-center gap-1.5 rounded-lg border border-slate-700 bg-slate-950 text-xs font-semibold text-sky-300 hover:text-white"
+              className="inline-flex min-h-[44px] items-center justify-center gap-1.5 rounded-lg border border-slate-700 bg-slate-950 text-xs font-semibold text-sky-300 hover:text-white disabled:opacity-40"
             >
               Overthrow +{overthrowPending}
             </button>
             <button
               type="button"
-              disabled={transitioning}
+              disabled={transitioning || syncState === 'saving'}
               onClick={() => void handleEndInningsManual()}
               className="inline-flex min-h-[44px] items-center justify-center gap-1.5 rounded-lg border border-slate-700 bg-slate-950 text-xs font-semibold text-amber-300 hover:text-amber-200 disabled:opacity-40"
             >
