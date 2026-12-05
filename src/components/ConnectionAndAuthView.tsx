@@ -207,8 +207,9 @@ export function ConnectionAndAuthView({
               className="space-y-3 border-t border-slate-800/80 pt-4"
             >
               <p className="text-xs text-slate-300">
-                Enter your Supabase Project URL and <strong>anon public key</strong> to connect
-                immediately (or configure{' '}
+                Enter your <strong>SUPABASE_URL</strong> and{' '}
+                <strong>SUPABASE_PUBLISHABLE_KEY</strong> (<code>sb_publishable_...</code> or
+                legacy <code>anon</code> key) to connect immediately, or set{' '}
                 <code className="rounded bg-slate-950 px-1.5 py-0.5 text-lime-300">
                   VITE_SUPABASE_URL
                 </code>{' '}
@@ -216,7 +217,7 @@ export function ConnectionAndAuthView({
                 <code className="rounded bg-slate-950 px-1.5 py-0.5 text-lime-300">
                   VITE_SUPABASE_ANON_KEY
                 </code>{' '}
-                in Secrets). Never enter a service_role key.
+                in environment variables. Never enter <code>SUPABASE_SECRET_KEY</code>.
               </p>
 
               {connectError && (
@@ -228,7 +229,7 @@ export function ConnectionAndAuthView({
               <div className="grid gap-3 sm:grid-cols-2">
                 <div>
                   <label className="mb-1 block text-xs font-medium text-slate-300">
-                    Supabase Project URL
+                    Supabase URL (SUPABASE_URL)
                   </label>
                   <input
                     type="url"
@@ -241,14 +242,14 @@ export function ConnectionAndAuthView({
                 </div>
                 <div>
                   <label className="mb-1 block text-xs font-medium text-slate-300">
-                    Anon Public Key
+                    Publishable / Anon Key
                   </label>
                   <input
                     type="password"
                     required
                     value={runtimeKey}
                     onChange={(e) => setRuntimeKey(e.target.value)}
-                    placeholder="eyJhbGciOiJIUzI1NiIsInR5cCI6..."
+                    placeholder="sb_publishable_... or eyJ..."
                     className="min-h-[42px] w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-white placeholder-slate-500 focus:border-lime-400 focus:outline-none"
                   />
                 </div>

@@ -46,10 +46,12 @@ export function setRuntimeSupabaseConfig(url: string, anonKey: string): void {
     throw new Error('Please enter a valid Supabase Project URL (https://...supabase.co).');
   }
   if (!trimmedKey || trimmedKey.length < 20) {
-    throw new Error('Please enter a valid Supabase anon public key.');
+    throw new Error('Please enter a valid Supabase Publishable or Anon public key.');
   }
-  if (trimmedKey.includes('service_role')) {
-    throw new Error('Never use your service_role key in the frontend. Use the anon public key.');
+  if (trimmedKey.includes('service_role') || trimmedKey.startsWith('sb_secret_')) {
+    throw new Error(
+      'Never use SUPABASE_SECRET_KEY (sb_secret_...) or service_role in the frontend. Use SUPABASE_PUBLISHABLE_KEY (sb_publishable_...) or the anon key.'
+    );
   }
 
   runtimeUrl = trimmedUrl;
