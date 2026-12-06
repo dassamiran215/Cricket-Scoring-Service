@@ -22,6 +22,32 @@ export const isSupabaseConfigured = Boolean(
     !supabaseAnonKey.includes('service_role')
 );
 
+const memoryFallbackStorage = new Map<string, string>();
+
+const safeAuthStorage = {
+  getItem(key: string): string | null {
+    try {
+      return window.localStorage.getItem(key);
+    } catch {
+      return memoryFallbackStorage.get(key) ?? null;
+    }
+  },
+  setItem(key: string, value: string): void {
+    try {
+      window.localStorage.setItem(key, value);
+    } catch {
+      memoryFallbackStorage.set(key, value);
+    }
+  },
+  removeItem(key: string): void {
+    try {
+      window.localStorage.removeItem(key);
+    } catch {
+      memoryFallbackStorage.delete(key);
+    }
+  },
+};
+
 let clientInstance: SupabaseClient | null = null;
 
 export function getSupabaseClient(): SupabaseClient | null {
@@ -35,6 +61,7 @@ export function getSupabaseClient(): SupabaseClient | null {
         persistSession: true,
         autoRefreshToken: true,
         detectSessionInUrl: true,
+        storage: typeof window !== 'undefined' ? safeAuthStorage : undefined,
       },
       realtime: {
         params: {

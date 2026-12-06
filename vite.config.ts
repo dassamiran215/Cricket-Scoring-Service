@@ -45,6 +45,9 @@ export default defineConfig(({mode}) => {
 
   return {
     base,
+    build: {
+      target: ['es2019', 'chrome75', 'safari13', 'firefox70'],
+    },
     define: {
       'import.meta.env.VITE_SUPABASE_URL': JSON.stringify(supabaseUrl),
       'import.meta.env.VITE_SUPABASE_ANON_KEY': JSON.stringify(supabaseAnonKey),

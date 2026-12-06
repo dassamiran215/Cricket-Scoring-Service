@@ -41,7 +41,9 @@ class AppErrorBoundary extends Component<{ children: ReactNode }, ErrorBoundaryS
   }
 }
 
-createRoot(document.getElementById('root')!).render(
+const rootEl = document.getElementById('root')!;
+rootEl.setAttribute('data-mounted', '1');
+createRoot(rootEl).render(
   <AppErrorBoundary>
     <App />
   </AppErrorBoundary>
