@@ -1,5 +1,32 @@
-import { useCallback, useEffect, useState } from 'react';
-import { CalendarPlus, Play, Plus, Trash2, Trophy, UserCheck } from 'lucide-react';
+import { useCallback, useEffect, useMemo, useState } from 'react';
+import {
+  AlertTriangle,
+  CalendarPlus,
+  Dices,
+  Image as ImageIcon,
+  Lock,
+  Monitor,
+  Play,
+  Plus,
+  Trash2,
+  Trophy,
+  Upload,
+  UserCheck,
+  Volume2,
+  VolumeX,
+  X,
+} from 'lucide-react';
+import {
+  computeKnockoutProgress,
+  isKnockoutTournament,
+  type TournamentFormatMode,
+} from '../engine/knockoutEngine';
+import {
+  closeActiveWheelDraw,
+  commitWheelSpinStep,
+  lockRound1AndOpenWheel,
+  openNextRoundWheel,
+} from '../services/knockoutService';
 import {
   createMatchFixture,
   deleteMatchFixture,
@@ -7,7 +34,18 @@ import {
   type MatchWithTeams,
 } from '../services/matchService';
 import {
+  broadcastLedConfig,
+  buildLedScreenUrl,
+  buildWheelLedScreenUrl,
+  parseTournamentLedConfig,
+  persistTournamentBrandLogo,
+  persistTournamentLedConfig,
+  type LedDisplayScale,
+  type LedScreenType,
+} from '../services/publicDisplayService';
+import {
   createTournament,
+  deleteTournament,
   FORMAT_PRESETS,
   listTeams,
   listTournaments,
@@ -20,12 +58,14 @@ import {
 import type {
   MatchFormat,
   MatchStage,
-  MatchStatus,
   Profile,
   Team,
   Tournament,
   TournamentStatus,
 } from '../types/database';
+import { KnockoutBracketView } from './KnockoutBracketView';
+import { KnockoutLotteryWheel } from './KnockoutLotteryWheel';
+import { ShopStewardLogo } from './ShopStewardLogo';
 import { TeamCrest } from './TeamCrest';
 
 interface AdminDashboardViewProps {
@@ -35,6 +75,7 @@ interface AdminDashboardViewProps {
   onSelectTournament: (id: string | null) => void;
   onOpenMatchSetup: (match: MatchWithTeams) => void;
   onScoreMatch: (matchId: string) => void;
+  onTournamentListChanged?: () => Promise<void> | void;
 }
 
 export function AdminDashboardView({
@@ -44,6 +85,7 @@ export function AdminDashboardView({
   onSelectTournament,
   onOpenMatchSetup,
   onScoreMatch,
+  onTournamentListChanged,
 }: AdminDashboardViewProps) {
   const isAdmin = profile?.role === 'admin';
   const canCreateMatch = profile?.role === 'admin' || profile?.role === 'scorer';
@@ -56,6 +98,13 @@ export function AdminDashboardView({
 
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [deleteConfirmStep, setDeleteConfirmStep] = useState<0 | 1 | 2>(0);
+  const [deletingTournament, setDeletingTournament] = useState(false);
+  const [ledScreenType, setLedScreenType] = useState<LedScreenType>('p4');
+  const [ledScale, setLedScale] = useState<LedDisplayScale>('normal');
+  const [ledSoundEnabled, setLedSoundEnabled] = useState<boolean>(true);
+  const [brandLogoInput, setBrandLogoInput] = useState<string>('');
+  const [savingBrandLogo, setSavingBrandLogo] = useState(false);
 
   // Create tournament form
   const [showNewTournament, setShowNewTournament] = useState(false);
@@ -69,6 +118,7 @@ export function AdminDashboardView({
   const [tWideRuns, setTWideRuns] = useState(1);
   const [tNoBallRuns, setTNoBallRuns] = useState(1);
   const [tPlayersPerSide, setTPlayersPerSide] = useState(11);
+  const [tFormatMode, setTFormatMode] = useState<TournamentFormatMode>('knockout');
   const [tRulesSummary, setTRulesSummary] = useState('');
 
   // Enroll team form
@@ -136,13 +186,107 @@ export function AdminDashboardView({
   const activeTournament = tournaments.find((t) => t.id === selectedTournamentId) ?? null;
 
   useEffect(() => {
+    setDeleteConfirmStep(0);
     if (activeTournament) {
       setMFormat(activeTournament.match_format);
       setMOvers(activeTournament.default_overs);
       setMMaxBowler(activeTournament.default_max_overs_per_bowler);
       setMVenue(activeTournament.location || '');
+      const savedLed = parseTournamentLedConfig(activeTournament.rules_json);
+      setLedScreenType(savedLed.screenType);
+      setLedScale(savedLed.scale);
+      setLedSoundEnabled(savedLed.soundEnabled);
+      setBrandLogoInput(savedLed.brandLogoUrl);
     }
   }, [activeTournament]);
+
+  const handleUpdateBackendLedConfig = (
+    nextScreen: LedScreenType,
+    nextScale: LedDisplayScale,
+    nextSound: boolean = ledSoundEnabled
+  ) => {
+    setLedScreenType(nextScreen);
+    setLedScale(nextScale);
+    setLedSoundEnabled(nextSound);
+    if (!activeTournament) return;
+    const cfg = {
+      screenType: nextScreen,
+      scale: nextScale,
+      soundEnabled: nextSound,
+      brandLogoUrl: brandLogoInput || undefined,
+    };
+    void broadcastLedConfig(activeTournament.id, cfg);
+    for (const m of matches) {
+      void broadcastLedConfig(m.id, cfg);
+    }
+    if (isAdmin) {
+      void persistTournamentLedConfig(activeTournament.id, activeTournament.rules_json, cfg);
+    }
+  };
+
+  const handleSaveBrandLogo = async (rawLogo: string) => {
+    if (!activeTournament || !isAdmin) return;
+    setSavingBrandLogo(true);
+    setError(null);
+    try {
+      const nextRules = await persistTournamentBrandLogo(
+        activeTournament.id,
+        activeTournament.rules_json,
+        rawLogo
+      );
+      const saved = parseTournamentLedConfig(nextRules);
+      setBrandLogoInput(saved.brandLogoUrl);
+      setTournaments((prev) =>
+        prev.map((t) => (t.id === activeTournament.id ? { ...t, rules_json: nextRules } : t))
+      );
+      const cfg = {
+        screenType: ledScreenType,
+        scale: ledScale,
+        soundEnabled: ledSoundEnabled,
+        brandLogoUrl: saved.brandLogoUrl,
+      };
+      void broadcastLedConfig(activeTournament.id, cfg);
+      for (const m of matches) {
+        void broadcastLedConfig(m.id, cfg);
+      }
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to save broadcast logo.');
+    } finally {
+      setSavingBrandLogo(false);
+    }
+  };
+
+  const handleUploadBrandLogoFile = (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+    const reader = new FileReader();
+    reader.onload = () => {
+      const dataUrl = typeof reader.result === 'string' ? reader.result : '';
+      if (!dataUrl) return;
+      if (file.type === 'image/svg+xml') {
+        void handleSaveBrandLogo(dataUrl);
+        return;
+      }
+      const img = new window.Image();
+      img.onload = () => {
+        const maxSide = 280;
+        const scale = Math.min(1, maxSide / Math.max(img.width, img.height));
+        const w = Math.max(1, Math.round(img.width * scale));
+        const h = Math.max(1, Math.round(img.height * scale));
+        const canvas = document.createElement('canvas');
+        canvas.width = w;
+        canvas.height = h;
+        const ctx = canvas.getContext('2d');
+        if (!ctx) return;
+        ctx.drawImage(img, 0, 0, w, h);
+        const compressed = canvas.toDataURL('image/png');
+        void handleSaveBrandLogo(compressed);
+      };
+      img.src = dataUrl;
+    };
+    reader.readAsDataURL(file);
+  };
 
   const handleFormatChange = (fmt: MatchFormat, target: 'tournament' | 'match') => {
     const preset = FORMAT_PRESETS[fmt];
@@ -175,14 +319,36 @@ export function AdminDashboardView({
         pointsWin: 2,
         pointsTie: 1,
         pointsNoResult: 1,
+        formatMode: tFormatMode,
         rulesSummary: tRulesSummary,
       });
       setTName('');
       setShowNewTournament(false);
       await loadTournamentsAndTeams();
       onSelectTournament(created.id);
+      await onTournamentListChanged?.();
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Failed to create tournament.');
+    }
+  };
+
+  const handleConfirmDeleteTournament = async () => {
+    if (!activeTournament) return;
+    setDeletingTournament(true);
+    setError(null);
+    const deletingId = activeTournament.id;
+    try {
+      await deleteTournament(deletingId);
+      const remaining = tournaments.filter((t) => t.id !== deletingId);
+      setTournaments(remaining);
+      setDeleteConfirmStep(0);
+      onSelectTournament(remaining[0]?.id ?? null);
+      await Promise.all([loadTournamentsAndTeams(), Promise.resolve(onTournamentListChanged?.())]);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to delete tournament.');
+      setDeleteConfirmStep(0);
+    } finally {
+      setDeletingTournament(false);
     }
   };
 
@@ -235,6 +401,106 @@ export function AdminDashboardView({
     (team) => !enrolledTeams.some((et) => et.team_id === team.id)
   );
 
+  const isKnockout = isKnockoutTournament(activeTournament);
+  const knockoutProgress = useMemo(() => {
+    if (!activeTournament || !isKnockout) return null;
+    return computeKnockoutProgress({
+      tournament: activeTournament,
+      enrolledTeams: enrolledTeams.map((et) => et.team),
+      matches,
+    });
+  }, [activeTournament, isKnockout, enrolledTeams, matches]);
+
+  const enrolledTeamsById = useMemo(() => {
+    const map: Record<string, Team> = {};
+    for (const et of enrolledTeams) {
+      map[et.team_id] = et.team;
+    }
+    return map;
+  }, [enrolledTeams]);
+
+  const handleOpenWheel = async () => {
+    if (!activeTournament || !knockoutProgress) return;
+    setError(null);
+    try {
+      const updated = !knockoutProgress.state.round1Locked
+        ? await lockRound1AndOpenWheel({
+            tournament: activeTournament,
+            enrolledTeams: enrolledTeams.map((et) => et.team),
+            matches,
+          })
+        : await openNextRoundWheel({
+            tournament: activeTournament,
+            enrolledTeams: enrolledTeams.map((et) => et.team),
+            matches,
+          });
+      setTournaments((prev) => prev.map((t) => (t.id === updated.id ? updated : t)));
+      await loadTournamentDetails();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Unable to start lottery wheel draw.');
+    }
+  };
+
+  const handleSpinWheelPick = async (chosenIndex: number) => {
+    if (!activeTournament) return;
+    setError(null);
+    try {
+      const res = await commitWheelSpinStep({
+        tournament: activeTournament,
+        matches,
+        chosenIndex,
+      });
+      setTournaments((prev) => prev.map((t) => (t.id === res.tournament.id ? res.tournament : t)));
+      await loadTournamentDetails();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to record wheel draw pick.');
+    }
+  };
+
+  const handleAutoCompleteWheel = async () => {
+    if (!activeTournament) return;
+    setError(null);
+    try {
+      let currentT = activeTournament;
+      let currentMatches = [...matches];
+      let safety = 0;
+      while (safety < 40) {
+        safety += 1;
+        const res = await commitWheelSpinStep({
+          tournament: currentT,
+          matches: currentMatches,
+        });
+        currentT = res.tournament;
+        if (res.createdMatch) {
+          currentMatches = [
+            ...currentMatches,
+            {
+              ...res.createdMatch,
+              team_a: enrolledTeamsById[res.createdMatch.team_a_id],
+              team_b: enrolledTeamsById[res.createdMatch.team_b_id],
+            } as MatchWithTeams,
+          ];
+        }
+        if (res.draw.status === 'completed') break;
+      }
+      setTournaments((prev) => prev.map((t) => (t.id === currentT.id ? currentT : t)));
+      await loadTournamentDetails();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to complete automatic draw.');
+    }
+  };
+
+  const handleCloseWheel = async () => {
+    if (!activeTournament) return;
+    setError(null);
+    try {
+      const updated = await closeActiveWheelDraw(activeTournament);
+      setTournaments((prev) => prev.map((t) => (t.id === updated.id ? updated : t)));
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to close wheel draw.');
+    }
+  };
+
   if (!schemaReady) {
     return (
       <div className="mx-auto max-w-6xl rounded-xl border border-slate-800 bg-[#0d1422] p-6 text-sm text-slate-300">
@@ -260,7 +526,7 @@ export function AdminDashboardView({
             <select
               value={selectedTournamentId ?? ''}
               onChange={(e) => onSelectTournament(e.target.value || null)}
-              className="min-h-[42px] rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-xs font-semibold text-white focus:border-lime-400 focus:outline-none"
+              className="min-h-[42px] rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-xs font-semibold text-white focus:border-amber-400 focus:outline-none"
             >
               {tournaments.map((t) => (
                 <option key={t.id} value={t.id}>
@@ -269,11 +535,21 @@ export function AdminDashboardView({
               ))}
             </select>
           )}
+          {isAdmin && activeTournament && (
+            <button
+              type="button"
+              onClick={() => setDeleteConfirmStep(1)}
+              className="inline-flex min-h-[42px] items-center gap-2 rounded-lg border border-red-500/40 bg-red-500/10 px-3.5 py-2 text-xs font-bold text-red-300 transition hover:bg-red-500/20 whitespace-nowrap"
+            >
+              <Trash2 className="h-4 w-4" />
+              Delete Tournament
+            </button>
+          )}
           {isAdmin && (
             <button
               type="button"
               onClick={() => setShowNewTournament((v) => !v)}
-              className="inline-flex min-h-[42px] items-center gap-2 rounded-lg bg-lime-400 px-4 py-2 text-xs font-bold text-slate-950 transition hover:bg-lime-300 whitespace-nowrap"
+              className="inline-flex min-h-[42px] items-center gap-2 rounded-lg bg-amber-400 px-4 py-2 text-xs font-bold text-slate-950 transition hover:bg-amber-300 whitespace-nowrap"
             >
               <Plus className="h-4 w-4" />
               {showNewTournament ? 'Close Form' : 'New Tournament'}
@@ -303,7 +579,7 @@ export function AdminDashboardView({
               value={tName}
               onChange={(e) => setTName(e.target.value)}
               placeholder="Gramin Premier League 2026"
-              className="min-h-[42px] w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-white placeholder-slate-500 focus:border-lime-400 focus:outline-none"
+              className="min-h-[42px] w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-white placeholder-slate-500 focus:border-amber-400 focus:outline-none"
             />
           </div>
           <div>
@@ -313,7 +589,7 @@ export function AdminDashboardView({
               value={tLocation}
               onChange={(e) => setTLocation(e.target.value)}
               placeholder="Taluka Stadium"
-              className="min-h-[42px] w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-white placeholder-slate-500 focus:border-lime-400 focus:outline-none"
+              className="min-h-[42px] w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-white placeholder-slate-500 focus:border-amber-400 focus:outline-none"
             />
           </div>
           <div>
@@ -323,7 +599,7 @@ export function AdminDashboardView({
               value={tSeason}
               onChange={(e) => setTSeason(e.target.value)}
               placeholder="2026"
-              className="min-h-[42px] w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-white focus:border-lime-400 focus:outline-none"
+              className="min-h-[42px] w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-white focus:border-amber-400 focus:outline-none"
             />
           </div>
 
@@ -332,7 +608,7 @@ export function AdminDashboardView({
             <select
               value={tFormat}
               onChange={(e) => handleFormatChange(e.target.value as MatchFormat, 'tournament')}
-              className="min-h-[42px] w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-white focus:border-lime-400 focus:outline-none"
+              className="min-h-[42px] w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-white focus:border-amber-400 focus:outline-none"
             >
               {Object.entries(FORMAT_PRESETS).map(([key, cfg]) => (
                 <option key={key} value={key}>
@@ -349,7 +625,7 @@ export function AdminDashboardView({
               max={50}
               value={tOvers}
               onChange={(e) => setTOvers(Number(e.target.value))}
-              className="min-h-[42px] w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-white font-mono-num focus:border-lime-400 focus:outline-none"
+              className="min-h-[42px] w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-white font-mono-num focus:border-amber-400 focus:outline-none"
             />
           </div>
           <div>
@@ -362,7 +638,7 @@ export function AdminDashboardView({
               max={10}
               value={tMaxPerBowler}
               onChange={(e) => setTMaxPerBowler(Number(e.target.value))}
-              className="min-h-[42px] w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-white font-mono-num focus:border-lime-400 focus:outline-none"
+              className="min-h-[42px] w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-white font-mono-num focus:border-amber-400 focus:outline-none"
             />
           </div>
           <div>
@@ -375,7 +651,7 @@ export function AdminDashboardView({
               max={11}
               value={tPlayersPerSide}
               onChange={(e) => setTPlayersPerSide(Number(e.target.value))}
-              className="min-h-[42px] w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-white font-mono-num focus:border-lime-400 focus:outline-none"
+              className="min-h-[42px] w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-white font-mono-num focus:border-amber-400 focus:outline-none"
             />
           </div>
 
@@ -384,7 +660,7 @@ export function AdminDashboardView({
             <select
               value={tWideRuns}
               onChange={(e) => setTWideRuns(Number(e.target.value))}
-              className="min-h-[42px] w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-white focus:border-lime-400 focus:outline-none"
+              className="min-h-[42px] w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-white focus:border-amber-400 focus:outline-none"
             >
               <option value={1}>1 Run (Standard)</option>
               <option value={2}>2 Runs (Local Rule)</option>
@@ -395,7 +671,7 @@ export function AdminDashboardView({
             <select
               value={tNoBallRuns}
               onChange={(e) => setTNoBallRuns(Number(e.target.value))}
-              className="min-h-[42px] w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-white focus:border-lime-400 focus:outline-none"
+              className="min-h-[42px] w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-white focus:border-amber-400 focus:outline-none"
             >
               <option value={1}>1 Run (Standard)</option>
               <option value={2}>2 Runs (Local Rule)</option>
@@ -408,8 +684,21 @@ export function AdminDashboardView({
               value={tOrganizer}
               onChange={(e) => setTOrganizer(e.target.value)}
               placeholder="Village Sports Committee"
-              className="min-h-[42px] w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-white focus:border-lime-400 focus:outline-none"
+              className="min-h-[42px] w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-white focus:border-amber-400 focus:outline-none"
             />
+          </div>
+          <div>
+            <label className="mb-1 block text-xs font-medium text-slate-300">
+              Tournament Structure
+            </label>
+            <select
+              value={tFormatMode}
+              onChange={(e) => setTFormatMode(e.target.value as TournamentFormatMode)}
+              className="min-h-[42px] w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-white focus:border-amber-400 focus:outline-none"
+            >
+              <option value="knockout">Knockout (Elimination + Lottery Wheel)</option>
+              <option value="league">League (Points Table + NRR)</option>
+            </select>
           </div>
           <div>
             <label className="mb-1 block text-xs font-medium text-slate-300">Custom Rules Note</label>
@@ -418,14 +707,14 @@ export function AdminDashboardView({
               value={tRulesSummary}
               onChange={(e) => setTRulesSummary(e.target.value)}
               placeholder="Powerplay 3 overs, tennis ball"
-              className="min-h-[42px] w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-white focus:border-lime-400 focus:outline-none"
+              className="min-h-[42px] w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-white focus:border-amber-400 focus:outline-none"
             />
           </div>
 
           <div className="flex justify-end sm:col-span-2 lg:col-span-4">
             <button
               type="submit"
-              className="min-h-[42px] rounded-lg bg-lime-400 px-5 py-2 text-xs font-bold text-slate-950 transition hover:bg-lime-300"
+              className="min-h-[42px] rounded-lg bg-amber-400 px-5 py-2 text-xs font-bold text-slate-950 transition hover:bg-amber-300"
             >
               Create Tournament
             </button>
@@ -468,7 +757,7 @@ export function AdminDashboardView({
                       e.target.value as TournamentStatus
                     ).then(loadTournamentsAndTeams)
                   }
-                  className="rounded-md border border-slate-700 bg-slate-950 px-2 py-1 text-xs font-semibold text-lime-400 focus:outline-none"
+                  className="rounded-md border border-slate-700 bg-slate-950 px-2 py-1 text-xs font-semibold text-amber-400 focus:outline-none"
                 >
                   <option value="upcoming">upcoming</option>
                   <option value="live">live</option>
@@ -478,39 +767,110 @@ export function AdminDashboardView({
             </div>
 
             {isAdmin && (
-              <form onSubmit={handleEnrollTeam} className="space-y-2">
-                <label className="block text-xs font-medium text-slate-300">
-                  Enroll Team in Tournament
-                </label>
-                <div className="flex gap-2">
-                  <select
-                    value={teamToEnroll}
-                    onChange={(e) => setTeamToEnroll(e.target.value)}
-                    className="min-h-[40px] min-w-0 flex-1 rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-2 text-xs text-white focus:border-lime-400 focus:outline-none"
-                  >
-                    <option value="">Select team...</option>
-                    {availableTeamsToEnroll.map((t) => (
-                      <option key={t.id} value={t.id}>
-                        {t.name} ({t.short_code})
-                      </option>
-                    ))}
-                  </select>
+              <div className="space-y-2 rounded-lg border border-slate-800 bg-slate-950/70 p-3">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-slate-200">
+                    <ImageIcon className="h-3.5 w-3.5 text-amber-400" />
+                    LED Celebration Logo
+                  </span>
+                  <div className="flex items-center gap-1.5">
+                    <label className="inline-flex min-h-[28px] cursor-pointer items-center gap-1 rounded-md border border-slate-700 bg-slate-900 px-2 text-[11px] font-bold text-sky-300 hover:border-sky-400">
+                      <Upload className="h-3 w-3" />
+                      Upload
+                      <input
+                        type="file"
+                        accept="image/png,image/jpeg,image/webp,image/svg+xml"
+                        onChange={handleUploadBrandLogoFile}
+                        className="sr-only"
+                      />
+                    </label>
+                    {brandLogoInput && (
+                      <button
+                        type="button"
+                        disabled={savingBrandLogo}
+                        onClick={() => void handleSaveBrandLogo('')}
+                        className="min-h-[28px] rounded-md border border-slate-700 px-2 text-[11px] font-semibold text-slate-400 hover:text-red-300"
+                      >
+                        Reset
+                      </button>
+                    )}
+                  </div>
+                </div>
+                <div className="flex items-center gap-2.5">
+                  <ShopStewardLogo
+                    customLogoUrl={brandLogoInput || null}
+                    size="sm"
+                    showWordmark={false}
+                  />
                   <input
                     type="text"
-                    value={enrollGroup}
-                    onChange={(e) => setEnrollGroup(e.target.value)}
-                    placeholder="Group A"
-                    className="min-h-[40px] w-24 rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-2 text-xs text-white focus:border-lime-400 focus:outline-none"
+                    value={brandLogoInput}
+                    onChange={(e) => setBrandLogoInput(e.target.value)}
+                    placeholder="Paste logo https:// URL or upload..."
+                    className="min-h-[34px] min-w-0 flex-1 rounded-md border border-slate-700 bg-slate-950 px-2 text-[11px] text-white placeholder-slate-500 focus:border-amber-400 focus:outline-none"
                   />
                   <button
-                    type="submit"
-                    disabled={!teamToEnroll}
-                    className="min-h-[40px] rounded-lg bg-slate-800 px-3 py-2 text-xs font-semibold text-white transition hover:bg-slate-700 disabled:opacity-40"
+                    type="button"
+                    disabled={savingBrandLogo}
+                    onClick={() => void handleSaveBrandLogo(brandLogoInput)}
+                    className="min-h-[34px] rounded-md bg-amber-400 px-2.5 text-[11px] font-bold text-slate-950 hover:bg-amber-300 disabled:opacity-50"
                   >
-                    Add
+                    {savingBrandLogo ? '...' : 'Save'}
                   </button>
                 </div>
-              </form>
+              </div>
+            )}
+
+            {isAdmin && (
+              knockoutProgress && !knockoutProgress.canAddOrRemoveTeams ? (
+                <div className="rounded-lg border border-amber-500/30 bg-amber-950/20 px-3 py-2.5 text-xs text-amber-200">
+                  <p className="inline-flex items-center gap-1.5 font-bold">
+                    <Lock className="h-3.5 w-3.5" />
+                    Round 1 Locked — No New Team Entry
+                  </p>
+                  <p className="mt-0.5 text-[11px] text-slate-300">
+                    All {enrolledTeams.length} knockout teams are locked before Round 2.
+                  </p>
+                </div>
+              ) : (
+                <form onSubmit={handleEnrollTeam} className="space-y-2">
+                  <label className="block text-xs font-medium text-slate-300">
+                    {isKnockout
+                      ? 'Rolling Round 1 Entry (Start with 2+, add as teams arrive)'
+                      : 'Enroll Team in Tournament'}
+                  </label>
+                  <div className="flex gap-2">
+                    <select
+                      value={teamToEnroll}
+                      onChange={(e) => setTeamToEnroll(e.target.value)}
+                      className="min-h-[40px] min-w-0 flex-1 rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-2 text-xs text-white focus:border-amber-400 focus:outline-none"
+                    >
+                      <option value="">Select team...</option>
+                      {availableTeamsToEnroll.map((t) => (
+                        <option key={t.id} value={t.id}>
+                          {t.name} ({t.short_code})
+                        </option>
+                      ))}
+                    </select>
+                    {!isKnockout && (
+                      <input
+                        type="text"
+                        value={enrollGroup}
+                        onChange={(e) => setEnrollGroup(e.target.value)}
+                        placeholder="Group A"
+                        className="min-h-[40px] w-24 rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-2 text-xs text-white focus:border-amber-400 focus:outline-none"
+                      />
+                    )}
+                    <button
+                      type="submit"
+                      disabled={!teamToEnroll}
+                      className="min-h-[40px] rounded-lg bg-slate-800 px-3 py-2 text-xs font-semibold text-white transition hover:bg-slate-700 disabled:opacity-40"
+                    >
+                      Add
+                    </button>
+                  </div>
+                </form>
+              )
             )}
 
             <div className="divide-y divide-slate-800/80 border-t border-slate-800 pt-2">
@@ -519,37 +879,60 @@ export function AdminDashboardView({
                   No teams enrolled yet. Create teams in the Teams tab and enroll them here.
                 </p>
               ) : (
-                enrolledTeams.map((et) => (
-                  <div key={et.id} className="flex items-center justify-between gap-2 py-2.5">
-                    <div className="flex min-w-0 items-center gap-2.5">
-                      <TeamCrest
-                        name={et.team.name}
-                        shortCode={et.team.short_code}
-                        logoUrl={et.team.logo_url}
-                        primaryColor={et.team.primary_color}
-                        size="sm"
-                      />
-                      <div className="min-w-0">
-                        <p className="truncate text-xs font-semibold text-white">{et.team.name}</p>
-                        <p className="text-[11px] text-slate-400">{et.group_name}</p>
+                enrolledTeams.map((et) => {
+                  const koTeam = knockoutProgress?.teamStatusById[et.team_id];
+                  const canRemove =
+                    isAdmin && (!knockoutProgress || knockoutProgress.canAddOrRemoveTeams);
+                  return (
+                    <div key={et.id} className="flex items-center justify-between gap-2 py-2.5">
+                      <div className="flex min-w-0 items-center gap-2.5">
+                        <TeamCrest
+                          name={et.team.name}
+                          shortCode={et.team.short_code}
+                          logoUrl={et.team.logo_url}
+                          primaryColor={et.team.primary_color}
+                          size="sm"
+                        />
+                        <div className="min-w-0">
+                          <p className="truncate text-xs font-semibold text-white">{et.team.name}</p>
+                          <p className="text-[11px] text-slate-400">
+                            {isKnockout && koTeam ? (
+                              <span
+                                className={
+                                  koTeam.status === 'qualified' || koTeam.status === 'bye'
+                                    ? 'font-bold text-emerald-300'
+                                    : koTeam.status === 'eliminated'
+                                      ? 'font-bold text-red-300'
+                                      : koTeam.status === 'champion'
+                                        ? 'font-bold text-amber-300'
+                                        : 'text-slate-400'
+                                }
+                              >
+                                {koTeam.statusLabel}
+                              </span>
+                            ) : (
+                              et.group_name
+                            )}
+                          </p>
+                        </div>
                       </div>
+                      {canRemove && (
+                        <button
+                          type="button"
+                          onClick={() =>
+                            void removeTeamFromTournament(activeTournament.id, et.team_id).then(
+                              loadTournamentDetails
+                            )
+                          }
+                          className="p-1.5 text-slate-500 hover:text-red-400"
+                          aria-label={`Remove ${et.team.name}`}
+                        >
+                          <Trash2 className="h-3.5 w-3.5" />
+                        </button>
+                      )}
                     </div>
-                    {isAdmin && (
-                      <button
-                        type="button"
-                        onClick={() =>
-                          void removeTeamFromTournament(activeTournament.id, et.team_id).then(
-                            loadTournamentDetails
-                          )
-                        }
-                        className="p-1.5 text-slate-500 hover:text-red-400"
-                        aria-label={`Remove ${et.team.name}`}
-                      >
-                        <Trash2 className="h-3.5 w-3.5" />
-                      </button>
-                    )}
-                  </div>
-                ))
+                  );
+                })
               )}
             </div>
           </section>
@@ -574,16 +957,83 @@ export function AdminDashboardView({
                 ))}
               </div>
 
-              {canCreateMatch && (
-                <button
-                  type="button"
-                  onClick={() => setShowNewMatch((v) => !v)}
-                  className="inline-flex min-h-[38px] items-center gap-1.5 rounded-lg bg-lime-400 px-3.5 py-2 text-xs font-bold text-slate-950 transition hover:bg-lime-300 whitespace-nowrap"
-                >
-                  <CalendarPlus className="h-3.5 w-3.5" />
-                  {showNewMatch ? 'Cancel' : 'Create Fixture'}
-                </button>
-              )}
+              <div className="flex flex-wrap items-center gap-2">
+                {canCreateMatch && activeTournament && (
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <div className="inline-flex rounded-lg border border-slate-700 bg-slate-950 p-0.5">
+                      {(
+                        [
+                          { id: 'p4', label: 'P4 LED' },
+                          { id: 'tv', label: 'Normal TV' },
+                        ] as { id: LedScreenType; label: string }[]
+                      ).map((opt) => (
+                        <button
+                          key={opt.id}
+                          type="button"
+                          onClick={() => handleUpdateBackendLedConfig(opt.id, ledScale)}
+                          className={`min-h-[30px] rounded-md px-2 text-[11px] font-bold transition ${
+                            ledScreenType === opt.id
+                              ? 'bg-sky-400 text-slate-950'
+                              : 'text-slate-300 hover:text-white'
+                          }`}
+                        >
+                          {opt.label}
+                        </button>
+                      ))}
+                    </div>
+                    <div className="inline-flex rounded-lg border border-slate-700 bg-slate-950 p-0.5">
+                      {(
+                        [
+                          { id: 'normal', label: 'Normal' },
+                          { id: 'xl', label: 'XL Size' },
+                        ] as { id: LedDisplayScale; label: string }[]
+                      ).map((opt) => (
+                        <button
+                          key={opt.id}
+                          type="button"
+                          onClick={() => handleUpdateBackendLedConfig(ledScreenType, opt.id, ledSoundEnabled)}
+                          className={`min-h-[30px] rounded-md px-2 text-[11px] font-bold transition ${
+                            ledScale === opt.id
+                              ? 'bg-amber-400 text-slate-950'
+                              : 'text-slate-300 hover:text-white'
+                          }`}
+                        >
+                          {opt.label}
+                        </button>
+                      ))}
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        handleUpdateBackendLedConfig(ledScreenType, ledScale, !ledSoundEnabled)
+                      }
+                      className={`inline-flex min-h-[30px] items-center gap-1 rounded-lg border px-2 text-[11px] font-bold transition ${
+                        ledSoundEnabled
+                          ? 'border-amber-400/50 bg-amber-400/15 text-amber-300'
+                          : 'border-slate-700 bg-slate-950 text-slate-400'
+                      }`}
+                    >
+                      {ledSoundEnabled ? (
+                        <Volume2 className="h-3.5 w-3.5" />
+                      ) : (
+                        <VolumeX className="h-3.5 w-3.5" />
+                      )}
+                      {ledSoundEnabled ? 'Sound On' : 'Muted'}
+                    </button>
+                  </div>
+                )}
+
+                {canCreateMatch && (
+                  <button
+                    type="button"
+                    onClick={() => setShowNewMatch((v) => !v)}
+                    className="inline-flex min-h-[38px] items-center gap-1.5 rounded-lg bg-amber-400 px-3.5 py-2 text-xs font-bold text-slate-950 transition hover:bg-amber-300 whitespace-nowrap"
+                  >
+                    <CalendarPlus className="h-3.5 w-3.5" />
+                    {showNewMatch ? 'Cancel' : 'Create Fixture'}
+                  </button>
+                )}
+              </div>
             </div>
 
             {showNewMatch && canCreateMatch && (
@@ -700,12 +1150,104 @@ export function AdminDashboardView({
                 <div className="flex justify-end sm:col-span-3">
                   <button
                     type="submit"
-                    className="min-h-[40px] rounded-lg bg-lime-400 px-4 py-2 text-xs font-bold text-slate-950 hover:bg-lime-300"
+                    className="min-h-[40px] rounded-lg bg-amber-400 px-4 py-2 text-xs font-bold text-slate-950 hover:bg-amber-300"
                   >
                     Save Match Fixture
                   </button>
                 </div>
               </form>
+            )}
+
+            {isKnockout && knockoutProgress && (
+              <div className="space-y-3 rounded-xl border border-amber-400/30 bg-slate-950/75 p-4">
+                <div className="flex flex-wrap items-center justify-between gap-3">
+                  <div>
+                    <p className="font-display text-xs font-black uppercase tracking-wider text-amber-400">
+                      Knockout Mode · No Points Table
+                    </p>
+                    <p className="mt-0.5 text-xs text-slate-300">
+                      {!knockoutProgress.state.round1Locked
+                        ? `Round 1 Manual Pairing Open (${enrolledTeams.length} teams enrolled, ${knockoutProgress.unpairedRound1TeamIds.length} unpaired)`
+                        : knockoutProgress.championTeamId
+                          ? `Champion Crowned: ${enrolledTeamsById[knockoutProgress.championTeamId]?.name ?? 'Winner'}`
+                          : knockoutProgress.nextDrawPlan
+                            ? `Next: ${knockoutProgress.nextDrawPlan.roundName} — ${knockoutProgress.nextDrawPlan.teamCount} teams -> ${knockoutProgress.nextDrawPlan.matchesCount} match${knockoutProgress.nextDrawPlan.matchesCount === 1 ? '' : 'es'}${knockoutProgress.nextDrawPlan.byesCount > 0 ? ` + ${knockoutProgress.nextDrawPlan.byesCount} Lucky Bye${knockoutProgress.nextDrawPlan.byesCount === 1 ? '' : 's'}` : ''}`
+                            : 'Knockout bracket in progress'}
+                    </p>
+                  </div>
+
+                  <div className="flex flex-wrap items-center gap-2">
+                    <a
+                      href={buildWheelLedScreenUrl(activeTournament.id, ledScreenType, ledScale)}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="inline-flex min-h-[36px] items-center gap-1.5 rounded-lg border border-sky-400/40 bg-sky-500/15 px-3 text-xs font-bold text-sky-200 hover:bg-sky-500/25"
+                    >
+                      <Monitor className="h-3.5 w-3.5" />
+                      LED Wheel / Bracket
+                    </a>
+                    {isAdmin && knockoutProgress.canStartNextDraw && (
+                      <button
+                        type="button"
+                        onClick={() => void handleOpenWheel()}
+                        className="inline-flex min-h-[36px] items-center gap-1.5 rounded-lg bg-amber-400 px-3.5 text-xs font-extrabold text-slate-950 hover:bg-amber-300"
+                      >
+                        <Dices className="h-3.5 w-3.5" />
+                        {knockoutProgress.state.activeWheelDraw &&
+                        knockoutProgress.state.activeWheelDraw.status !== 'completed'
+                          ? 'Resume Lottery Wheel'
+                          : !knockoutProgress.state.round1Locked
+                            ? 'Lock R1 & Spin Round 2 Wheel'
+                            : `Spin ${knockoutProgress.nextDrawPlan?.roundName ?? 'Next Round'} Wheel`}
+                      </button>
+                    )}
+                  </div>
+                </div>
+
+                {!knockoutProgress.canStartNextDraw && knockoutProgress.nextDrawReason && (
+                  <p className="text-[11px] text-slate-400">{knockoutProgress.nextDrawReason}</p>
+                )}
+
+                {canCreateMatch &&
+                  !knockoutProgress.state.round1Locked &&
+                  knockoutProgress.unpairedRound1TeamIds.length >= 2 && (
+                    <div className="flex flex-wrap items-center justify-between gap-2 border-t border-slate-800/80 pt-2.5">
+                      <p className="text-[11px] text-slate-300">
+                        Unpaired Round 1 teams:{' '}
+                        <span className="font-semibold text-white">
+                          {knockoutProgress.unpairedRound1TeamIds
+                            .map((id) => enrolledTeamsById[id]?.short_code || 'Team')
+                            .join(', ')}
+                        </span>
+                      </p>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setMTeamAId(knockoutProgress.unpairedRound1TeamIds[0]);
+                          setMTeamBId(knockoutProgress.unpairedRound1TeamIds[1]);
+                          setMStage('league');
+                          setShowNewMatch(true);
+                        }}
+                        className="rounded-md border border-amber-400/40 bg-amber-400/10 px-2.5 py-1 text-[11px] font-bold text-amber-300 hover:bg-amber-400/20"
+                      >
+                        Pair Next 2 Teams in Round 1
+                      </button>
+                    </div>
+                  )}
+              </div>
+            )}
+
+            {isKnockout && knockoutProgress?.state.activeWheelDraw && (
+              <KnockoutLotteryWheel
+                tournamentId={activeTournament.id}
+                tournamentName={activeTournament.name}
+                draw={knockoutProgress.state.activeWheelDraw}
+                teamsById={enrolledTeamsById}
+                interactive={isAdmin}
+                onSpinPick={handleSpinWheelPick}
+                onAutoCompleteRound={handleAutoCompleteWheel}
+                onClose={handleCloseWheel}
+              />
             )}
 
             {filteredMatches.length === 0 ? (
@@ -726,10 +1268,10 @@ export function AdminDashboardView({
                         <span
                           className={
                             m.status === 'live'
-                              ? 'font-semibold text-lime-400'
+                              ? 'font-semibold text-amber-400'
                               : m.status === 'completed'
                                 ? 'text-slate-300'
-                                : 'text-amber-300'
+                                : 'text-sky-300'
                           }
                         >
                           {m.status.replace('_', ' ')}
@@ -759,16 +1301,25 @@ export function AdminDashboardView({
                         </span>
                       </div>
                       {m.result_summary && (
-                        <p className="text-xs font-medium text-lime-300">{m.result_summary}</p>
+                        <p className="text-xs font-medium text-amber-300">{m.result_summary}</p>
                       )}
                     </div>
 
-                    <div className="flex items-center gap-2">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <a
+                        href={buildLedScreenUrl(m.id, ledScreenType, ledScale)}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="inline-flex min-h-[40px] items-center gap-1.5 rounded-lg border border-sky-400/40 bg-sky-500/10 px-3 py-2 text-xs font-bold text-sky-200 transition hover:bg-sky-500/20 whitespace-nowrap"
+                      >
+                        <Monitor className="h-3.5 w-3.5" />
+                        LED Screen
+                      </a>
                       {canCreateMatch && (m.status === 'scheduled' || m.status === 'toss') && (
                         <button
                           type="button"
                           onClick={() => onOpenMatchSetup(m)}
-                          className="inline-flex min-h-[40px] items-center gap-1.5 rounded-lg bg-lime-400 px-3.5 py-2 text-xs font-bold text-slate-950 transition hover:bg-lime-300 whitespace-nowrap"
+                          className="inline-flex min-h-[40px] items-center gap-1.5 rounded-lg bg-amber-400 px-3.5 py-2 text-xs font-bold text-slate-950 transition hover:bg-amber-300 whitespace-nowrap"
                         >
                           <Play className="h-3.5 w-3.5" />
                           Match Setup
@@ -778,7 +1329,7 @@ export function AdminDashboardView({
                         <button
                           type="button"
                           onClick={() => onScoreMatch(m.id)}
-                          className="inline-flex min-h-[40px] items-center gap-1.5 rounded-lg border border-lime-400/50 bg-lime-400/15 px-3.5 py-2 text-xs font-bold text-lime-300 transition hover:bg-lime-400/25 whitespace-nowrap"
+                          className="inline-flex min-h-[40px] items-center gap-1.5 rounded-lg border border-amber-400/50 bg-amber-400/15 px-3.5 py-2 text-xs font-bold text-amber-300 transition hover:bg-amber-400/25 whitespace-nowrap"
                         >
                           <UserCheck className="h-3.5 w-3.5" />
                           Score Live
@@ -802,6 +1353,109 @@ export function AdminDashboardView({
               </div>
             )}
           </section>
+
+          {isKnockout && (
+            <div className="lg:col-span-12">
+              <KnockoutBracketView
+                tournament={activeTournament}
+                enrolledTeams={enrolledTeams.map((et) => et.team)}
+                matches={matches}
+              />
+            </div>
+          )}
+        </div>
+      )}
+
+      {deleteConfirmStep > 0 && activeTournament && isAdmin && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="delete-tournament-title"
+          className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/80 px-4 backdrop-blur-sm"
+        >
+          <div className="w-full max-w-md rounded-xl border border-red-500/40 bg-[#0d1422] p-6 shadow-2xl">
+            <div className="flex items-start justify-between gap-3">
+              <div className="flex items-center gap-2.5">
+                <span className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg bg-red-500/15 text-red-400">
+                  <AlertTriangle className="h-5 w-5" />
+                </span>
+                <div>
+                  <p className="text-[11px] font-bold uppercase tracking-wider text-red-400">
+                    Confirmation {deleteConfirmStep} of 2
+                  </p>
+                  <h2
+                    id="delete-tournament-title"
+                    className="font-display text-lg font-bold text-white"
+                  >
+                    {deleteConfirmStep === 1
+                      ? 'Delete Tournament?'
+                      : 'Final Delete Confirmation'}
+                  </h2>
+                </div>
+              </div>
+              <button
+                type="button"
+                disabled={deletingTournament}
+                onClick={() => setDeleteConfirmStep(0)}
+                className="rounded-lg p-1.5 text-slate-400 transition hover:bg-slate-800 hover:text-white disabled:opacity-50"
+                aria-label="Close delete confirmation"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+
+            {deleteConfirmStep === 1 ? (
+              <div className="mt-4 space-y-2 text-sm text-slate-300">
+                <p>
+                  Are you sure you want to delete{' '}
+                  <span className="font-bold text-white">{activeTournament.name}</span>?
+                </p>
+                <p className="text-xs text-slate-400">
+                  Currently enrolled: {enrolledTeams.length} teams · {matches.length} matches.
+                </p>
+              </div>
+            ) : (
+              <div className="mt-4 space-y-2 rounded-lg border border-red-500/30 bg-red-950/30 p-3.5 text-sm text-red-100">
+                <p className="font-semibold">
+                  Are you 100% sure you want to permanently erase{' '}
+                  <span className="text-white">{activeTournament.name}</span>?
+                </p>
+                <p className="text-xs text-red-200/80">
+                  All fixtures, live innings, ball-by-ball records, stats, and knockout brackets in
+                  this tournament will be deleted forever. This cannot be undone.
+                </p>
+              </div>
+            )}
+
+            <div className="mt-6 flex flex-wrap justify-end gap-3">
+              <button
+                type="button"
+                disabled={deletingTournament}
+                onClick={() => setDeleteConfirmStep(0)}
+                className="min-h-[42px] rounded-lg border border-slate-700 bg-slate-900 px-4 py-2 text-xs font-semibold text-slate-200 transition hover:border-slate-500 disabled:opacity-50"
+              >
+                Cancel
+              </button>
+              {deleteConfirmStep === 1 ? (
+                <button
+                  type="button"
+                  onClick={() => setDeleteConfirmStep(2)}
+                  className="min-h-[42px] rounded-lg bg-red-500 px-4 py-2 text-xs font-bold text-white transition hover:bg-red-400"
+                >
+                  Yes, Continue
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  disabled={deletingTournament}
+                  onClick={() => void handleConfirmDeleteTournament()}
+                  className="min-h-[42px] rounded-lg bg-red-600 px-4 py-2 text-xs font-bold text-white transition hover:bg-red-500 disabled:opacity-60"
+                >
+                  {deletingTournament ? 'Deleting...' : 'Delete Forever'}
+                </button>
+              )}
+            </div>
+          </div>
         </div>
       )}
     </div>

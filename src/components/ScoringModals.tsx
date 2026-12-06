@@ -69,7 +69,7 @@ export function ExtrasModal({
                       }}
                       className={`min-h-[48px] rounded-lg border font-mono-num text-sm font-bold transition ${
                         runsOffBat === r
-                          ? 'border-lime-400 bg-lime-400 text-slate-950'
+                          ? 'border-amber-400 bg-amber-400 text-slate-950'
                           : 'border-slate-700 bg-slate-950 text-white'
                       }`}
                     >
@@ -92,7 +92,7 @@ export function ExtrasModal({
                         onClick={() => setNbSubType(st)}
                         className={`min-h-[38px] rounded-lg border text-xs font-semibold capitalize ${
                           nbSubType === st
-                            ? 'border-lime-400 bg-lime-400/15 text-lime-300'
+                            ? 'border-amber-400 bg-amber-400/15 text-amber-300'
                             : 'border-slate-700 bg-slate-950 text-slate-300'
                         }`}
                       >
@@ -109,7 +109,7 @@ export function ExtrasModal({
                           onClick={() => setExtraRuns(r)}
                           className={`min-h-[44px] rounded-lg border font-mono-num text-sm font-bold ${
                             extraRuns === r
-                              ? 'border-lime-400 bg-lime-400 text-slate-950'
+                              ? 'border-amber-400 bg-amber-400 text-slate-950'
                               : 'border-slate-700 bg-slate-950 text-white'
                           }`}
                         >
@@ -136,7 +136,7 @@ export function ExtrasModal({
                     onClick={() => setExtraRuns(r)}
                     className={`min-h-[48px] rounded-lg border font-mono-num text-sm font-bold transition ${
                       extraRuns === r
-                        ? 'border-lime-400 bg-lime-400 text-slate-950'
+                        ? 'border-amber-400 bg-amber-400 text-slate-950'
                         : 'border-slate-700 bg-slate-950 text-white'
                     }`}
                   >
@@ -178,7 +178,7 @@ export function ExtrasModal({
                 noBallExtraSubType: mode === 'no_ball' ? nbSubType : undefined,
               })
             }
-            className="min-h-[48px] w-full rounded-xl bg-lime-400 text-sm font-bold text-slate-950 transition hover:bg-lime-300"
+            className="min-h-[48px] w-full rounded-xl bg-amber-400 text-sm font-bold text-slate-950 transition hover:bg-amber-300"
           >
             Record {title}
           </button>
@@ -309,7 +309,7 @@ export function WicketModal({
                       onClick={() => setDismissedId(pid)}
                       className={`min-h-[44px] truncate rounded-lg border px-3 text-xs font-semibold ${
                         dismissedId === pid
-                          ? 'border-lime-400 bg-lime-400/15 text-white'
+                          ? 'border-amber-400 bg-amber-400/15 text-white'
                           : 'border-slate-700 bg-slate-950 text-slate-300'
                       }`}
                     >
@@ -347,7 +347,7 @@ export function WicketModal({
                 type="checkbox"
                 checked={extraType === 'wide'}
                 onChange={(e) => setExtraType(e.target.checked ? 'wide' : 'none')}
-                className="h-4 w-4 accent-lime-400"
+                className="h-4 w-4 accent-amber-400"
               />
               Stumped off a Wide delivery
             </label>
@@ -370,7 +370,7 @@ export function WicketModal({
                       }}
                       className={`min-h-[40px] rounded-lg border font-mono-num text-xs font-bold ${
                         runsCompleted === r
-                          ? 'border-lime-400 bg-lime-400 text-slate-950'
+                          ? 'border-amber-400 bg-amber-400 text-slate-950'
                           : 'border-slate-700 bg-slate-950 text-white'
                       }`}
                     >
@@ -385,7 +385,7 @@ export function WicketModal({
                     type="checkbox"
                     checked={crossed}
                     onChange={(e) => setCrossed(e.target.checked)}
-                    className="h-4 w-4 accent-lime-400"
+                    className="h-4 w-4 accent-amber-400"
                   />
                   Batters crossed ends before wicket
                 </label>
@@ -538,7 +538,7 @@ export function BowlerSelectModal({
                           : 'Bowler'}
                   </p>
                 </div>
-                <span className="font-mono-num text-xs font-semibold text-lime-300">
+                <span className="font-mono-num text-xs font-semibold text-amber-300">
                   {stat ? `${stat.oversDisplay} · ${stat.runsConceded}-${stat.wickets}` : '0.0 · 0-0'}
                 </span>
               </button>
@@ -689,7 +689,7 @@ export function EditDeliveriesModal({
               type="button"
               disabled={saving}
               onClick={() => void handleSave()}
-              className="min-h-[46px] w-full rounded-xl bg-lime-400 text-sm font-bold text-slate-950 hover:bg-lime-300 disabled:opacity-50"
+              className="min-h-[46px] w-full rounded-xl bg-amber-400 text-sm font-bold text-slate-950 hover:bg-amber-300 disabled:opacity-50"
             >
               {saving ? 'Recalculating Scorecard...' : 'Save & Recalculate'}
             </button>
@@ -711,7 +711,7 @@ export function EditDeliveriesModal({
                   >
                     <div className="min-w-0">
                       <p className="text-xs font-semibold text-white">
-                        <span className="font-mono-num text-lime-400">
+                        <span className="font-mono-num text-amber-400">
                           {d.overNumber}.{d.ballInOver}
                         </span>{' '}
                         · {playersById[d.bowlerId]?.full_name} to{' '}

@@ -1,6 +1,7 @@
 import {
   computeMatchResult,
   computeNetRunRate,
+  computeSuperOverResult,
   replayInnings,
   type ComputedInningsState,
   type DeliveryInput,
@@ -83,10 +84,13 @@ export function buildInningsRules(
     '';
   const openingBowlerId = firstBall?.bowlerId || innings.current_bowler_id || '';
 
+  const isSuperOver = innings.innings_number >= 3;
+
   return {
-    totalOvers: match.overs_per_innings,
-    maxOversPerBowler: match.max_overs_per_bowler,
+    totalOvers: isSuperOver ? 1 : match.overs_per_innings,
+    maxOversPerBowler: isSuperOver ? 1 : match.max_overs_per_bowler,
     playersPerSide: match.players_per_side,
+    maxWickets: isSuperOver ? 2 : Math.max(1, match.players_per_side - 1),
     wideRuns: tournament.wide_runs,
     noBallRuns: tournament.no_ball_runs,
     targetRuns: innings.target_runs,
@@ -351,8 +355,12 @@ export async function syncComputedInningsToDb(params: {
       .in('player_id', staleBowlIds);
   }
 
-  // 4. Update match status if innings completed
-  if (state.isCompleted && match.current_innings_number === 1 && match.status === 'live') {
+  // 4. Update match status if innings completed (1st innings or 1st Super Over innings)
+  if (
+    state.isCompleted &&
+    (match.current_innings_number === 1 || match.current_innings_number === 3) &&
+    match.status === 'live'
+  ) {
     await client
       .from('matches')
       .update({ status: 'innings_break' })
@@ -652,7 +660,7 @@ export async function endInningsManually(params: {
     .eq('id', innings.id);
   if (error) throw error;
 
-  if (match.current_innings_number === 1) {
+  if (match.current_innings_number === 1 || match.current_innings_number === 3) {
     await client.from('matches').update({ status: 'innings_break' }).eq('id', match.id);
   }
 }
@@ -769,6 +777,232 @@ export async function startSecondInnings(params: {
   return typedInn2;
 }
 
+export async function startSuperOverInnings1(params: {
+  match: Match;
+  firstInnings: MatchInnings;
+  secondInnings: MatchInnings;
+  openingStrikerId: string;
+  openingNonStrikerId: string;
+  openingBowlerId: string;
+}): Promise<MatchInnings> {
+  const client = requireClient();
+  const { match, secondInnings, openingStrikerId, openingNonStrikerId, openingBowlerId } = params;
+
+  if (openingStrikerId === openingNonStrikerId) {
+    throw new Error('Opening striker and non-striker must be different players.');
+  }
+
+  // Official Super Over rule: team batting 2nd in the main match bats 1st in the Super Over
+  const battingTeamId = secondInnings.batting_team_id;
+  const bowlingTeamId = secondInnings.bowling_team_id;
+
+  const { data: inn3, error: innErr } = await client
+    .from('match_innings')
+    .upsert(
+      {
+        tournament_id: match.tournament_id,
+        match_id: match.id,
+        innings_number: 3,
+        batting_team_id: battingTeamId,
+        bowling_team_id: bowlingTeamId,
+        total_runs: 0,
+        wickets: 0,
+        legal_balls: 0,
+        extras_total: 0,
+        extras_wides: 0,
+        extras_no_balls: 0,
+        extras_byes: 0,
+        extras_leg_byes: 0,
+        extras_penalty: 0,
+        target_runs: null,
+        striker_id: openingStrikerId,
+        non_striker_id: openingNonStrikerId,
+        current_bowler_id: openingBowlerId,
+        is_completed: false,
+        completion_reason: '',
+      },
+      { onConflict: 'match_id,innings_number' }
+    )
+    .select()
+    .single();
+
+  if (innErr) throw innErr;
+
+  const typedInn3 = inn3 as MatchInnings;
+
+  await client.from('batting_scorecards').upsert(
+    [
+      {
+        tournament_id: match.tournament_id,
+        match_id: match.id,
+        innings_id: typedInn3.id,
+        player_id: openingStrikerId,
+        batting_position: 1,
+        is_on_strike: true,
+        is_at_crease: true,
+        dismissal_text: 'not out',
+      },
+      {
+        tournament_id: match.tournament_id,
+        match_id: match.id,
+        innings_id: typedInn3.id,
+        player_id: openingNonStrikerId,
+        batting_position: 2,
+        is_on_strike: false,
+        is_at_crease: true,
+        dismissal_text: 'not out',
+      },
+    ],
+    { onConflict: 'innings_id,player_id' }
+  );
+
+  await client.from('bowling_scorecards').upsert(
+    {
+      tournament_id: match.tournament_id,
+      match_id: match.id,
+      innings_id: typedInn3.id,
+      player_id: openingBowlerId,
+      bowling_order: 1,
+      is_current_bowler: true,
+    },
+    { onConflict: 'innings_id,player_id' }
+  );
+
+  const { error: matchErr } = await client
+    .from('matches')
+    .update({
+      current_innings_number: 3,
+      status: 'live',
+    })
+    .eq('id', match.id);
+  if (matchErr) throw matchErr;
+
+  await client.from('match_events').insert({
+    tournament_id: match.tournament_id,
+    match_id: match.id,
+    innings_id: typedInn3.id,
+    event_type: 'innings_start',
+    title: 'SUPER OVER!',
+    subtitle: '1 Over Tie-Breaker · 2 Wickets Max',
+    payload: { superOver: true },
+  });
+
+  return typedInn3;
+}
+
+export async function startSuperOverInnings2(params: {
+  match: Match;
+  superOverInnings1: MatchInnings;
+  openingStrikerId: string;
+  openingNonStrikerId: string;
+  openingBowlerId: string;
+}): Promise<MatchInnings> {
+  const client = requireClient();
+  const { match, superOverInnings1, openingStrikerId, openingNonStrikerId, openingBowlerId } =
+    params;
+
+  if (openingStrikerId === openingNonStrikerId) {
+    throw new Error('Opening striker and non-striker must be different players.');
+  }
+
+  const battingTeamId = superOverInnings1.bowling_team_id;
+  const bowlingTeamId = superOverInnings1.batting_team_id;
+  const targetRuns = superOverInnings1.total_runs + 1;
+
+  const { data: inn4, error: innErr } = await client
+    .from('match_innings')
+    .upsert(
+      {
+        tournament_id: match.tournament_id,
+        match_id: match.id,
+        innings_number: 4,
+        batting_team_id: battingTeamId,
+        bowling_team_id: bowlingTeamId,
+        total_runs: 0,
+        wickets: 0,
+        legal_balls: 0,
+        extras_total: 0,
+        extras_wides: 0,
+        extras_no_balls: 0,
+        extras_byes: 0,
+        extras_leg_byes: 0,
+        extras_penalty: 0,
+        target_runs: targetRuns,
+        striker_id: openingStrikerId,
+        non_striker_id: openingNonStrikerId,
+        current_bowler_id: openingBowlerId,
+        is_completed: false,
+        completion_reason: '',
+      },
+      { onConflict: 'match_id,innings_number' }
+    )
+    .select()
+    .single();
+
+  if (innErr) throw innErr;
+
+  const typedInn4 = inn4 as MatchInnings;
+
+  await client.from('batting_scorecards').upsert(
+    [
+      {
+        tournament_id: match.tournament_id,
+        match_id: match.id,
+        innings_id: typedInn4.id,
+        player_id: openingStrikerId,
+        batting_position: 1,
+        is_on_strike: true,
+        is_at_crease: true,
+        dismissal_text: 'not out',
+      },
+      {
+        tournament_id: match.tournament_id,
+        match_id: match.id,
+        innings_id: typedInn4.id,
+        player_id: openingNonStrikerId,
+        batting_position: 2,
+        is_on_strike: false,
+        is_at_crease: true,
+        dismissal_text: 'not out',
+      },
+    ],
+    { onConflict: 'innings_id,player_id' }
+  );
+
+  await client.from('bowling_scorecards').upsert(
+    {
+      tournament_id: match.tournament_id,
+      match_id: match.id,
+      innings_id: typedInn4.id,
+      player_id: openingBowlerId,
+      bowling_order: 1,
+      is_current_bowler: true,
+    },
+    { onConflict: 'innings_id,player_id' }
+  );
+
+  const { error: matchErr } = await client
+    .from('matches')
+    .update({
+      current_innings_number: 4,
+      status: 'live',
+    })
+    .eq('id', match.id);
+  if (matchErr) throw matchErr;
+
+  await client.from('match_events').insert({
+    tournament_id: match.tournament_id,
+    match_id: match.id,
+    innings_id: typedInn4.id,
+    event_type: 'innings_start',
+    title: 'SUPER OVER CHASE',
+    subtitle: `Target: ${targetRuns} runs off 6 balls`,
+    payload: { targetRuns, superOver: true },
+  });
+
+  return typedInn4;
+}
+
 export async function finalizeMatchAndStandings(params: {
   tournament: Tournament;
   match: Match;
@@ -776,29 +1010,54 @@ export async function finalizeMatchAndStandings(params: {
   teamB: Team;
   inningsList: MatchInnings[];
   playerOfMatchId: string | null;
+  tieBreakerWinnerId?: string | null;
+  tieBreakerReason?: string;
 }): Promise<void> {
   const client = requireClient();
-  const { tournament, match, teamA, teamB, inningsList, playerOfMatchId } = params;
+  const {
+    tournament,
+    match,
+    teamA,
+    teamB,
+    inningsList,
+    playerOfMatchId,
+    tieBreakerWinnerId,
+    tieBreakerReason,
+  } = params;
 
   const inn1 = inningsList.find((i) => i.innings_number === 1);
   const inn2 = inningsList.find((i) => i.innings_number === 2);
+  const inn3 = inningsList.find((i) => i.innings_number === 3);
+  const inn4 = inningsList.find((i) => i.innings_number === 4);
+
   if (!inn1 || !inn2) {
     throw new Error('Both innings must be recorded before declaring the match result.');
   }
 
-  const team1Name = inn1.batting_team_id === teamA.id ? teamA.name : teamB.name;
-  const team2Name = inn2.batting_team_id === teamA.id ? teamA.name : teamB.name;
+  const getTeamName = (teamId: string) => (teamId === teamA.id ? teamA.name : teamB.name);
 
-  const summary = computeMatchResult({
-    team1Id: inn1.batting_team_id,
-    team1Name,
-    team1Runs: inn1.total_runs,
-    team2Id: inn2.batting_team_id,
-    team2Name,
-    team2Runs: inn2.total_runs,
-    team2Wickets: inn2.wickets,
-    playersPerSide: match.players_per_side,
-  });
+  const summary =
+    inn3 && inn4
+      ? computeSuperOverResult({
+          team1Id: inn3.batting_team_id,
+          team1Name: getTeamName(inn3.batting_team_id),
+          team1Runs: inn3.total_runs,
+          team2Id: inn4.batting_team_id,
+          team2Name: getTeamName(inn4.batting_team_id),
+          team2Runs: inn4.total_runs,
+          tieBreakerWinnerId,
+          tieBreakerReason,
+        })
+      : computeMatchResult({
+          team1Id: inn1.batting_team_id,
+          team1Name: getTeamName(inn1.batting_team_id),
+          team1Runs: inn1.total_runs,
+          team2Id: inn2.batting_team_id,
+          team2Name: getTeamName(inn2.batting_team_id),
+          team2Runs: inn2.total_runs,
+          team2Wickets: inn2.wickets,
+          playersPerSide: match.players_per_side,
+        });
 
   const { error: matchErr } = await client
     .from('matches')
@@ -820,7 +1079,7 @@ export async function finalizeMatchAndStandings(params: {
   await client.from('match_events').insert({
     tournament_id: match.tournament_id,
     match_id: match.id,
-    innings_id: inn2.id,
+    innings_id: (inn4 ?? inn2).id,
     event_type: 'match_end',
     title: 'Match Complete',
     subtitle: summary.summaryText,
@@ -912,8 +1171,8 @@ export async function recomputeTournamentStandings(tournament: Tournament): Prom
       teamBStat.points += tournament.points_win;
     }
 
-    // Official NRR rule: if batting team is all out, balls count as full quota (overs_per_innings * 6)
-    const matchInns = allInnings.filter((i) => i.match_id === m.id);
+    // Official NRR rule: Super Overs do not count toward NRR; all-out counts full quota
+    const matchInns = allInnings.filter((i) => i.match_id === m.id && i.innings_number <= 2);
     const quotaBalls = m.overs_per_innings * 6;
     const maxWickets = Math.max(1, m.players_per_side - 1);
 

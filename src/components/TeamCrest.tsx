@@ -18,7 +18,7 @@ export function TeamCrest({
   name,
   shortCode,
   logoUrl,
-  primaryColor = '#84cc16',
+  primaryColor = '#fbbf24',
   size = 'md',
 }: TeamCrestProps) {
   const [imgFailed, setImgFailed] = useState(false);

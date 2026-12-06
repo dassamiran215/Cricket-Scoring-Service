@@ -2,19 +2,34 @@ import { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   ArrowLeft,
   ArrowLeftRight,
+  Check,
   CheckCircle2,
+  Copy,
   Edit3,
   Flag,
+  Monitor,
   RefreshCw,
   RotateCcw,
+  Volume2,
+  VolumeX,
 } from 'lucide-react';
 import {
   computeMatchResult,
+  computeSuperOverResult,
   replayInnings,
-  type ComputedInningsState,
   type DeliveryInput,
 } from '../engine/cricketEngine';
+import { isKnockoutTournament } from '../engine/knockoutEngine';
 import { getSupabaseClient } from '../lib/supabase';
+import {
+  broadcastLedConfig,
+  buildLedScreenUrl,
+  parseTournamentLedConfig,
+  persistTournamentLedConfig,
+  updateMatchLedLayout,
+  type LedDisplayScale,
+  type LedScreenType,
+} from '../services/publicDisplayService';
 import {
   buildInningsRules,
   editDeliveryInDb,
@@ -23,10 +38,12 @@ import {
   loadLiveMatchBundle,
   recordDeliveryInDb,
   startSecondInnings,
+  startSuperOverInnings1,
+  startSuperOverInnings2,
   undoLastDeliveryInDb,
   type LiveMatchBundle,
 } from '../services/scoringService';
-import type { ExtraType, Player, WicketType } from '../types/database';
+import type { ExtraType, OverlayLayout, WicketType } from '../types/database';
 import {
   BowlerSelectModal,
   EditDeliveriesModal,
@@ -95,12 +112,24 @@ export function LiveScoringView({ matchId, onExit }: LiveScoringViewProps) {
   const [showBowlerModal, setShowBowlerModal] = useState<'required' | 'optional' | null>(null);
   const [showEditModal, setShowEditModal] = useState(false);
 
-  // 2nd innings openers & match result state
+  // 2nd innings / Super Over openers & match result state
   const [inn2StrikerId, setInn2StrikerId] = useState('');
   const [inn2NonStrikerId, setInn2NonStrikerId] = useState('');
   const [inn2BowlerId, setInn2BowlerId] = useState('');
+  const [soStrikerId, setSoStrikerId] = useState('');
+  const [soNonStrikerId, setSoNonStrikerId] = useState('');
+  const [soBowlerId, setSoBowlerId] = useState('');
+  const [tieBreakWinnerId, setTieBreakWinnerId] = useState('');
+  const [tieBreakReason, setTieBreakReason] = useState('boundary count');
   const [potmId, setPotmId] = useState('');
   const [transitioning, setTransitioning] = useState(false);
+
+  // Remote P4 LED / Normal TV Screen layout state
+  const [ledLayout, setLedLayout] = useState<OverlayLayout>('tv');
+  const [screenType, setScreenType] = useState<LedScreenType>('p4');
+  const [ledScale, setLedScale] = useState<LedDisplayScale>('normal');
+  const [soundEnabled, setSoundEnabled] = useState<boolean>(true);
+  const [copiedLedUrl, setCopiedLedUrl] = useState(false);
 
   const loadData = useCallback(async () => {
     setError(null);
@@ -109,6 +138,11 @@ export function LiveScoringView({ matchId, onExit }: LiveScoringViewProps) {
       setBundle(data);
       clearLegacyOfflineQueue(data.activeInnings?.id);
       setDeliveries(data.deliveries);
+      setLedLayout(data.match.active_overlay_layout || 'tv');
+      const savedLed = parseTournamentLedConfig(data.tournament.rules_json);
+      setScreenType(savedLed.screenType);
+      setLedScale(savedLed.scale);
+      setSoundEnabled(savedLed.soundEnabled);
 
       if (data.activeInnings?.current_bowler_id) {
         setSelectedBowlerId(data.activeInnings.current_bowler_id);
@@ -158,31 +192,48 @@ export function LiveScoringView({ matchId, onExit }: LiveScoringViewProps) {
     }
   }, [state?.awaitingNewBowler, state?.legalBalls]);
 
-  // Pre-fill 2nd innings openers when 1st innings completes
+  // Pre-fill next-innings openers when Innings 1, 2 (tied -> Super Over), or 3 (Super Over 1st) completes
   useEffect(() => {
     if (!bundle || !state || !bundle.activeInnings) return;
-    if (state.isCompleted && bundle.activeInnings.innings_number === 1) {
-      const nextBattingIsA = bundle.activeInnings.bowling_team_id === bundle.teamA.id;
-      const nextBatXIIds = nextBattingIsA
-        ? bundle.match.team_a_playing_xi
-        : bundle.match.team_b_playing_xi;
-      const nextBowlXIIds = nextBattingIsA
-        ? bundle.match.team_b_playing_xi
-        : bundle.match.team_a_playing_xi;
+    const innNum = bundle.activeInnings.innings_number;
+    if (!state.isCompleted || (innNum !== 1 && innNum !== 2 && innNum !== 3)) return;
 
-      const nextBatters = (nextBattingIsA ? bundle.teamAPlayers : bundle.teamBPlayers).filter(
-        (p) => nextBatXIIds.length === 0 || nextBatXIIds.includes(p.id)
-      );
-      const nextBowlers = (nextBattingIsA ? bundle.teamBPlayers : bundle.teamAPlayers).filter(
-        (p) => nextBowlXIIds.length === 0 || nextBowlXIIds.includes(p.id)
-      );
+    // For inn 1 -> inn 2: batting = inn1.bowling_team_id
+    // For inn 2 (tie -> SO1): batting = inn2.batting_team_id (chasing team bats 1st in SO)
+    // For inn 3 (SO1 -> SO2): batting = inn3.bowling_team_id
+    const nextBattingTeamId =
+      innNum === 2 ? bundle.activeInnings.batting_team_id : bundle.activeInnings.bowling_team_id;
+    const nextBattingIsA = nextBattingTeamId === bundle.teamA.id;
 
+    const nextBatXIIds = nextBattingIsA
+      ? bundle.match.team_a_playing_xi
+      : bundle.match.team_b_playing_xi;
+    const nextBowlXIIds = nextBattingIsA
+      ? bundle.match.team_b_playing_xi
+      : bundle.match.team_a_playing_xi;
+
+    const nextBatters = (nextBattingIsA ? bundle.teamAPlayers : bundle.teamBPlayers).filter(
+      (p) => nextBatXIIds.length === 0 || nextBatXIIds.includes(p.id)
+    );
+    const nextBowlers = (nextBattingIsA ? bundle.teamBPlayers : bundle.teamAPlayers).filter(
+      (p) => nextBowlXIIds.length === 0 || nextBowlXIIds.includes(p.id)
+    );
+
+    if (innNum === 1) {
       if (nextBatters.length >= 2) {
         if (!inn2StrikerId) setInn2StrikerId(nextBatters[0].id);
         if (!inn2NonStrikerId) setInn2NonStrikerId(nextBatters[1].id);
       }
       if (nextBowlers.length >= 1 && !inn2BowlerId) {
         setInn2BowlerId(nextBowlers[0].id);
+      }
+    } else {
+      if (nextBatters.length >= 2) {
+        setSoStrikerId(nextBatters[0].id);
+        setSoNonStrikerId(nextBatters[1].id);
+      }
+      if (nextBowlers.length >= 1) {
+        setSoBowlerId(nextBowlers[0].id);
       }
     }
   }, [bundle, state?.isCompleted]);
@@ -285,6 +336,54 @@ export function LiveScoringView({ matchId, onExit }: LiveScoringViewProps) {
       });
       setDeliveries(res.updatedDeliveries);
       setSyncState('online');
+
+      // Fire instant LED broadcast FX for 4, 6, Wicket, Wide, and No-Ball
+      const lastComputed = res.state.deliveries.find(
+        (d) => d.clientDeliveryId === newDelivery.clientDeliveryId
+      );
+      if (lastComputed) {
+        const fxClient = getSupabaseClient();
+        const fxKinds: string[] = [];
+        if (lastComputed.isWicket && lastComputed.wicketType !== 'retired_hurt') {
+          fxKinds.push('wicket');
+        } else if (lastComputed.isBoundarySix) {
+          fxKinds.push('six');
+        } else if (lastComputed.isBoundaryFour) {
+          fxKinds.push('four');
+        }
+        if (lastComputed.extraType === 'wide') fxKinds.push('wide');
+        if (lastComputed.extraType === 'no_ball') fxKinds.push('no_ball');
+
+        if (fxClient && fxKinds.length > 0) {
+          const strikerName = bundle.playersById[lastComputed.strikerId]?.full_name ?? 'Batter';
+          const bowlerName = bundle.playersById[lastComputed.bowlerId]?.full_name ?? 'Bowler';
+          const dismissedName = lastComputed.dismissedPlayerId
+            ? bundle.playersById[lastComputed.dismissedPlayerId]?.full_name ?? strikerName
+            : strikerName;
+          const fxChannel = fxClient.channel(`led-fx-${matchId}`);
+          fxChannel.subscribe((status) => {
+            if (status === 'SUBSCRIBED') {
+              void fxChannel
+                .send({
+                  type: 'broadcast',
+                  event: 'delivery_fx',
+                  payload: {
+                    clientDeliveryId: lastComputed.clientDeliveryId,
+                    fxKinds,
+                    totalRuns: lastComputed.totalRuns,
+                    strikerName,
+                    bowlerName,
+                    dismissedName,
+                    wicketType: lastComputed.wicketType,
+                  },
+                })
+                .finally(() => {
+                  window.setTimeout(() => void fxClient.removeChannel(fxChannel), 250);
+                });
+            }
+          });
+        }
+      }
     } catch (err) {
       setDeliveries(prior);
       setOverthrowPending(appliedOverthrow);
@@ -386,6 +485,58 @@ export function LiveScoringView({ matchId, onExit }: LiveScoringViewProps) {
     }
   };
 
+  const handleStartSuperOver1 = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!bundle || !bundle.activeInnings) return;
+    const inn1 = bundle.inningsList.find((i) => i.innings_number === 1);
+    if (!inn1) return;
+    setTransitioning(true);
+    setError(null);
+    try {
+      await startSuperOverInnings1({
+        match: bundle.match,
+        firstInnings: inn1,
+        secondInnings: bundle.activeInnings,
+        openingStrikerId: soStrikerId,
+        openingNonStrikerId: soNonStrikerId,
+        openingBowlerId: soBowlerId,
+      });
+      setSelectedBowlerId(soBowlerId);
+      await loadData();
+    } catch (err) {
+      setError(formatErrorMessage(err, 'Failed to start Super Over.'));
+    } finally {
+      setTransitioning(false);
+    }
+  };
+
+  const handleStartSuperOver2 = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!bundle || !bundle.activeInnings) return;
+    setTransitioning(true);
+    setError(null);
+    try {
+      await startSuperOverInnings2({
+        match: bundle.match,
+        superOverInnings1: {
+          ...bundle.activeInnings,
+          total_runs: state?.totalRuns ?? bundle.activeInnings.total_runs,
+          wickets: state?.wickets ?? bundle.activeInnings.wickets,
+          legal_balls: state?.legalBalls ?? bundle.activeInnings.legal_balls,
+        },
+        openingStrikerId: soStrikerId,
+        openingNonStrikerId: soNonStrikerId,
+        openingBowlerId: soBowlerId,
+      });
+      setSelectedBowlerId(soBowlerId);
+      await loadData();
+    } catch (err) {
+      setError(formatErrorMessage(err, 'Failed to start Super Over chase.'));
+    } finally {
+      setTransitioning(false);
+    }
+  };
+
   const handleFinalizeMatch = async () => {
     if (!bundle || !state) return;
     setTransitioning(true);
@@ -409,6 +560,8 @@ export function LiveScoringView({ matchId, onExit }: LiveScoringViewProps) {
         teamB: bundle.teamB,
         inningsList: updatedInningsList,
         playerOfMatchId: potmId || null,
+        tieBreakerWinnerId: tieBreakWinnerId || null,
+        tieBreakerReason: tieBreakReason,
       });
       onExit();
     } catch (err) {
@@ -459,6 +612,11 @@ export function LiveScoringView({ matchId, onExit }: LiveScoringViewProps) {
   const activeBowler = activeBowlerId ? state.bowlers[activeBowlerId] : null;
 
   const inn1Summary = bundle.inningsList.find((i) => i.innings_number === 1);
+  const inn3Summary = bundle.inningsList.find((i) => i.innings_number === 3);
+  const isKnockout = isKnockoutTournament(tournament);
+  const isSuperOverInnings = activeInnings.innings_number >= 3;
+  const displayMaxOvers = isSuperOverInnings ? 1 : match.overs_per_innings;
+
   const chaseSummary =
     activeInnings.innings_number === 2 && inn1Summary
       ? computeMatchResult({
@@ -471,7 +629,26 @@ export function LiveScoringView({ matchId, onExit }: LiveScoringViewProps) {
           team2Wickets: state.wickets,
           playersPerSide: match.players_per_side,
         })
-      : null;
+      : activeInnings.innings_number === 4 && inn3Summary
+        ? computeSuperOverResult({
+            team1Id: inn3Summary.batting_team_id,
+            team1Name: inn3Summary.batting_team_id === teamA.id ? teamA.name : teamB.name,
+            team1Runs: inn3Summary.total_runs,
+            team2Id: activeInnings.batting_team_id,
+            team2Name: battingTeam.name,
+            team2Runs: state.totalRuns,
+            tieBreakerWinnerId: tieBreakWinnerId || null,
+            tieBreakerReason: tieBreakReason,
+          })
+        : null;
+
+  const isTiedInnings2 =
+    activeInnings.innings_number === 2 && state.isCompleted && chaseSummary?.resultType === 'tie';
+  const isTiedSuperOver =
+    activeInnings.innings_number === 4 &&
+    state.isCompleted &&
+    inn3Summary !== undefined &&
+    state.totalRuns === inn3Summary.total_runs;
 
   return (
     <div className="mx-auto max-w-3xl space-y-4 pb-6">
@@ -488,12 +665,12 @@ export function LiveScoringView({ matchId, onExit }: LiveScoringViewProps) {
 
         <div className="flex items-center gap-2">
           {syncState === 'online' ? (
-            <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-lime-400">
+            <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-sky-400">
               <CheckCircle2 className="h-4 w-4" />
               Online
             </span>
           ) : (
-            <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-sky-400">
+            <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-amber-300">
               <RefreshCw className="h-3.5 w-3.5 animate-spin" />
               Saving...
             </span>
@@ -506,6 +683,141 @@ export function LiveScoringView({ matchId, onExit }: LiveScoringViewProps) {
           {error}
         </div>
       )}
+
+      {/* Backend LED Screen Remote Controller (P4 LED / Normal TV, Size, & View Mode) */}
+      <section className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-slate-800 bg-[#0d1422] px-3.5 py-2.5">
+        <div className="flex flex-wrap items-center gap-1.5">
+          <span className="mr-1 inline-flex items-center gap-1.5 text-xs font-semibold text-slate-300">
+            <Monitor className="h-3.5 w-3.5 text-amber-400" />
+            LED Screen:
+          </span>
+          {(
+            [
+              { id: 'tv', label: 'Live' },
+              { id: 'full', label: 'Scorecard' },
+              { id: 'compact', label: isKnockout ? 'Bracket' : 'Points' },
+              { id: 'result', label: 'Result' },
+            ] as { id: OverlayLayout; label: string }[]
+          ).map((mode) => (
+            <button
+              key={mode.id}
+              type="button"
+              onClick={() => {
+                setLedLayout(mode.id);
+                void updateMatchLedLayout(match.id, mode.id).catch((err) => {
+                  setError(formatErrorMessage(err, 'Failed to switch LED screen mode.'));
+                });
+              }}
+              className={`min-h-[34px] rounded-lg px-2.5 text-xs font-semibold transition ${
+                ledLayout === mode.id
+                  ? 'bg-amber-400 text-slate-950'
+                  : 'border border-slate-700 bg-slate-950 text-slate-300 hover:text-white'
+              }`}
+            >
+              {mode.label}
+            </button>
+          ))}
+        </div>
+
+        <div className="flex flex-wrap items-center gap-1.5">
+          <div className="inline-flex rounded-lg border border-slate-700 bg-slate-950 p-0.5">
+            {(
+              [
+                { id: 'p4', label: 'P4 LED' },
+                { id: 'tv', label: 'Normal TV' },
+              ] as { id: LedScreenType; label: string }[]
+            ).map((opt) => (
+              <button
+                key={opt.id}
+                type="button"
+                onClick={() => {
+                  setScreenType(opt.id);
+                  const nextCfg = { screenType: opt.id, scale: ledScale, soundEnabled };
+                  void broadcastLedConfig(match.id, nextCfg);
+                  void broadcastLedConfig(tournament.id, nextCfg);
+                  void persistTournamentLedConfig(tournament.id, tournament.rules_json, nextCfg);
+                }}
+                className={`min-h-[30px] rounded-md px-2 text-[11px] font-bold transition ${
+                  screenType === opt.id
+                    ? 'bg-sky-400 text-slate-950'
+                    : 'text-slate-300 hover:text-white'
+                }`}
+              >
+                {opt.label}
+              </button>
+            ))}
+          </div>
+          <div className="inline-flex rounded-lg border border-slate-700 bg-slate-950 p-0.5">
+            {(
+              [
+                { id: 'normal', label: 'Normal' },
+                { id: 'xl', label: 'XL Size' },
+              ] as { id: LedDisplayScale; label: string }[]
+            ).map((opt) => (
+              <button
+                key={opt.id}
+                type="button"
+                onClick={() => {
+                  setLedScale(opt.id);
+                  const nextCfg = { screenType, scale: opt.id, soundEnabled };
+                  void broadcastLedConfig(match.id, nextCfg);
+                  void broadcastLedConfig(tournament.id, nextCfg);
+                  void persistTournamentLedConfig(tournament.id, tournament.rules_json, nextCfg);
+                }}
+                className={`min-h-[30px] rounded-md px-2 text-[11px] font-bold transition ${
+                  ledScale === opt.id
+                    ? 'bg-amber-400 text-slate-950'
+                    : 'text-slate-300 hover:text-white'
+                }`}
+              >
+                {opt.label}
+              </button>
+            ))}
+          </div>
+          <button
+            type="button"
+            onClick={() => {
+              const nextSound = !soundEnabled;
+              setSoundEnabled(nextSound);
+              const nextCfg = { screenType, scale: ledScale, soundEnabled: nextSound };
+              void broadcastLedConfig(match.id, nextCfg);
+              void broadcastLedConfig(tournament.id, nextCfg);
+              void persistTournamentLedConfig(tournament.id, tournament.rules_json, nextCfg);
+            }}
+            className={`inline-flex min-h-[34px] items-center gap-1 rounded-lg border px-2.5 text-xs font-bold transition ${
+              soundEnabled
+                ? 'border-amber-400/50 bg-amber-400/15 text-amber-300'
+                : 'border-slate-700 bg-slate-950 text-slate-400'
+            }`}
+          >
+            {soundEnabled ? <Volume2 className="h-3.5 w-3.5" /> : <VolumeX className="h-3.5 w-3.5" />}
+            {soundEnabled ? 'Sound On' : 'Muted'}
+          </button>
+          <button
+            type="button"
+            onClick={() => {
+              const url = buildLedScreenUrl(match.id, screenType, ledScale);
+              void navigator.clipboard?.writeText(url).then(() => {
+                setCopiedLedUrl(true);
+                window.setTimeout(() => setCopiedLedUrl(false), 1800);
+              });
+            }}
+            className="inline-flex min-h-[34px] items-center gap-1 rounded-lg border border-slate-700 bg-slate-950 px-2.5 text-xs font-semibold text-slate-200 hover:text-white"
+          >
+            {copiedLedUrl ? <Check className="h-3.5 w-3.5 text-amber-400" /> : <Copy className="h-3.5 w-3.5" />}
+            {copiedLedUrl ? 'Copied' : 'Copy Link'}
+          </button>
+          <a
+            href={buildLedScreenUrl(match.id, screenType, ledScale)}
+            target="_blank"
+            rel="noopener noreferrer"
+            className="inline-flex min-h-[34px] items-center gap-1.5 rounded-lg border border-sky-400/40 bg-sky-500/15 px-3 text-xs font-bold text-sky-200 hover:bg-sky-500/25 whitespace-nowrap"
+          >
+            <Monitor className="h-3.5 w-3.5" />
+            Open LED
+          </a>
+        </div>
+      </section>
 
       {/* Broadcast Scoreboard Header */}
       <section className="rounded-xl border border-slate-800 bg-[#0d1422] p-4 sm:p-5">
@@ -521,8 +833,14 @@ export function LiveScoringView({ matchId, onExit }: LiveScoringViewProps) {
             <div>
               <p className="text-xs text-slate-400">
                 Match {match.match_number} ·{' '}
-                {activeInnings.innings_number === 1 ? '1st Innings' : '2nd Innings'} · vs{' '}
-                {bowlingTeam.short_code}
+                {activeInnings.innings_number === 1
+                  ? '1st Innings'
+                  : activeInnings.innings_number === 2
+                    ? '2nd Innings'
+                    : activeInnings.innings_number === 3
+                      ? 'Super Over · 1st Inns'
+                      : 'Super Over · Chase'}{' '}
+                · vs {bowlingTeam.short_code}
               </p>
               <h1 className="font-display text-lg font-bold text-white">{battingTeam.name}</h1>
             </div>
@@ -531,10 +849,10 @@ export function LiveScoringView({ matchId, onExit }: LiveScoringViewProps) {
           <div className="text-right">
             <p className="font-mono-num text-3xl font-extrabold tracking-tight text-white sm:text-4xl">
               {state.totalRuns}
-              <span className="text-lime-400">/{state.wickets}</span>
+              <span className="text-amber-400">/{state.wickets}</span>
             </p>
             <p className="font-mono-num text-xs text-slate-300">
-              Overs {state.oversDisplay} / {match.overs_per_innings} · CRR{' '}
+              Overs {state.oversDisplay} / {displayMaxOvers} · CRR{' '}
               {state.currentRunRate.toFixed(2)}
             </p>
           </div>
@@ -542,7 +860,7 @@ export function LiveScoringView({ matchId, onExit }: LiveScoringViewProps) {
 
         {state.targetRuns !== null && (
           <div className="mt-3 flex flex-wrap items-center justify-between gap-2 border-t border-slate-800/80 pt-3 text-xs">
-            <span className="font-semibold text-lime-300">
+            <span className="font-semibold text-amber-300">
               Target <span className="font-mono-num">{state.targetRuns}</span> · Need{' '}
               <span className="font-mono-num">{state.runsRequired}</span> off{' '}
               <span className="font-mono-num">{state.ballsRemaining}</span> balls
@@ -571,7 +889,7 @@ export function LiveScoringView({ matchId, onExit }: LiveScoringViewProps) {
                   <div className="min-w-0">
                     <p className="truncate text-sm font-bold text-white">
                       {playersById[b.playerId]?.full_name ?? 'Batter'}
-                      {idx === 0 && <span className="ml-1 text-lime-400">*</span>}
+                      {idx === 0 && <span className="ml-1 text-amber-400">*</span>}
                     </p>
                     <p className="font-mono-num text-[11px] text-slate-400">
                       4s: {b.fours} · 6s: {b.sixes} · SR {b.strikeRate.toFixed(1)}
@@ -604,7 +922,7 @@ export function LiveScoringView({ matchId, onExit }: LiveScoringViewProps) {
               <button
                 type="button"
                 onClick={() => setShowBowlerModal('optional')}
-                className="inline-flex min-h-[38px] items-center gap-1 rounded-lg border border-slate-700 bg-slate-900 px-2.5 text-xs font-semibold text-slate-200 hover:border-lime-400/50"
+                className="inline-flex min-h-[38px] items-center gap-1 rounded-lg border border-slate-700 bg-slate-900 px-2.5 text-xs font-semibold text-slate-200 hover:border-amber-400/50"
               >
                 <ArrowLeftRight className="h-3.5 w-3.5" />
                 Change
@@ -626,7 +944,7 @@ export function LiveScoringView({ matchId, onExit }: LiveScoringViewProps) {
                         d.isWicket
                           ? 'bg-red-500/25 text-red-200 border border-red-400/40'
                           : d.isBoundarySix
-                            ? 'bg-lime-400 text-slate-950'
+                            ? 'bg-amber-400 text-slate-950'
                             : d.isBoundaryFour
                               ? 'bg-sky-400/20 text-sky-200 border border-sky-400/40'
                               : 'bg-slate-900 text-slate-200 border border-slate-700'
@@ -645,13 +963,13 @@ export function LiveScoringView({ matchId, onExit }: LiveScoringViewProps) {
       {/* Scoring Keypad OR Innings Transition / Match Result */}
       {state.isCompleted ? (
         activeInnings.innings_number === 1 ? (
-          <section className="space-y-4 rounded-xl border border-lime-500/30 bg-[#0d1422] p-5">
+          <section className="space-y-4 rounded-xl border border-amber-500/30 bg-[#0d1422] p-5">
             <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-800 pb-3">
               <div>
                 <h2 className="font-display text-base font-bold text-white">
                   1st Innings Complete ({state.totalRuns}/{state.wickets})
                 </h2>
-                <p className="text-xs text-lime-300">
+                <p className="text-xs text-amber-300">
                   Target for {bowlingTeam.name}:{' '}
                   <strong className="font-mono-num">{state.totalRuns + 1}</strong> runs in{' '}
                   {match.overs_per_innings} overs
@@ -725,21 +1043,23 @@ export function LiveScoringView({ matchId, onExit }: LiveScoringViewProps) {
               <button
                 type="submit"
                 disabled={transitioning}
-                className="min-h-[48px] rounded-xl bg-lime-400 text-sm font-bold text-slate-950 hover:bg-lime-300 disabled:opacity-50 sm:col-span-3"
+                className="min-h-[48px] rounded-xl bg-amber-400 text-sm font-bold text-slate-950 hover:bg-amber-300 disabled:opacity-50 sm:col-span-3"
               >
                 {transitioning ? 'Starting 2nd Innings...' : 'Start 2nd Innings'}
               </button>
             </form>
           </section>
-        ) : (
-          <section className="space-y-4 rounded-xl border border-lime-500/30 bg-[#0d1422] p-5">
+        ) : activeInnings.innings_number === 3 ? (
+          <section className="space-y-4 rounded-xl border border-sky-400/40 bg-[#0d1422] p-5">
             <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-800 pb-3">
               <div>
-                <h2 className="font-display text-lg font-bold text-white">
-                  {chaseSummary?.summaryText ?? 'Match Completed'}
+                <h2 className="font-display text-base font-bold text-white">
+                  Super Over 1st Innings Complete ({state.totalRuns}/{state.wickets})
                 </h2>
-                <p className="text-xs text-slate-400">
-                  Confirm Player of the Match and finalize tournament points table
+                <p className="text-xs text-sky-300">
+                  Target for {bowlingTeam.name}:{' '}
+                  <strong className="font-mono-num">{state.totalRuns + 1}</strong> runs in 1 Over
+                  (2 wickets max)
                 </p>
               </div>
               <button
@@ -751,6 +1071,218 @@ export function LiveScoringView({ matchId, onExit }: LiveScoringViewProps) {
                 Undo Last Ball
               </button>
             </div>
+
+            <form onSubmit={handleStartSuperOver2} className="grid gap-3 sm:grid-cols-3">
+              <div>
+                <label className="mb-1 block text-xs font-medium text-slate-300">
+                  {bowlingTeam.short_code} Striker
+                </label>
+                <select
+                  required
+                  value={soStrikerId}
+                  onChange={(e) => setSoStrikerId(e.target.value)}
+                  className="min-h-[42px] w-full rounded-lg border border-slate-700 bg-slate-950 px-2.5 text-xs text-white"
+                >
+                  {bowlingXIPlayers.map((p) => (
+                    <option key={p.id} value={p.id}>
+                      {p.full_name}
+                    </option>
+                  ))}
+                </select>
+              </div>
+              <div>
+                <label className="mb-1 block text-xs font-medium text-slate-300">
+                  {bowlingTeam.short_code} Non-Striker
+                </label>
+                <select
+                  required
+                  value={soNonStrikerId}
+                  onChange={(e) => setSoNonStrikerId(e.target.value)}
+                  className="min-h-[42px] w-full rounded-lg border border-slate-700 bg-slate-950 px-2.5 text-xs text-white"
+                >
+                  {bowlingXIPlayers
+                    .filter((p) => p.id !== soStrikerId)
+                    .map((p) => (
+                      <option key={p.id} value={p.id}>
+                        {p.full_name}
+                      </option>
+                    ))}
+                </select>
+              </div>
+              <div>
+                <label className="mb-1 block text-xs font-medium text-slate-300">
+                  {battingTeam.short_code} Super Over Bowler
+                </label>
+                <select
+                  required
+                  value={soBowlerId}
+                  onChange={(e) => setSoBowlerId(e.target.value)}
+                  className="min-h-[42px] w-full rounded-lg border border-slate-700 bg-slate-950 px-2.5 text-xs text-white"
+                >
+                  {battingXIPlayers.map((p) => (
+                    <option key={p.id} value={p.id}>
+                      {p.full_name}
+                    </option>
+                  ))}
+                </select>
+              </div>
+
+              <button
+                type="submit"
+                disabled={transitioning}
+                className="min-h-[48px] rounded-xl bg-amber-400 text-sm font-bold text-slate-950 hover:bg-amber-300 disabled:opacity-50 sm:col-span-3"
+              >
+                {transitioning ? 'Starting Super Over Chase...' : 'Start Super Over Chase'}
+              </button>
+            </form>
+          </section>
+        ) : isTiedInnings2 ? (
+          <section className="space-y-4 rounded-xl border border-sky-400/50 bg-[#0d1422] p-5">
+            <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-800 pb-3">
+              <div>
+                <h2 className="font-display text-lg font-bold text-amber-400">
+                  Match Tied ({inn1Summary?.total_runs} vs {state.totalRuns}) — Super Over!
+                </h2>
+                <p className="text-xs text-slate-300">
+                  {battingTeam.name} (chasing side) bats 1st in the 1-over Super Over (2 wickets max).
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => void handleUndo()}
+                className="inline-flex min-h-[38px] items-center gap-1.5 rounded-lg border border-slate-700 px-3 text-xs font-semibold text-slate-300 hover:text-white"
+              >
+                <RotateCcw className="h-3.5 w-3.5" />
+                Undo Last Ball
+              </button>
+            </div>
+
+            <form onSubmit={handleStartSuperOver1} className="grid gap-3 sm:grid-cols-3">
+              <div>
+                <label className="mb-1 block text-xs font-medium text-slate-300">
+                  {battingTeam.short_code} Striker
+                </label>
+                <select
+                  required
+                  value={soStrikerId}
+                  onChange={(e) => setSoStrikerId(e.target.value)}
+                  className="min-h-[42px] w-full rounded-lg border border-slate-700 bg-slate-950 px-2.5 text-xs text-white"
+                >
+                  {battingXIPlayers.map((p) => (
+                    <option key={p.id} value={p.id}>
+                      {p.full_name}
+                    </option>
+                  ))}
+                </select>
+              </div>
+              <div>
+                <label className="mb-1 block text-xs font-medium text-slate-300">
+                  {battingTeam.short_code} Non-Striker
+                </label>
+                <select
+                  required
+                  value={soNonStrikerId}
+                  onChange={(e) => setSoNonStrikerId(e.target.value)}
+                  className="min-h-[42px] w-full rounded-lg border border-slate-700 bg-slate-950 px-2.5 text-xs text-white"
+                >
+                  {battingXIPlayers
+                    .filter((p) => p.id !== soStrikerId)
+                    .map((p) => (
+                      <option key={p.id} value={p.id}>
+                        {p.full_name}
+                      </option>
+                    ))}
+                </select>
+              </div>
+              <div>
+                <label className="mb-1 block text-xs font-medium text-slate-300">
+                  {bowlingTeam.short_code} Super Over Bowler
+                </label>
+                <select
+                  required
+                  value={soBowlerId}
+                  onChange={(e) => setSoBowlerId(e.target.value)}
+                  className="min-h-[42px] w-full rounded-lg border border-slate-700 bg-slate-950 px-2.5 text-xs text-white"
+                >
+                  {bowlingXIPlayers.map((p) => (
+                    <option key={p.id} value={p.id}>
+                      {p.full_name}
+                    </option>
+                  ))}
+                </select>
+              </div>
+
+              <button
+                type="submit"
+                disabled={transitioning}
+                className="min-h-[48px] rounded-xl bg-amber-400 text-sm font-black text-slate-950 hover:bg-amber-300 disabled:opacity-50 sm:col-span-3"
+              >
+                {transitioning ? 'Starting Super Over...' : 'Start Super Over (1 Over)'}
+              </button>
+            </form>
+
+            {!isKnockout && (
+              <div className="border-t border-slate-800 pt-3">
+                <button
+                  type="button"
+                  disabled={transitioning}
+                  onClick={() => void handleFinalizeMatch()}
+                  className="min-h-[40px] w-full rounded-lg border border-slate-700 bg-slate-950 text-xs font-semibold text-slate-300 hover:text-white"
+                >
+                  Or End League Match as Tie (Share Points)
+                </button>
+              </div>
+            )}
+          </section>
+        ) : (
+          <section className="space-y-4 rounded-xl border border-amber-500/30 bg-[#0d1422] p-5">
+            <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-800 pb-3">
+              <div>
+                <h2 className="font-display text-lg font-bold text-white">
+                  {chaseSummary?.summaryText ?? 'Match Completed'}
+                </h2>
+                <p className="text-xs text-slate-400">
+                  {isKnockout
+                    ? 'Confirm Player of the Match and advance the winner in the Knockout Bracket'
+                    : 'Confirm Player of the Match and finalize tournament points table'}
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => void handleUndo()}
+                className="inline-flex min-h-[38px] items-center gap-1.5 rounded-lg border border-slate-700 px-3 text-xs font-semibold text-slate-300 hover:text-white"
+              >
+                <RotateCcw className="h-3.5 w-3.5" />
+                Undo Last Ball
+              </button>
+            </div>
+
+            {isTiedSuperOver && (
+              <div className="space-y-3 rounded-lg border border-amber-400/40 bg-amber-950/20 p-3.5">
+                <p className="text-xs font-bold text-amber-300">
+                  Super Over Also Tied! Select tie-breaker winner to advance:
+                </p>
+                <div className="grid gap-2 sm:grid-cols-2">
+                  <select
+                    required
+                    value={tieBreakWinnerId}
+                    onChange={(e) => setTieBreakWinnerId(e.target.value)}
+                    className="min-h-[40px] rounded-lg border border-slate-700 bg-slate-950 px-2.5 text-xs text-white"
+                  >
+                    <option value="">Select Winning Team...</option>
+                    <option value={teamA.id}>{teamA.name}</option>
+                    <option value={teamB.id}>{teamB.name}</option>
+                  </select>
+                  <input
+                    type="text"
+                    value={tieBreakReason}
+                    onChange={(e) => setTieBreakReason(e.target.value)}
+                    placeholder="boundary count / coin toss"
+                    className="min-h-[40px] rounded-lg border border-slate-700 bg-slate-950 px-2.5 text-xs text-white"
+                  />
+                </div>
+              </div>
+            )}
 
             <div>
               <label className="mb-1 block text-xs font-medium text-slate-300">
@@ -772,11 +1304,15 @@ export function LiveScoringView({ matchId, onExit }: LiveScoringViewProps) {
 
             <button
               type="button"
-              disabled={transitioning}
+              disabled={transitioning || (isTiedSuperOver && !tieBreakWinnerId)}
               onClick={() => void handleFinalizeMatch()}
-              className="min-h-[48px] w-full rounded-xl bg-lime-400 text-sm font-bold text-slate-950 hover:bg-lime-300 disabled:opacity-50"
+              className="min-h-[48px] w-full rounded-xl bg-amber-400 text-sm font-bold text-slate-950 hover:bg-amber-300 disabled:opacity-50"
             >
-              {transitioning ? 'Updating Points Table...' : 'Declare Result & Update Points'}
+              {transitioning
+                ? 'Saving Result...'
+                : isKnockout
+                  ? 'Declare Winner & Advance Bracket'
+                  : 'Declare Result & Update Points'}
             </button>
           </section>
         )
@@ -813,7 +1349,7 @@ export function LiveScoringView({ matchId, onExit }: LiveScoringViewProps) {
                   runs === 4
                     ? 'border-sky-400/50 bg-sky-500/15 text-sky-200 hover:bg-sky-500/25'
                     : runs === 6
-                      ? 'border-lime-400 bg-lime-400 text-slate-950 hover:bg-lime-300'
+                      ? 'border-amber-400 bg-amber-400 text-slate-950 hover:bg-amber-300'
                       : 'border-slate-700 bg-slate-950 text-white hover:border-slate-500'
                 }`}
               >
@@ -828,7 +1364,7 @@ export function LiveScoringView({ matchId, onExit }: LiveScoringViewProps) {
               type="button"
               disabled={syncState === 'saving'}
               onClick={() => setExtrasModal('wide')}
-              className="min-h-[52px] rounded-xl border border-amber-400/40 bg-amber-500/10 text-xs font-extrabold text-amber-200 active:scale-[0.97] disabled:opacity-60"
+              className="min-h-[52px] rounded-xl border border-orange-400/40 bg-orange-500/15 text-xs font-extrabold text-orange-200 active:scale-[0.97] disabled:opacity-60"
             >
               WD
             </button>
@@ -836,7 +1372,7 @@ export function LiveScoringView({ matchId, onExit }: LiveScoringViewProps) {
               type="button"
               disabled={syncState === 'saving'}
               onClick={() => setExtrasModal('no_ball')}
-              className="min-h-[52px] rounded-xl border border-amber-400/40 bg-amber-500/10 text-xs font-extrabold text-amber-200 active:scale-[0.97] disabled:opacity-60"
+              className="min-h-[52px] rounded-xl border border-orange-400/40 bg-orange-500/15 text-xs font-extrabold text-orange-200 active:scale-[0.97] disabled:opacity-60"
             >
               NB
             </button>
@@ -898,7 +1434,7 @@ export function LiveScoringView({ matchId, onExit }: LiveScoringViewProps) {
               type="button"
               disabled={transitioning || syncState === 'saving'}
               onClick={() => void handleEndInningsManual()}
-              className="inline-flex min-h-[44px] items-center justify-center gap-1.5 rounded-lg border border-slate-700 bg-slate-950 text-xs font-semibold text-amber-300 hover:text-amber-200 disabled:opacity-40"
+              className="inline-flex min-h-[44px] items-center justify-center gap-1.5 rounded-lg border border-slate-700 bg-slate-950 text-xs font-semibold text-orange-300 hover:text-orange-200 disabled:opacity-40"
             >
               <Flag className="h-3.5 w-3.5" />
               End Innings
@@ -927,7 +1463,7 @@ export function LiveScoringView({ matchId, onExit }: LiveScoringViewProps) {
           battingXIPlayers={battingXIPlayers}
           bowlingXIPlayers={bowlingXIPlayers}
           playersById={playersById}
-          maxWickets={Math.max(1, match.players_per_side - 1)}
+          maxWickets={rules?.maxWickets ?? Math.max(1, match.players_per_side - 1)}
           onClose={() => setShowWicketModal(false)}
           onSubmit={(payload) => {
             setShowWicketModal(false);
@@ -950,7 +1486,7 @@ export function LiveScoringView({ matchId, onExit }: LiveScoringViewProps) {
         <BowlerSelectModal
           bowlingXIPlayers={bowlingXIPlayers}
           state={state}
-          maxOversPerBowler={match.max_overs_per_bowler}
+          maxOversPerBowler={rules?.maxOversPerBowler ?? match.max_overs_per_bowler}
           required={showBowlerModal === 'required'}
           onClose={() => setShowBowlerModal(null)}
           onSelect={(bowlerId) => {

@@ -251,7 +251,7 @@ export function MatchSetupWizard({ match, onCancel, onStarted }: MatchSetupWizar
                       {side.team.name} Playing XI
                     </h2>
                   </div>
-                  <span className="text-xs font-semibold text-lime-400 font-mono-num">
+                  <span className="text-xs font-semibold text-amber-400 font-mono-num">
                     {side.selected.length} / {playersPerSide}
                   </span>
                 </div>
@@ -271,7 +271,7 @@ export function MatchSetupWizard({ match, onCancel, onStarted }: MatchSetupWizar
                           onClick={() => togglePlayer(side.label, p.id)}
                           className={`flex min-h-[44px] items-center justify-between gap-2 rounded-lg border px-3 py-2 text-left text-xs transition ${
                             picked
-                              ? 'border-lime-400/60 bg-lime-400/10 text-white'
+                              ? 'border-amber-400/60 bg-amber-400/10 text-white'
                               : 'border-slate-800 bg-slate-950/60 text-slate-400 hover:text-slate-200'
                           }`}
                         >
@@ -280,7 +280,7 @@ export function MatchSetupWizard({ match, onCancel, onStarted }: MatchSetupWizar
                             {p.is_captain ? ' (C)' : ''}
                             {p.is_wicket_keeper ? ' (WK)' : ''}
                           </span>
-                          {picked && <Check className="h-3.5 w-3.5 shrink-0 text-lime-400" />}
+                          {picked && <Check className="h-3.5 w-3.5 shrink-0 text-amber-400" />}
                         </button>
                       );
                     })}
@@ -320,7 +320,7 @@ export function MatchSetupWizard({ match, onCancel, onStarted }: MatchSetupWizar
                         onClick={() => setTossDecision(choice)}
                         className={`min-h-[42px] rounded-lg border text-xs font-bold uppercase transition ${
                           tossDecision === choice
-                            ? 'border-lime-400 bg-lime-400 text-slate-950'
+                            ? 'border-amber-400 bg-amber-400 text-slate-950'
                             : 'border-slate-700 bg-slate-950 text-slate-300'
                         }`}
                       >
@@ -418,7 +418,7 @@ export function MatchSetupWizard({ match, onCancel, onStarted }: MatchSetupWizar
             <button
               type="submit"
               disabled={saving || battingXIPlayers.length < 2 || bowlingXIPlayers.length < 1}
-              className="inline-flex min-h-[44px] items-center gap-2 rounded-lg bg-lime-400 px-6 py-2 text-sm font-bold text-slate-950 transition hover:bg-lime-300 disabled:opacity-50"
+              className="inline-flex min-h-[44px] items-center gap-2 rounded-lg bg-amber-400 px-6 py-2 text-sm font-bold text-slate-950 transition hover:bg-amber-300 disabled:opacity-50"
             >
               <Play className="h-4 w-4" />
               {saving ? 'Starting Match...' : 'Start Match'}

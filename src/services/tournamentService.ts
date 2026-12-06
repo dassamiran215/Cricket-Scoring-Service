@@ -70,6 +70,7 @@ export interface CreateTournamentInput {
   pointsWin: number;
   pointsTie: number;
   pointsNoResult: number;
+  formatMode?: 'league' | 'knockout';
   rulesSummary?: string;
 }
 
@@ -78,6 +79,22 @@ export async function createTournament(input: CreateTournamentInput): Promise<To
   const {
     data: { user },
   } = await client.auth.getUser();
+
+  const formatMode = input.formatMode ?? 'league';
+  const rulesJson: Record<string, unknown> = {
+    ...(input.rulesSummary ? { notes: input.rulesSummary.trim() } : {}),
+    formatMode,
+    ...(formatMode === 'knockout'
+      ? {
+          knockout: {
+            formatMode: 'knockout',
+            round1Locked: false,
+            rounds: [],
+            activeWheelDraw: null,
+          },
+        }
+      : {}),
+  };
 
   const { data, error } = await client
     .from('tournaments')
@@ -96,7 +113,7 @@ export async function createTournament(input: CreateTournamentInput): Promise<To
       points_win: input.pointsWin,
       points_tie: input.pointsTie,
       points_no_result: input.pointsNoResult,
-      rules_json: input.rulesSummary ? { notes: input.rulesSummary.trim() } : {},
+      rules_json: rulesJson,
       status: 'upcoming',
       created_by: user?.id ?? null,
     })
@@ -167,7 +184,7 @@ export async function createTeam(input: CreateTeamInput): Promise<Team> {
       short_code: shortCode,
       logo_url: sanitizeHttpUrl(input.logoUrl),
       home_village: (input.homeVillage ?? '').trim(),
-      primary_color: input.primaryColor || '#84cc16',
+      primary_color: input.primaryColor || '#fbbf24',
       created_by: user?.id ?? null,
     })
     .select()

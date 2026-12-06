@@ -4,6 +4,7 @@ export interface InningsRules {
   totalOvers: number;
   maxOversPerBowler: number;
   playersPerSide: number;
+  maxWickets?: number;
   wideRuns: number;
   noBallRuns: number;
   targetRuns: number | null;
@@ -288,7 +289,10 @@ export function replayInnings(
     .sort((a, b) => a.sequenceNo - b.sequenceNo);
 
   const seenClientIds = new Set<string>();
-  const maxWickets = Math.max(1, rules.playersPerSide - 1);
+  const maxWickets =
+    typeof rules.maxWickets === 'number'
+      ? Math.max(1, rules.maxWickets)
+      : Math.max(1, rules.playersPerSide - 1);
   const maxLegalBalls = Math.max(1, rules.totalOvers * 6);
 
   const batters: Record<string, ComputedBatterStat> = {};
@@ -809,6 +813,69 @@ export function computeMatchResult(params: {
     resultType: 'tie',
     resultMargin: 0,
     summaryText: 'Match tied',
+  };
+}
+
+export function computeSuperOverResult(params: {
+  team1Id: string;
+  team1Name: string;
+  team1Runs: number;
+  team2Id: string;
+  team2Name: string;
+  team2Runs: number;
+  tieBreakerWinnerId?: string | null;
+  tieBreakerReason?: string;
+}): {
+  winnerTeamId: string | null;
+  resultType: 'super_over' | 'tie';
+  resultMargin: number;
+  summaryText: string;
+} {
+  const {
+    team1Id,
+    team1Name,
+    team1Runs,
+    team2Id,
+    team2Name,
+    team2Runs,
+    tieBreakerWinnerId,
+    tieBreakerReason,
+  } = params;
+
+  if (team2Runs > team1Runs) {
+    return {
+      winnerTeamId: team2Id,
+      resultType: 'super_over',
+      resultMargin: team2Runs - team1Runs,
+      summaryText: `${team2Name} won the Super Over`,
+    };
+  }
+
+  if (team1Runs > team2Runs) {
+    return {
+      winnerTeamId: team1Id,
+      resultType: 'super_over',
+      resultMargin: team1Runs - team2Runs,
+      summaryText: `${team1Name} won the Super Over`,
+    };
+  }
+
+  if (tieBreakerWinnerId) {
+    const winName = tieBreakerWinnerId === team1Id ? team1Name : team2Name;
+    const reasonText = tieBreakerReason?.trim() ? ` (${tieBreakerReason.trim()})` : ' (tie-break)';
+    return {
+      winnerTeamId: tieBreakerWinnerId,
+      resultType: 'super_over',
+      resultMargin: 0,
+      summaryText: `${winName} won Super Over${reasonText}`,
+    };
+  }
+
+  return {
+    winnerTeamId: null,
+    resultType: 'tie',
+    resultMargin: 0,
+    summaryText: 'Super Over tied',
   };
 }
 

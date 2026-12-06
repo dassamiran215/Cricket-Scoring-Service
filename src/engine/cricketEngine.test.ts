@@ -3,6 +3,7 @@ import test from 'node:test';
 import {
   computeMatchResult,
   computeNetRunRate,
+  computeSuperOverResult,
   editDeliveryAndRecalculate,
   replayInnings,
   undoLastDelivery,
@@ -278,4 +279,34 @@ test('match result summary and Net Run Rate calculation', () => {
     ballsBowled: 60,
   });
   assert.equal(nrr, 3);
+});
+
+test('Super Over innings stops at 2 wickets and computes Super Over result', () => {
+  const soRules: InningsRules = {
+    ...baseRules,
+    totalOvers: 1,
+    maxOversPerBowler: 1,
+    playersPerSide: 11,
+    maxWickets: 2,
+  };
+  const soState = replayInnings(soRules, [
+    ball(1, { runsOffBat: 6 }),
+    ball(2, { isWicket: true, wicketType: 'bowled', dismissedPlayerId: 'p1', newBatsmanId: 'p3' }),
+    ball(3, { isWicket: true, wicketType: 'caught', dismissedPlayerId: 'p3' }),
+  ]);
+  assert.equal(soState.wickets, 2);
+  assert.equal(soState.isCompleted, true);
+  assert.equal(soState.completionReason, 'all_out');
+
+  const res = computeSuperOverResult({
+    team1Id: 't1',
+    team1Name: 'Alpha',
+    team1Runs: 10,
+    team2Id: 't2',
+    team2Name: 'Bravo',
+    team2Runs: 12,
+  });
+  assert.equal(res.winnerTeamId, 't2');
+  assert.equal(res.resultType, 'super_over');
+  assert.equal(res.summaryText, 'Bravo won the Super Over');
 });

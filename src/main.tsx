@@ -16,7 +16,7 @@ class AppErrorBoundary extends Component<{ children: ReactNode }, ErrorBoundaryS
   }
 
   componentDidCatch(error: Error, info: ErrorInfo) {
-    console.error('CricPulse runtime error:', error, info);
+    console.error('Shop Steward Cricket runtime error:', error, info);
   }
 
   render() {
@@ -24,12 +24,12 @@ class AppErrorBoundary extends Component<{ children: ReactNode }, ErrorBoundaryS
       return (
         <div className="flex min-h-screen items-center justify-center bg-[#070b12] p-6 text-slate-100">
           <div className="max-w-md rounded-xl border border-red-500/30 bg-[#0d1422] p-6">
-            <h1 className="text-lg font-bold text-white">Unable to Load CricPulse</h1>
+            <h1 className="text-lg font-bold text-white">Unable to Load Shop Steward Cricket</h1>
             <p className="mt-2 text-sm text-slate-300">{this.state.message}</p>
             <button
               type="button"
               onClick={() => window.location.reload()}
-              className="mt-4 rounded-lg bg-lime-400 px-4 py-2 text-xs font-bold text-slate-950"
+              className="mt-4 rounded-lg bg-amber-400 px-4 py-2 text-xs font-bold text-slate-950 hover:bg-amber-300"
             >
               Reload Page
             </button>

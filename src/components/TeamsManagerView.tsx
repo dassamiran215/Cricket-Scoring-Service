@@ -16,7 +16,7 @@ interface TeamsManagerViewProps {
   schemaReady: boolean;
 }
 
-const COLOR_SWATCHES = ['#84cc16', '#38bdf8', '#f59e0b', '#f43f5e', '#a78bfa', '#2dd4bf'];
+const COLOR_SWATCHES = ['#fbbf24', '#38bdf8', '#f43f5e', '#a78bfa', '#fb923c', '#e2e8f0'];
 
 export function TeamsManagerView({ profile, schemaReady }: TeamsManagerViewProps) {
   const canEdit = profile?.role === 'admin' || profile?.role === 'scorer';
@@ -34,7 +34,7 @@ export function TeamsManagerView({ profile, schemaReady }: TeamsManagerViewProps
   const [shortCode, setShortCode] = useState('');
   const [homeVillage, setHomeVillage] = useState('');
   const [logoUrl, setLogoUrl] = useState('');
-  const [primaryColor, setPrimaryColor] = useState('#84cc16');
+  const [primaryColor, setPrimaryColor] = useState('#fbbf24');
   const [savingTeam, setSavingTeam] = useState(false);
 
   // New player form
@@ -187,7 +187,7 @@ export function TeamsManagerView({ profile, schemaReady }: TeamsManagerViewProps
           <button
             type="button"
             onClick={() => setShowNewTeam((v) => !v)}
-            className="inline-flex min-h-[42px] items-center gap-2 rounded-lg bg-lime-400 px-4 py-2 text-xs font-bold text-slate-950 transition hover:bg-lime-300 whitespace-nowrap"
+            className="inline-flex min-h-[42px] items-center gap-2 rounded-lg bg-amber-400 px-4 py-2 text-xs font-bold text-slate-950 transition hover:bg-amber-300 whitespace-nowrap"
           >
             <Plus className="h-4 w-4" />
             {showNewTeam ? 'Close Form' : 'New Team'}
@@ -214,7 +214,7 @@ export function TeamsManagerView({ profile, schemaReady }: TeamsManagerViewProps
               value={teamName}
               onChange={(e) => setTeamName(e.target.value)}
               placeholder="Royal Village Strikers"
-              className="min-h-[42px] w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-white placeholder-slate-500 focus:border-lime-400 focus:outline-none"
+              className="min-h-[42px] w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-white placeholder-slate-500 focus:border-amber-400 focus:outline-none"
             />
           </div>
           <div>
@@ -228,7 +228,7 @@ export function TeamsManagerView({ profile, schemaReady }: TeamsManagerViewProps
               value={shortCode}
               onChange={(e) => setShortCode(e.target.value.toUpperCase())}
               placeholder="RVS"
-              className="min-h-[42px] w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm uppercase text-white placeholder-slate-500 focus:border-lime-400 focus:outline-none"
+              className="min-h-[42px] w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm uppercase text-white placeholder-slate-500 focus:border-amber-400 focus:outline-none"
             />
           </div>
           <div>
@@ -240,7 +240,7 @@ export function TeamsManagerView({ profile, schemaReady }: TeamsManagerViewProps
               value={homeVillage}
               onChange={(e) => setHomeVillage(e.target.value)}
               placeholder="Pune Rural"
-              className="min-h-[42px] w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-white placeholder-slate-500 focus:border-lime-400 focus:outline-none"
+              className="min-h-[42px] w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-white placeholder-slate-500 focus:border-amber-400 focus:outline-none"
             />
           </div>
           <div>
@@ -252,7 +252,7 @@ export function TeamsManagerView({ profile, schemaReady }: TeamsManagerViewProps
               value={logoUrl}
               onChange={(e) => setLogoUrl(e.target.value)}
               placeholder="https://..."
-              className="min-h-[42px] w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-white placeholder-slate-500 focus:border-lime-400 focus:outline-none"
+              className="min-h-[42px] w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-white placeholder-slate-500 focus:border-amber-400 focus:outline-none"
             />
           </div>
 
@@ -275,7 +275,7 @@ export function TeamsManagerView({ profile, schemaReady }: TeamsManagerViewProps
             <button
               type="submit"
               disabled={savingTeam}
-              className="min-h-[42px] rounded-lg bg-lime-400 px-5 py-2 text-xs font-bold text-slate-950 transition hover:bg-lime-300 disabled:opacity-50"
+              className="min-h-[42px] rounded-lg bg-amber-400 px-5 py-2 text-xs font-bold text-slate-950 transition hover:bg-amber-300 disabled:opacity-50"
             >
               {savingTeam ? 'Creating...' : 'Save Team'}
             </button>
@@ -393,7 +393,7 @@ export function TeamsManagerView({ profile, schemaReady }: TeamsManagerViewProps
                       value={playerName}
                       onChange={(e) => setPlayerName(e.target.value)}
                       placeholder="Player full name"
-                      className="min-h-[42px] w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-white placeholder-slate-500 focus:border-lime-400 focus:outline-none"
+                      className="min-h-[42px] w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-white placeholder-slate-500 focus:border-amber-400 focus:outline-none"
                     />
                   </div>
                   <div className="sm:col-span-1">
@@ -404,14 +404,14 @@ export function TeamsManagerView({ profile, schemaReady }: TeamsManagerViewProps
                       value={jerseyNumber}
                       onChange={(e) => setJerseyNumber(e.target.value)}
                       placeholder="No."
-                      className="min-h-[42px] w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-white placeholder-slate-500 focus:border-lime-400 focus:outline-none font-mono-num"
+                      className="min-h-[42px] w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-white placeholder-slate-500 focus:border-amber-400 focus:outline-none font-mono-num"
                     />
                   </div>
                   <div className="sm:col-span-2">
                     <select
                       value={playerRole}
                       onChange={(e) => setPlayerRole(e.target.value as PlayerRole)}
-                      className="min-h-[42px] w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-white focus:border-lime-400 focus:outline-none"
+                      className="min-h-[42px] w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-white focus:border-amber-400 focus:outline-none"
                     >
                       <option value="batsman">Batsman</option>
                       <option value="bowler">Bowler</option>
@@ -424,7 +424,7 @@ export function TeamsManagerView({ profile, schemaReady }: TeamsManagerViewProps
                     <select
                       value={battingStyle}
                       onChange={(e) => setBattingStyle(e.target.value as BattingStyle)}
-                      className="min-h-[40px] w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-xs text-slate-200 focus:border-lime-400 focus:outline-none"
+                      className="min-h-[40px] w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-xs text-slate-200 focus:border-amber-400 focus:outline-none"
                     >
                       <option value="right_hand">Right-Hand Bat</option>
                       <option value="left_hand">Left-Hand Bat</option>
@@ -434,7 +434,7 @@ export function TeamsManagerView({ profile, schemaReady }: TeamsManagerViewProps
                     <select
                       value={bowlingStyle}
                       onChange={(e) => setBowlingStyle(e.target.value)}
-                      className="min-h-[40px] w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-xs text-slate-200 focus:border-lime-400 focus:outline-none"
+                      className="min-h-[40px] w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-xs text-slate-200 focus:border-amber-400 focus:outline-none"
                     >
                       <option value="right_arm_medium">Right-Arm Medium</option>
                       <option value="right_arm_fast">Right-Arm Fast</option>
@@ -452,7 +452,7 @@ export function TeamsManagerView({ profile, schemaReady }: TeamsManagerViewProps
                         type="checkbox"
                         checked={isCaptain}
                         onChange={(e) => setIsCaptain(e.target.checked)}
-                        className="h-4 w-4 accent-lime-400"
+                        className="h-4 w-4 accent-amber-400"
                       />
                       Capt
                     </label>
@@ -461,14 +461,14 @@ export function TeamsManagerView({ profile, schemaReady }: TeamsManagerViewProps
                         type="checkbox"
                         checked={isWicketKeeper}
                         onChange={(e) => setIsWicketKeeper(e.target.checked)}
-                        className="h-4 w-4 accent-lime-400"
+                        className="h-4 w-4 accent-amber-400"
                       />
                       WK
                     </label>
                     <button
                       type="submit"
                       disabled={savingPlayer}
-                      className="inline-flex min-h-[40px] items-center gap-1.5 rounded-lg bg-lime-400 px-3 py-2 text-xs font-bold text-slate-950 transition hover:bg-lime-300 disabled:opacity-50 whitespace-nowrap"
+                      className="inline-flex min-h-[40px] items-center gap-1.5 rounded-lg bg-amber-400 px-3 py-2 text-xs font-bold text-slate-950 transition hover:bg-amber-300 disabled:opacity-50 whitespace-nowrap"
                     >
                       <UserPlus className="h-3.5 w-3.5" />
                       Add
@@ -508,7 +508,7 @@ export function TeamsManagerView({ profile, schemaReady }: TeamsManagerViewProps
                           <td className="px-4 py-2.5 font-semibold text-white">
                             {p.full_name}
                             {p.is_captain && (
-                              <span className="ml-1.5 text-lime-400">(C)</span>
+                              <span className="ml-1.5 text-amber-400">(C)</span>
                             )}
                             {p.is_wicket_keeper && (
                               <span className="ml-1.5 text-sky-400">(WK)</span>

@@ -1,7 +1,8 @@
-import { CalendarDays, Shield, Trophy, Users } from 'lucide-react';
+import { BarChart3, CalendarDays, Shield, Trophy, Users } from 'lucide-react';
 import type { Profile } from '../types/database';
+import { ShopStewardLogo } from './ShopStewardLogo';
 
-export type AppRoute = 'matches' | 'tournaments' | 'teams' | 'account';
+export type AppRoute = 'matches' | 'stats' | 'tournaments' | 'teams' | 'account';
 
 interface TopNavProps {
   activeRoute: AppRoute;
@@ -12,6 +13,7 @@ interface TopNavProps {
 
 const NAV_ITEMS: { id: AppRoute; label: string; icon: typeof Trophy }[] = [
   { id: 'matches', label: 'Matches', icon: CalendarDays },
+  { id: 'stats', label: 'Stats', icon: BarChart3 },
   { id: 'tournaments', label: 'Tournaments', icon: Trophy },
   { id: 'teams', label: 'Teams', icon: Users },
   { id: 'account', label: 'Access', icon: Shield },
@@ -27,9 +29,10 @@ export function TopNav({ activeRoute, onNavigate, profile, onPrimaryAction }: To
           <button
             type="button"
             onClick={() => onNavigate('matches')}
-            className="font-display text-lg font-extrabold tracking-tight text-white whitespace-nowrap shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-lime-400 rounded"
+            className="inline-flex items-center gap-2.5 font-display text-base sm:text-lg font-extrabold tracking-tight text-white whitespace-nowrap shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-amber-400 rounded"
           >
-            CricPulse
+            <ShopStewardLogo size="sm" showWordmark={false} />
+            <span>Shop Steward Cricket</span>
           </button>
 
           {/* Zone 2: Concise single-line nav links */}
@@ -44,9 +47,9 @@ export function TopNav({ activeRoute, onNavigate, profile, onPrimaryAction }: To
                   key={item.id}
                   type="button"
                   onClick={() => onNavigate(item.id)}
-                  className={`whitespace-nowrap shrink-0 py-1.5 transition-colors border-b-2 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-lime-400 ${
+                  className={`whitespace-nowrap shrink-0 py-1.5 transition-colors border-b-2 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-amber-400 ${
                     active
-                      ? 'border-lime-400 text-white'
+                      ? 'border-amber-400 text-white'
                       : 'border-transparent text-slate-400 hover:text-slate-100'
                   }`}
                 >
@@ -61,7 +64,7 @@ export function TopNav({ activeRoute, onNavigate, profile, onPrimaryAction }: To
             <button
               type="button"
               onClick={onPrimaryAction}
-              className="min-h-[40px] rounded-lg bg-lime-400 px-4 py-2 text-xs font-bold text-slate-950 transition hover:bg-lime-300 whitespace-nowrap shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-lime-300"
+              className="min-h-[40px] rounded-lg bg-amber-400 px-4 py-2 text-xs font-bold text-slate-950 transition hover:bg-amber-300 whitespace-nowrap shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-amber-300"
             >
               {profile ? `${profile.role === 'admin' ? 'Admin' : profile.role === 'scorer' ? 'Scorer' : 'Account'}` : 'Sign In'}
             </button>
@@ -72,7 +75,7 @@ export function TopNav({ activeRoute, onNavigate, profile, onPrimaryAction }: To
       {/* Mobile thumb-zone bottom bar (compact <= 64px) */}
       <nav
         aria-label="Mobile navigation"
-        className="fixed bottom-0 left-0 right-0 z-40 grid h-16 grid-cols-4 border-t border-slate-800/90 bg-[#05080f]/95 backdrop-blur-md md:hidden"
+        className="fixed bottom-0 left-0 right-0 z-40 grid h-16 grid-cols-5 border-t border-slate-800/90 bg-[#05080f]/95 backdrop-blur-md md:hidden"
       >
         {NAV_ITEMS.map((item) => {
           const Icon = item.icon;
@@ -83,7 +86,7 @@ export function TopNav({ activeRoute, onNavigate, profile, onPrimaryAction }: To
               type="button"
               onClick={() => onNavigate(item.id)}
               className={`flex min-h-[44px] flex-col items-center justify-center gap-1 transition-colors ${
-                active ? 'text-lime-400' : 'text-slate-400 hover:text-slate-200'
+                active ? 'text-amber-400' : 'text-slate-400 hover:text-slate-200'
               }`}
             >
               <Icon className="h-5 w-5" />

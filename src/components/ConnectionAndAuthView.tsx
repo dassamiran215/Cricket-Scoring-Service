@@ -10,6 +10,7 @@ import {
   type SchemaVerificationResult,
 } from '../services/authService';
 import type { Profile, UserRole } from '../types/database';
+import { ShopStewardLogo } from './ShopStewardLogo';
 
 interface ConnectionAndAuthViewProps {
   schemaStatus: SchemaVerificationResult | null;
@@ -18,6 +19,7 @@ interface ConnectionAndAuthViewProps {
   allProfiles: Profile[];
   onRefresh: () => Promise<void>;
   standaloneLogin?: boolean;
+  onOpenPublicCentre?: () => void;
 }
 
 export function ConnectionAndAuthView({
@@ -27,6 +29,7 @@ export function ConnectionAndAuthView({
   allProfiles,
   onRefresh,
   standaloneLogin = false,
+  onOpenPublicCentre,
 }: ConnectionAndAuthViewProps) {
   const [authMode, setAuthMode] = useState<'signin' | 'signup'>('signin');
   const [userIdInput, setUserIdInput] = useState('');
@@ -104,9 +107,10 @@ export function ConnectionAndAuthView({
 
       <section className="space-y-5 rounded-xl border border-slate-800 bg-[#0d1422] p-6">
         {standaloneLogin && (
-          <div className="space-y-1 text-center">
+          <div className="flex flex-col items-center space-y-2 text-center">
+            <ShopStewardLogo size="md" showWordmark={false} />
             <h1 className="font-display text-2xl font-extrabold tracking-tight text-white">
-              CricPulse
+              Shop Steward Cricket
             </h1>
             <p className="text-xs text-slate-400">
               Sign in to manage tournaments, teams, and live matches
@@ -146,7 +150,7 @@ export function ConnectionAndAuthView({
           </div>
         )}
         {authNotice && (
-          <div className="rounded-lg border border-lime-500/30 bg-lime-950/25 px-3 py-2 text-xs text-lime-200">
+          <div className="rounded-lg border border-sky-500/30 bg-sky-950/25 px-3 py-2 text-xs text-sky-200">
             {authNotice}
           </div>
         )}
@@ -163,7 +167,7 @@ export function ConnectionAndAuthView({
                   value={fullName}
                   onChange={(e) => setFullName(e.target.value)}
                   placeholder="Samiran Das"
-                  className="min-h-[42px] w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-white placeholder-slate-500 focus:border-lime-400 focus:outline-none"
+                  className="min-h-[42px] w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-white placeholder-slate-500 focus:border-amber-400 focus:outline-none"
                 />
               </div>
             )}
@@ -180,7 +184,7 @@ export function ConnectionAndAuthView({
                 value={userIdInput}
                 onChange={(e) => setUserIdInput(e.target.value)}
                 placeholder="you@gmail.com or samiran"
-                className="min-h-[44px] w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-white placeholder-slate-500 focus:border-lime-400 focus:outline-none"
+                className="min-h-[44px] w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-white placeholder-slate-500 focus:border-amber-400 focus:outline-none"
               />
             </div>
 
@@ -193,14 +197,14 @@ export function ConnectionAndAuthView({
                 value={password}
                 onChange={(e) => setPassword(e.target.value)}
                 placeholder="••••••••"
-                className="min-h-[44px] w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-white placeholder-slate-500 focus:border-lime-400 focus:outline-none"
+                className="min-h-[44px] w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-white placeholder-slate-500 focus:border-amber-400 focus:outline-none"
               />
             </div>
 
             <button
               type="submit"
               disabled={authLoading || !isConfigured}
-              className="inline-flex min-h-[44px] w-full items-center justify-center gap-2 rounded-lg bg-lime-400 px-4 py-2 text-sm font-bold text-slate-950 transition hover:bg-lime-300 disabled:opacity-50"
+              className="inline-flex min-h-[44px] w-full items-center justify-center gap-2 rounded-lg bg-amber-400 px-4 py-2 text-sm font-bold text-slate-950 transition hover:bg-amber-300 disabled:opacity-50"
             >
               <LogIn className="h-4 w-4" />
               {authLoading
@@ -210,7 +214,7 @@ export function ConnectionAndAuthView({
                   : 'Create Account'}
             </button>
 
-            <div className="text-center">
+            <div className="space-y-2 text-center">
               <button
                 type="button"
                 onClick={() => {
@@ -218,12 +222,24 @@ export function ConnectionAndAuthView({
                   setAuthError(null);
                   setAuthNotice(null);
                 }}
-                className="text-xs font-medium text-slate-400 hover:text-lime-300"
+                className="text-xs font-medium text-slate-400 hover:text-amber-300"
               >
                 {authMode === 'signin'
                   ? 'Need a new account? Create one'
                   : 'Already have an account? Sign in'}
               </button>
+
+              {standaloneLogin && onOpenPublicCentre && isConfigured && (
+                <div>
+                  <button
+                    type="button"
+                    onClick={onOpenPublicCentre}
+                    className="text-xs font-semibold text-sky-400 hover:text-sky-300"
+                  >
+                    Spectator View: Public Match Centre &amp; Points
+                  </button>
+                </div>
+              )}
             </div>
           </form>
         ) : (
@@ -235,14 +251,14 @@ export function ConnectionAndAuthView({
                 </p>
                 <p className="text-xs text-slate-400">
                   ID: {displayUserIdentifier(profile.email)} · Role:{' '}
-                  <span className="text-lime-400">{profile.role}</span>
+                  <span className="text-amber-400">{profile.role}</span>
                 </p>
               </div>
             </div>
 
             {hasAdmin === false && profile.role !== 'admin' && (
-              <div className="space-y-3 rounded-lg border border-lime-500/30 bg-lime-950/20 p-4">
-                <p className="text-xs text-lime-200">
+              <div className="space-y-3 rounded-lg border border-amber-500/30 bg-amber-950/20 p-4">
+                <p className="text-xs text-amber-200">
                   No tournament admin exists yet. Claim the initial admin role to manage
                   tournaments, teams, and scorers.
                 </p>
@@ -250,7 +266,7 @@ export function ConnectionAndAuthView({
                   type="button"
                   onClick={() => void handleClaimAdmin()}
                   disabled={authLoading}
-                  className="inline-flex min-h-[42px] w-full items-center justify-center gap-2 rounded-lg bg-lime-400 px-4 py-2 text-xs font-bold text-slate-950 transition hover:bg-lime-300 disabled:opacity-50"
+                  className="inline-flex min-h-[42px] w-full items-center justify-center gap-2 rounded-lg bg-amber-400 px-4 py-2 text-xs font-bold text-slate-950 transition hover:bg-amber-300 disabled:opacity-50"
                 >
                   <ShieldCheck className="h-4 w-4" />
                   Claim First Admin Role
@@ -280,7 +296,7 @@ export function ConnectionAndAuthView({
                         onChange={(e) =>
                           void handleRoleChange(u.id, e.target.value as UserRole)
                         }
-                        className="min-h-[34px] rounded-md border border-slate-700 bg-slate-900 px-2 py-1 text-xs font-medium text-slate-100 focus:border-lime-400 focus:outline-none"
+                        className="min-h-[34px] rounded-md border border-slate-700 bg-slate-900 px-2 py-1 text-xs font-medium text-slate-100 focus:border-amber-400 focus:outline-none"
                       >
                         <option value="spectator">spectator</option>
                         <option value="scorer">scorer</option>

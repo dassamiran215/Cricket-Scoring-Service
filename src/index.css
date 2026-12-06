@@ -25,4 +25,204 @@
     font-family: "JetBrains Mono", ui-monospace, SFMono-Regular, monospace;
     font-variant-numeric: tabular-nums;
   }
+
+  .font-broadcast {
+    font-family: "Barlow Condensed", "Plus Jakarta Sans", ui-sans-serif, system-ui, sans-serif;
+    font-variant-numeric: tabular-nums;
+  }
+}
+
+.hud-cut-right {
+  clip-path: polygon(0 0, 100% 0, calc(100% - 14px) 100%, 0 100%);
+}
+
+.hud-cut-left {
+  clip-path: polygon(14px 0, 100% 0, 100% 100%, 0 100%);
+}
+
+.hud-cut-both {
+  clip-path: polygon(12px 0, 100% 0, calc(100% - 12px) 100%, 0 100%);
+}
+
+@keyframes ledTakeoverIn {
+  0% {
+    opacity: 0;
+    transform: scale(0.94);
+  }
+  10% {
+    opacity: 1;
+    transform: scale(1);
+  }
+  88% {
+    opacity: 1;
+    transform: scale(1);
+  }
+  100% {
+    opacity: 0;
+    transform: scale(1.03);
+  }
+}
+
+@keyframes hudLightSweep {
+  0% {
+    transform: translateX(-120%) skewX(-20deg);
+  }
+  45%,
+  100% {
+    transform: translateX(260%) skewX(-20deg);
+  }
+}
+
+@keyframes ballSpin {
+  0% {
+    transform: rotate(0deg);
+  }
+  100% {
+    transform: rotate(360deg);
+  }
+}
+
+@keyframes ballPopIn {
+  0% {
+    opacity: 0;
+    transform: scale(0.65) translateY(6px);
+  }
+  65% {
+    opacity: 1;
+    transform: scale(1.08) translateY(-1px);
+  }
+  100% {
+    opacity: 1;
+    transform: scale(1) translateY(0);
+  }
+}
+
+@keyframes scoreBump {
+  0% {
+    transform: scale(0.94);
+    filter: brightness(1.35);
+  }
+  100% {
+    transform: scale(1);
+    filter: brightness(1);
+  }
+}
+
+@keyframes stingerRingExpand {
+  0% {
+    opacity: 0.85;
+    transform: scale(0.45);
+  }
+  100% {
+    opacity: 0;
+    transform: scale(1.65);
+  }
+}
+
+@keyframes stingerSpeedSlide {
+  0% {
+    opacity: 0;
+    transform: translateX(-18%) skewX(-18deg);
+  }
+  20% {
+    opacity: 0.35;
+  }
+  100% {
+    opacity: 0.12;
+    transform: translateX(18%) skewX(-18deg);
+  }
+}
+
+@keyframes logoHeroEnter {
+  0% {
+    opacity: 0;
+    transform: scale(0.45) translateY(-28px);
+  }
+  55% {
+    opacity: 1;
+    transform: scale(1.08) translateY(0);
+  }
+  100% {
+    opacity: 1;
+    transform: scale(1) translateY(0);
+  }
+}
+
+@keyframes giantHeroDigit {
+  0% {
+    opacity: 0;
+    transform: scale(2.1);
+  }
+  45% {
+    opacity: 1;
+    transform: scale(0.95);
+  }
+  70% {
+    transform: scale(1.04);
+  }
+  100% {
+    opacity: 1;
+    transform: scale(1);
+  }
+}
+
+@keyframes screenFlickerPulse {
+  0% { opacity: 0; }
+  8% { opacity: 0.92; }
+  18% { opacity: 0.15; }
+  30% { opacity: 0.92; }
+  42% { opacity: 0.18; }
+  56% { opacity: 0.9; }
+  70% { opacity: 0.2; }
+  84% { opacity: 0.85; }
+  100% { opacity: 0; }
+}
+
+.animate-led-takeover {
+  animation: ledTakeoverIn 4s cubic-bezier(0.16, 1, 0.3, 1) forwards;
+}
+
+.animate-hud-sweep {
+  animation: hudLightSweep 7s ease-in-out infinite;
+}
+
+.animate-ball-spin {
+  animation: ballSpin 10s linear infinite;
+}
+
+.animate-ball-pop {
+  animation: ballPopIn 0.38s cubic-bezier(0.16, 1, 0.3, 1) both;
+}
+
+.animate-score-bump {
+  animation: scoreBump 0.42s cubic-bezier(0.16, 1, 0.3, 1) both;
+}
+
+.animate-stinger-ring {
+  animation: stingerRingExpand 1.6s cubic-bezier(0.16, 1, 0.3, 1) infinite;
+}
+
+.animate-stinger-lines {
+  animation: stingerSpeedSlide 2.2s ease-out forwards;
+}
+
+.animate-logo-hero {
+  animation: logoHeroEnter 0.55s cubic-bezier(0.16, 1, 0.3, 1) both;
+}
+
+.animate-giant-digit {
+  animation: giantHeroDigit 0.6s cubic-bezier(0.16, 1, 0.3, 1) both;
+}
+
+.animate-screen-flicker {
+  animation: screenFlickerPulse 2s linear forwards;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .animate-hud-sweep,
+  .animate-ball-spin,
+  .animate-stinger-ring,
+  .animate-stinger-lines {
+    animation: none !important;
+  }
 }
