@@ -60,18 +60,21 @@ interface LiveScoringViewProps {
 type SyncState = 'online' | 'saving';
 
 function formatErrorMessage(err: unknown, fallback: string): string {
+  let raw = '';
   if (err instanceof Error && err.message) {
-    return err.message;
-  }
-  if (err && typeof err === 'object') {
+    raw = err.message;
+  } else if (err && typeof err === 'object') {
     const obj = err as { message?: unknown; details?: unknown; hint?: unknown };
     const parts = [obj.message, obj.details, obj.hint]
       .filter((v): v is string => typeof v === 'string' && v.trim().length > 0);
     if (parts.length > 0) {
-      return parts.join(' — ');
+      raw = parts.join(' — ');
     }
   }
-  return fallback;
+  if (/row-level security/i.test(raw)) {
+    return "This match is locked to the Admin who created it. Ask an Admin to open Tournaments → Fixtures and tap 'Unlock All for Scorers' (or run 004_fix_scorer_permissions.sql in Supabase).";
+  }
+  return raw || fallback;
 }
 
 function clearLegacyOfflineQueue(inningsId?: string): void {

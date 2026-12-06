@@ -44,7 +44,18 @@ AS $$
     WHERE m.id = p_match_id
       AND (
         p.role = 'admin'
-        OR (p.role = 'scorer' AND (m.scorer_id = auth.uid() OR m.scorer_id IS NULL OR m.created_by = auth.uid()))
+        OR (
+          p.role = 'scorer'
+          AND (
+            m.scorer_id IS NULL
+            OR m.scorer_id = auth.uid()
+            OR m.created_by = auth.uid()
+            OR EXISTS (
+              SELECT 1 FROM public.profiles sp
+              WHERE sp.id = m.scorer_id AND sp.role = 'admin'
+            )
+          )
+        )
       )
   );
 $$;

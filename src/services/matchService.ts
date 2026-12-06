@@ -75,7 +75,7 @@ export async function createMatchFixture(input: CreateMatchFixtureInput): Promis
       players_per_side: input.playersPerSide,
       team_a_id: input.teamAId,
       team_b_id: input.teamBId,
-      scorer_id: input.scorerId ?? user?.id ?? null,
+      scorer_id: input.scorerId ?? null,
       status: 'scheduled',
       created_by: user?.id ?? null,
     })
@@ -84,6 +84,25 @@ export async function createMatchFixture(input: CreateMatchFixtureInput): Promis
 
   if (error) throw error;
   return data as Match;
+}
+
+export async function unlockMatchForAllScorers(matchId: string): Promise<void> {
+  const client = requireClient();
+  const { error } = await client
+    .from('matches')
+    .update({ scorer_id: null })
+    .eq('id', matchId);
+  if (error) throw error;
+}
+
+export async function unlockTournamentMatchesForScorers(tournamentId: string): Promise<void> {
+  const client = requireClient();
+  const { error } = await client
+    .from('matches')
+    .update({ scorer_id: null })
+    .eq('tournament_id', tournamentId)
+    .not('scorer_id', 'is', null);
+  if (error) throw error;
 }
 
 export async function deleteMatchFixture(matchId: string): Promise<void> {

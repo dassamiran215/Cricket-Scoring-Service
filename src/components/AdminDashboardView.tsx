@@ -10,6 +10,7 @@ import {
   Plus,
   Trash2,
   Trophy,
+  Unlock,
   Upload,
   UserCheck,
   Volume2,
@@ -31,6 +32,8 @@ import {
   createMatchFixture,
   deleteMatchFixture,
   listMatchesByTournament,
+  unlockMatchForAllScorers,
+  unlockTournamentMatchesForScorers,
   type MatchWithTeams,
 } from '../services/matchService';
 import {
@@ -389,6 +392,29 @@ export function AdminDashboardView({
       setError(err instanceof Error ? err.message : 'Failed to create match fixture.');
     }
   };
+
+  const handleUnlockAllMatches = async () => {
+    if (!activeTournament) return;
+    setError(null);
+    try {
+      await unlockTournamentMatchesForScorers(activeTournament.id);
+      await loadTournamentDetails();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to unlock matches for scorers.');
+    }
+  };
+
+  const handleUnlockSingleMatch = async (matchId: string) => {
+    setError(null);
+    try {
+      await unlockMatchForAllScorers(matchId);
+      await loadTournamentDetails();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to unlock match for scorers.');
+    }
+  };
+
+  const lockedMatchesCount = matches.filter((m) => Boolean(m.scorer_id)).length;
 
   const filteredMatches = matches.filter((m) => {
     if (matchFilter === 'all') return true;
@@ -1250,6 +1276,23 @@ export function AdminDashboardView({
               />
             )}
 
+            {isAdmin && lockedMatchesCount > 0 && (
+              <div className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-amber-500/40 bg-amber-950/25 px-3.5 py-2.5 text-xs text-amber-100">
+                <span>
+                  {lockedMatchesCount} match{lockedMatchesCount === 1 ? ' is' : 'es are'} locked to a
+                  specific creator/admin account and cannot be scored by other Scorer logins yet.
+                </span>
+                <button
+                  type="button"
+                  onClick={() => void handleUnlockAllMatches()}
+                  className="inline-flex min-h-[34px] items-center gap-1.5 rounded-md bg-amber-400 px-3 text-xs font-bold text-slate-950 transition hover:bg-amber-300"
+                >
+                  <Unlock className="h-3.5 w-3.5" />
+                  Unlock All for Scorers
+                </button>
+              </div>
+            )}
+
             {filteredMatches.length === 0 ? (
               <div className="py-10 text-center text-xs text-slate-400">
                 No matches found in this filter. Enroll at least 2 teams and create a fixture.
@@ -1306,6 +1349,16 @@ export function AdminDashboardView({
                     </div>
 
                     <div className="flex flex-wrap items-center gap-2">
+                      {isAdmin && m.scorer_id && (
+                        <button
+                          type="button"
+                          onClick={() => void handleUnlockSingleMatch(m.id)}
+                          className="inline-flex min-h-[40px] items-center gap-1.5 rounded-lg border border-amber-400/50 bg-amber-400/10 px-3 py-2 text-xs font-bold text-amber-300 transition hover:bg-amber-400/20 whitespace-nowrap"
+                        >
+                          <Unlock className="h-3.5 w-3.5" />
+                          Unlock Scorers
+                        </button>
+                      )}
                       <a
                         href={buildLedScreenUrl(m.id, ledScreenType, ledScale)}
                         target="_blank"
