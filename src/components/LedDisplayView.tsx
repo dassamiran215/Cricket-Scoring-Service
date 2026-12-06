@@ -1035,7 +1035,7 @@ export function LedDisplayView({
     <div
       ref={containerRef}
       onDoubleClick={() => void toggleFullscreen()}
-      className={`relative flex h-screen w-screen flex-col justify-between overflow-hidden px-4 py-3 text-white sm:px-6 sm:py-4 ${
+      className={`relative flex min-h-screen w-full flex-col justify-between overflow-x-hidden px-3 py-3 text-white sm:px-6 sm:py-4 lg:h-screen lg:overflow-hidden ${
         isP4 ? 'bg-black' : 'bg-[#040812]'
       }`}
     >
@@ -2261,7 +2261,7 @@ export function LedWheelDisplayView({
     <div
       ref={containerRef}
       onDoubleClick={() => void toggleFullscreen()}
-      className={`relative flex min-h-screen w-screen flex-col justify-between overflow-hidden px-4 py-3 text-white sm:px-6 sm:py-4 ${
+      className={`relative flex min-h-screen w-full flex-col justify-between overflow-x-hidden px-3 py-3 text-white sm:px-6 sm:py-4 ${
         isP4 ? 'bg-black' : 'bg-[#040812]'
       }`}
     >

@@ -36,17 +36,21 @@ export async function verifySchemaReadiness(): Promise<SchemaVerificationResult>
     };
   }
 
-  const verifiedTables: string[] = [];
-  const missingTables: string[] = [];
+  const checkAllTables = async (): Promise<SchemaVerificationResult> => {
+    const results = await Promise.all(
+      REQUIRED_TABLES.map(async (table) => {
+        const { error } = await client
+          .from(table)
+          .select('id', { count: 'exact', head: true })
+          .limit(1);
+        return { table, error };
+      })
+    );
 
-  try {
-    for (const table of REQUIRED_TABLES) {
-      const { error } = await client
-        .from(table)
-        .select('id', { count: 'exact', head: true })
-        .limit(1);
+    const verifiedTables: string[] = [];
+    const missingTables: string[] = [];
 
-      // PGRST205 / 42P01 indicates missing table in schema cache or Postgres.
+    for (const { table, error } of results) {
       if (error && (error.code === 'PGRST205' || error.code === '42P01')) {
         missingTables.push(table);
       } else if (error && error.message?.toLowerCase().includes('fetch')) {
@@ -68,6 +72,21 @@ export async function verifySchemaReadiness(): Promise<SchemaVerificationResult>
       missingTables,
       verifiedTables,
     };
+  };
+
+  try {
+    const timeoutPromise = new Promise<SchemaVerificationResult>((resolve) => {
+      window.setTimeout(() => {
+        resolve({
+          configured: true,
+          connected: false,
+          missingTables: [...REQUIRED_TABLES],
+          verifiedTables: [],
+          errorMessage: 'Connection timed out on mobile network. Please check internet and retry.',
+        });
+      }, 8000);
+    });
+    return await Promise.race([checkAllTables(), timeoutPromise]);
   } catch (err) {
     return {
       configured: true,

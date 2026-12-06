@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { CalendarDays, Monitor, Play, Radio } from 'lucide-react';
 import { AdminDashboardView } from './components/AdminDashboardView';
 import { ConnectionAndAuthView } from './components/ConnectionAndAuthView';
@@ -144,42 +144,56 @@ export default function App() {
       schemaStatus.missingTables.length === 0
   );
 
+  const initInFlightRef = useRef<Promise<void> | null>(null);
+  const selectedTournamentIdRef = useRef<string | null>(selectedTournamentId);
+  selectedTournamentIdRef.current = selectedTournamentId;
+
   const loadSessionAndSchema = useCallback(async () => {
-    try {
-      const readiness = await verifySchemaReadiness();
-      setSchemaStatus(readiness);
-
-      if (readiness.configured && readiness.connected && readiness.missingTables.length === 0) {
-        const [currentProf, adminExists, tList] = await Promise.all([
-          fetchCurrentProfile().catch(() => null),
-          checkHasAnyAdmin().catch(() => null),
-          listTournaments().catch(() => [] as Tournament[]),
-        ]);
-        setProfile(currentProf);
-        setHasAdmin(adminExists);
-        setTournaments(tList);
-
-        if (tList.length === 0) {
-          setSelectedTournamentId(null);
-        } else if (!selectedTournamentId || !tList.some((t) => t.id === selectedTournamentId)) {
-          setSelectedTournamentId(tList[0].id);
-        }
-
-        if (currentProf?.role === 'admin') {
-          const users = await listProfiles().catch(() => []);
-          setAllProfiles(users);
-        } else {
-          setAllProfiles([]);
-        }
-      } else {
-        setProfile(null);
-        setAllProfiles([]);
-        setTournaments([]);
-      }
-    } finally {
-      setLoadingInit(false);
+    if (initInFlightRef.current) {
+      return initInFlightRef.current;
     }
-  }, [selectedTournamentId]);
+    const task = (async () => {
+      try {
+        const readiness = await verifySchemaReadiness();
+        setSchemaStatus(readiness);
+
+        if (readiness.configured && readiness.connected && readiness.missingTables.length === 0) {
+          const [currentProf, adminExists, tList] = await Promise.all([
+            fetchCurrentProfile().catch(() => null),
+            checkHasAnyAdmin().catch(() => null),
+            listTournaments().catch(() => [] as Tournament[]),
+          ]);
+          setProfile(currentProf);
+          setHasAdmin(adminExists);
+          setTournaments(tList);
+
+          const currentSel = selectedTournamentIdRef.current;
+          if (tList.length === 0) {
+            setSelectedTournamentId(null);
+          } else if (!currentSel || !tList.some((t) => t.id === currentSel)) {
+            setSelectedTournamentId(tList[0].id);
+          }
+
+          if (currentProf?.role === 'admin') {
+            const users = await listProfiles().catch(() => []);
+            setAllProfiles(users);
+          } else {
+            setAllProfiles([]);
+          }
+        } else {
+          setProfile(null);
+          setAllProfiles([]);
+          setTournaments([]);
+        }
+      } finally {
+        setLoadingInit(false);
+        initInFlightRef.current = null;
+      }
+    })();
+
+    initInFlightRef.current = task;
+    return task;
+  }, []);
 
   useEffect(() => {
     // Public P4 LED screen view loads directly without waiting for auth bootstrap
@@ -193,7 +207,8 @@ export default function App() {
     if (!client) return;
     const {
       data: { subscription },
-    } = client.auth.onAuthStateChange(() => {
+    } = client.auth.onAuthStateChange((event) => {
+      if (event === 'INITIAL_SESSION') return;
       void loadSessionAndSchema();
     });
     return () => {

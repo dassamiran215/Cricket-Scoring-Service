@@ -800,10 +800,33 @@ export function LiveScoringView({ matchId, onExit }: LiveScoringViewProps) {
             type="button"
             onClick={() => {
               const url = buildLedScreenUrl(match.id, screenType, ledScale);
-              void navigator.clipboard?.writeText(url).then(() => {
+              const markCopied = () => {
                 setCopiedLedUrl(true);
                 window.setTimeout(() => setCopiedLedUrl(false), 1800);
-              });
+              };
+              if (navigator.clipboard?.writeText) {
+                void navigator.clipboard.writeText(url).then(markCopied).catch(() => {
+                  const ta = document.createElement('textarea');
+                  ta.value = url;
+                  ta.style.position = 'fixed';
+                  ta.style.opacity = '0';
+                  document.body.appendChild(ta);
+                  ta.select();
+                  document.execCommand('copy');
+                  document.body.removeChild(ta);
+                  markCopied();
+                });
+              } else {
+                const ta = document.createElement('textarea');
+                ta.value = url;
+                ta.style.position = 'fixed';
+                ta.style.opacity = '0';
+                document.body.appendChild(ta);
+                ta.select();
+                document.execCommand('copy');
+                document.body.removeChild(ta);
+                markCopied();
+              }
             }}
             className="inline-flex min-h-[34px] items-center gap-1 rounded-lg border border-slate-700 bg-slate-950 px-2.5 text-xs font-semibold text-slate-200 hover:text-white"
           >
