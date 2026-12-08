@@ -10,9 +10,18 @@ import type {
   TournamentTeam,
 } from '../types/database';
 
+const SAFE_RASTER_DATA_URL_RE =
+  /^data:image\/(?:png|jpeg|jpg|webp);base64,[A-Za-z0-9+/=]+$/i;
+
 export function sanitizeHttpUrl(raw: string | undefined | null): string {
   const trimmed = (raw ?? '').trim();
   if (!trimmed) return '';
+  if (SAFE_RASTER_DATA_URL_RE.test(trimmed)) {
+    if (trimmed.length > 750_000) {
+      throw new Error('Uploaded logo image is too large. Please choose a smaller PNG or JPG.');
+    }
+    return trimmed;
+  }
   try {
     const parsed = new URL(trimmed);
     if (parsed.protocol === 'https:' || parsed.protocol === 'http:') {
@@ -21,7 +30,7 @@ export function sanitizeHttpUrl(raw: string | undefined | null): string {
   } catch {
     // invalid URL
   }
-  throw new Error('Logo or photo URL must start with https:// or http://');
+  throw new Error('Logo must be a valid PNG/JPG upload or an https:// / http:// image URL.');
 }
 
 export const FORMAT_PRESETS: Record<
@@ -190,6 +199,18 @@ export async function createTeam(input: CreateTeamInput): Promise<Team> {
     .select()
     .single();
 
+  if (error) throw error;
+  return data as Team;
+}
+
+export async function updateTeamLogo(teamId: string, logoUrl: string): Promise<Team> {
+  const client = requireClient();
+  const { data, error } = await client
+    .from('teams')
+    .update({ logo_url: sanitizeHttpUrl(logoUrl) })
+    .eq('id', teamId)
+    .select()
+    .single();
   if (error) throw error;
   return data as Team;
 }

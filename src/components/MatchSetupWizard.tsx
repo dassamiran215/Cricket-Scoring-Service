@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react';
 import { ArrowLeft, Check, Play } from 'lucide-react';
 import { saveMatchSetupAndStart, type MatchWithTeams } from '../services/matchService';
+import { broadcastLedConfig } from '../services/publicDisplayService';
 import { listPlayersByTeams } from '../services/tournamentService';
 import type { Player } from '../types/database';
 import { TeamCrest } from './TeamCrest';
@@ -133,6 +134,10 @@ export function MatchSetupWizard({ match, onCancel, onStarted }: MatchSetupWizar
         openingStrikerId: strikerId,
         openingNonStrikerId: nonStrikerId,
         openingBowlerId: bowlerId,
+      });
+      void broadcastLedConfig(match.tournament_id, {
+        activeCastMatchId: match.id,
+        activeCastUpdatedAt: new Date().toISOString(),
       });
       onStarted();
     } catch (err) {

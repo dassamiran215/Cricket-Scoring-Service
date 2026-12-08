@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ArrowLeft,
   ArrowLeftRight,
@@ -21,15 +21,18 @@ import {
 } from '../engine/cricketEngine';
 import { isKnockoutTournament } from '../engine/knockoutEngine';
 import { getSupabaseClient } from '../lib/supabase';
+import { BatBallLoader } from './BatBallLoader';
 import {
   broadcastLedConfig,
   buildLedScreenUrl,
+  buildTournamentCastUrl,
   parseTournamentLedConfig,
   persistTournamentLedConfig,
   updateMatchLedLayout,
   type LedDisplayScale,
   type LedScreenType,
 } from '../services/publicDisplayService';
+import { LedRemoteControl } from './LedRemoteControl';
 import {
   buildInningsRules,
   editDeliveryInDb,
@@ -155,7 +158,10 @@ export function LiveScoringView({ matchId, onExit }: LiveScoringViewProps) {
   const [screenType, setScreenType] = useState<LedScreenType>('p4');
   const [ledScale, setLedScale] = useState<LedDisplayScale>('normal');
   const [soundEnabled, setSoundEnabled] = useState<boolean>(true);
+  const [soundVolume, setSoundVolume] = useState<number>(40);
+  const soundPersistTimerRef = useRef<number | null>(null);
   const [copiedLedUrl, setCopiedLedUrl] = useState(false);
+  const [finalizedMode, setFinalizedMode] = useState(false);
 
   const loadData = useCallback(async () => {
     setError(null);
@@ -169,6 +175,7 @@ export function LiveScoringView({ matchId, onExit }: LiveScoringViewProps) {
       setScreenType(savedLed.screenType);
       setLedScale(savedLed.scale);
       setSoundEnabled(savedLed.soundEnabled);
+      setSoundVolume(savedLed.soundVolume);
 
       if (data.activeInnings?.current_bowler_id) {
         setSelectedBowlerId(data.activeInnings.current_bowler_id);
@@ -190,10 +197,24 @@ export function LiveScoringView({ matchId, onExit }: LiveScoringViewProps) {
     if (!bundle || !bundle.activeInnings) {
       return { rules: null, state: null };
     }
+    const baseInnNum =
+      bundle.activeInnings.innings_number === 2
+        ? 1
+        : bundle.activeInnings.innings_number === 4
+          ? 3
+          : null;
+    const baseInn = baseInnNum
+      ? bundle.inningsList.find((i) => i.innings_number === baseInnNum)
+      : undefined;
+    const normalizedActiveInnings =
+      baseInn && bundle.activeInnings.target_runs !== baseInn.total_runs + 1
+        ? { ...bundle.activeInnings, target_runs: baseInn.total_runs + 1 }
+        : bundle.activeInnings;
+
     const r = buildInningsRules(
       bundle.tournament,
       bundle.match,
-      bundle.activeInnings,
+      normalizedActiveInnings,
       deliveries
     );
     try {
@@ -273,6 +294,15 @@ export function LiveScoringView({ matchId, onExit }: LiveScoringViewProps) {
       .on(
         'postgres_changes',
         { event: '*', schema: 'public', table: 'match_deliveries', filter: `match_id=eq.${matchId}` },
+        () => {
+          if (syncState !== 'saving') {
+            void loadData();
+          }
+        }
+      )
+      .on(
+        'postgres_changes',
+        { event: '*', schema: 'public', table: 'match_innings', filter: `match_id=eq.${matchId}` },
         () => {
           if (syncState !== 'saving') {
             void loadData();
@@ -361,6 +391,25 @@ export function LiveScoringView({ matchId, onExit }: LiveScoringViewProps) {
         playersById: bundle.playersById,
       });
       setDeliveries(res.updatedDeliveries);
+      setBundle((prev) => {
+        if (!prev || !prev.activeInnings) return prev;
+        const updatedInn = {
+          ...prev.activeInnings,
+          total_runs: res.state.totalRuns,
+          wickets: res.state.wickets,
+          legal_balls: res.state.legalBalls,
+          striker_id: res.state.strikerId,
+          non_striker_id: res.state.nonStrikerId,
+          current_bowler_id: res.state.currentBowlerId,
+          is_completed: res.state.isCompleted,
+          completion_reason: res.state.completionReason,
+        };
+        return {
+          ...prev,
+          activeInnings: updatedInn,
+          inningsList: prev.inningsList.map((i) => (i.id === updatedInn.id ? updatedInn : i)),
+        };
+      });
       setSyncState('online');
 
       // Fire instant LED broadcast FX for 4, 6, Wicket, Wide, and No-Ball
@@ -432,6 +481,25 @@ export function LiveScoringView({ matchId, onExit }: LiveScoringViewProps) {
         playersById: bundle.playersById,
       });
       setDeliveries(res.updatedDeliveries);
+      setBundle((prev) => {
+        if (!prev || !prev.activeInnings) return prev;
+        const updatedInn = {
+          ...prev.activeInnings,
+          total_runs: res.state.totalRuns,
+          wickets: res.state.wickets,
+          legal_balls: res.state.legalBalls,
+          striker_id: res.state.strikerId,
+          non_striker_id: res.state.nonStrikerId,
+          current_bowler_id: res.state.currentBowlerId,
+          is_completed: res.state.isCompleted,
+          completion_reason: res.state.completionReason,
+        };
+        return {
+          ...prev,
+          activeInnings: updatedInn,
+          inningsList: prev.inningsList.map((i) => (i.id === updatedInn.id ? updatedInn : i)),
+        };
+      });
       if (res.state.currentBowlerId) {
         setSelectedBowlerId(res.state.currentBowlerId);
       }
@@ -465,6 +533,25 @@ export function LiveScoringView({ matchId, onExit }: LiveScoringViewProps) {
         playersById: bundle.playersById,
       });
       setDeliveries(res.updatedDeliveries);
+      setBundle((prev) => {
+        if (!prev || !prev.activeInnings) return prev;
+        const updatedInn = {
+          ...prev.activeInnings,
+          total_runs: res.state.totalRuns,
+          wickets: res.state.wickets,
+          legal_balls: res.state.legalBalls,
+          striker_id: res.state.strikerId,
+          non_striker_id: res.state.nonStrikerId,
+          current_bowler_id: res.state.currentBowlerId,
+          is_completed: res.state.isCompleted,
+          completion_reason: res.state.completionReason,
+        };
+        return {
+          ...prev,
+          activeInnings: updatedInn,
+          inningsList: prev.inningsList.map((i) => (i.id === updatedInn.id ? updatedInn : i)),
+        };
+      });
       setSyncState('online');
     } catch (err) {
       setSyncState('online');
@@ -497,7 +584,12 @@ export function LiveScoringView({ matchId, onExit }: LiveScoringViewProps) {
     try {
       await startSecondInnings({
         match: bundle.match,
-        firstInnings: bundle.activeInnings,
+        firstInnings: {
+          ...bundle.activeInnings,
+          total_runs: state?.totalRuns ?? bundle.activeInnings.total_runs,
+          wickets: state?.wickets ?? bundle.activeInnings.wickets,
+          legal_balls: state?.legalBalls ?? bundle.activeInnings.legal_balls,
+        },
         openingStrikerId: inn2StrikerId,
         openingNonStrikerId: inn2NonStrikerId,
         openingBowlerId: inn2BowlerId,
@@ -589,7 +681,22 @@ export function LiveScoringView({ matchId, onExit }: LiveScoringViewProps) {
         tieBreakerWinnerId: tieBreakWinnerId || null,
         tieBreakerReason: tieBreakReason,
       });
-      onExit();
+      const castCfg = {
+        screenType,
+        scale: ledScale,
+        soundEnabled,
+        soundVolume,
+        activeCastMatchId: bundle.match.id,
+        activeCastUpdatedAt: new Date().toISOString(),
+      };
+      void broadcastLedConfig(bundle.match.id, castCfg);
+      void broadcastLedConfig(bundle.tournament.id, castCfg);
+      void persistTournamentLedConfig(bundle.tournament.id, bundle.tournament.rules_json, castCfg).catch(
+        () => {}
+      );
+      setLedLayout('result');
+      setFinalizedMode(true);
+      await loadData();
     } catch (err) {
       setError(formatErrorMessage(err, 'Failed to finalize match.'));
     } finally {
@@ -608,8 +715,8 @@ export function LiveScoringView({ matchId, onExit }: LiveScoringViewProps) {
           <ArrowLeft className="h-4 w-4" />
           Back to Matches
         </button>
-        <div className="rounded-xl border border-slate-800 bg-[#0d1422] p-8 text-center text-sm text-slate-300">
-          {error || 'Loading live scoring console...'}
+        <div className="flex items-center justify-center rounded-xl border border-slate-800 bg-[#0d1422] p-8 text-center text-sm text-slate-300">
+          {error ? error : <BatBallLoader size="md" label="Loading live scoring console" />}
         </div>
       </div>
     );
@@ -721,7 +828,7 @@ export function LiveScoringView({ matchId, onExit }: LiveScoringViewProps) {
             [
               { id: 'tv', label: 'Live' },
               { id: 'full', label: 'Scorecard' },
-              { id: 'compact', label: isKnockout ? 'Bracket' : 'Points' },
+              { id: 'compact', label: 'Qualified' },
               { id: 'result', label: 'Result' },
             ] as { id: OverlayLayout; label: string }[]
           ).map((mode) => (
@@ -730,6 +837,15 @@ export function LiveScoringView({ matchId, onExit }: LiveScoringViewProps) {
               type="button"
               onClick={() => {
                 setLedLayout(mode.id);
+                const nextCfg = {
+                  screenType,
+                  scale: ledScale,
+                  soundEnabled,
+                  soundVolume,
+                  activeCastMatchId: match.id,
+                  activeCastUpdatedAt: new Date().toISOString(),
+                };
+                void broadcastLedConfig(tournament.id, nextCfg);
                 void updateMatchLedLayout(match.id, mode.id).catch((err) => {
                   setError(formatErrorMessage(err, 'Failed to switch LED screen mode.'));
                 });
@@ -758,7 +874,7 @@ export function LiveScoringView({ matchId, onExit }: LiveScoringViewProps) {
                 type="button"
                 onClick={() => {
                   setScreenType(opt.id);
-                  const nextCfg = { screenType: opt.id, scale: ledScale, soundEnabled };
+                  const nextCfg = { screenType: opt.id, scale: ledScale, soundEnabled, soundVolume };
                   void broadcastLedConfig(match.id, nextCfg);
                   void broadcastLedConfig(tournament.id, nextCfg);
                   void persistTournamentLedConfig(tournament.id, tournament.rules_json, nextCfg);
@@ -785,7 +901,7 @@ export function LiveScoringView({ matchId, onExit }: LiveScoringViewProps) {
                 type="button"
                 onClick={() => {
                   setLedScale(opt.id);
-                  const nextCfg = { screenType, scale: opt.id, soundEnabled };
+                  const nextCfg = { screenType, scale: opt.id, soundEnabled, soundVolume };
                   void broadcastLedConfig(match.id, nextCfg);
                   void broadcastLedConfig(tournament.id, nextCfg);
                   void persistTournamentLedConfig(tournament.id, tournament.rules_json, nextCfg);
@@ -800,25 +916,73 @@ export function LiveScoringView({ matchId, onExit }: LiveScoringViewProps) {
               </button>
             ))}
           </div>
-          <button
-            type="button"
-            onClick={() => {
-              const nextSound = !soundEnabled;
-              setSoundEnabled(nextSound);
-              const nextCfg = { screenType, scale: ledScale, soundEnabled: nextSound };
-              void broadcastLedConfig(match.id, nextCfg);
-              void broadcastLedConfig(tournament.id, nextCfg);
-              void persistTournamentLedConfig(tournament.id, tournament.rules_json, nextCfg);
-            }}
-            className={`inline-flex min-h-[34px] items-center gap-1 rounded-lg border px-2.5 text-xs font-bold transition ${
-              soundEnabled
-                ? 'border-amber-400/50 bg-amber-400/15 text-amber-300'
-                : 'border-slate-700 bg-slate-950 text-slate-400'
-            }`}
-          >
-            {soundEnabled ? <Volume2 className="h-3.5 w-3.5" /> : <VolumeX className="h-3.5 w-3.5" />}
-            {soundEnabled ? 'Sound On' : 'Muted'}
-          </button>
+
+          {/* Operator Crowd & Celebration Sound Bar */}
+          <div className="inline-flex min-h-[34px] items-center gap-2 rounded-lg border border-slate-700 bg-slate-950 px-2.5">
+            <button
+              type="button"
+              onClick={() => {
+                const nextSound = !soundEnabled;
+                const nextVol = nextSound && soundVolume === 0 ? 40 : soundVolume;
+                setSoundEnabled(nextSound);
+                setSoundVolume(nextVol);
+                const nextCfg = {
+                  screenType,
+                  scale: ledScale,
+                  soundEnabled: nextSound,
+                  soundVolume: nextVol,
+                };
+                void broadcastLedConfig(match.id, nextCfg);
+                void broadcastLedConfig(tournament.id, nextCfg);
+                void persistTournamentLedConfig(tournament.id, tournament.rules_json, nextCfg);
+              }}
+              className={`inline-flex items-center gap-1 text-xs font-bold transition ${
+                soundEnabled && soundVolume > 0 ? 'text-amber-300' : 'text-slate-400'
+              }`}
+              title="Mute / Unmute stadium sound"
+            >
+              {soundEnabled && soundVolume > 0 ? (
+                <Volume2 className="h-3.5 w-3.5" />
+              ) : (
+                <VolumeX className="h-3.5 w-3.5" />
+              )}
+              <span className="hidden sm:inline">
+                {soundEnabled && soundVolume > 0 ? 'Crowd' : 'Muted'}
+              </span>
+            </button>
+            <input
+              type="range"
+              aria-label="Stadium crowd and celebration volume"
+              min={0}
+              max={100}
+              step={5}
+              value={soundEnabled ? soundVolume : 0}
+              onChange={(e) => {
+                const nextVol = Number(e.target.value);
+                const nextSound = nextVol > 0;
+                setSoundVolume(nextVol);
+                setSoundEnabled(nextSound);
+                const nextCfg = {
+                  screenType,
+                  scale: ledScale,
+                  soundEnabled: nextSound,
+                  soundVolume: nextVol,
+                };
+                void broadcastLedConfig(match.id, nextCfg);
+                void broadcastLedConfig(tournament.id, nextCfg);
+                if (soundPersistTimerRef.current) {
+                  window.clearTimeout(soundPersistTimerRef.current);
+                }
+                soundPersistTimerRef.current = window.setTimeout(() => {
+                  void persistTournamentLedConfig(tournament.id, tournament.rules_json, nextCfg);
+                }, 350);
+              }}
+              className="h-1.5 w-20 cursor-pointer accent-amber-400 sm:w-24"
+            />
+            <span className="w-8 text-right font-mono-num text-[11px] font-bold text-slate-300">
+              {soundEnabled ? `${soundVolume}%` : '0%'}
+            </span>
+          </div>
           <button
             type="button"
             onClick={() => {
@@ -857,13 +1021,22 @@ export function LiveScoringView({ matchId, onExit }: LiveScoringViewProps) {
             {copiedLedUrl ? 'Copied' : 'Copy Link'}
           </button>
           <a
+            href={buildTournamentCastUrl(tournament.id, screenType, ledScale)}
+            target="_blank"
+            rel="noopener noreferrer"
+            className="inline-flex min-h-[34px] items-center gap-1.5 rounded-lg bg-amber-400 px-3 text-xs font-bold text-slate-950 hover:bg-amber-300 whitespace-nowrap"
+          >
+            <Monitor className="h-3.5 w-3.5" />
+            Cast LED
+          </a>
+          <a
             href={buildLedScreenUrl(match.id, screenType, ledScale)}
             target="_blank"
             rel="noopener noreferrer"
             className="inline-flex min-h-[34px] items-center gap-1.5 rounded-lg border border-sky-400/40 bg-sky-500/15 px-3 text-xs font-bold text-sky-200 hover:bg-sky-500/25 whitespace-nowrap"
           >
             <Monitor className="h-3.5 w-3.5" />
-            Open LED
+            Match LED
           </a>
         </div>
       </section>
@@ -1009,8 +1182,40 @@ export function LiveScoringView({ matchId, onExit }: LiveScoringViewProps) {
         </section>
       )}
 
-      {/* Scoring Keypad OR Innings Transition / Match Result */}
-      {state.isCompleted ? (
+      {/* Post-Match Remote (Always Shown After Match Finalized) OR Keypad / Transition */}
+      {finalizedMode || match.status === 'completed' ? (
+        <section className="space-y-4">
+          <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-emerald-500/40 bg-emerald-950/20 px-4 py-3">
+            <div>
+              <p className="text-xs font-extrabold uppercase tracking-wider text-emerald-300">
+                Match Completed &amp; Saved
+              </p>
+              <p className="mt-0.5 text-sm font-bold text-white">
+                {match.result_summary || chaseSummary?.summaryText || 'Official Result Recorded'}
+              </p>
+            </div>
+            <button
+              type="button"
+              onClick={onExit}
+              className="inline-flex min-h-[40px] items-center gap-1.5 rounded-lg bg-amber-400 px-4 text-xs font-bold text-slate-950 hover:bg-amber-300"
+            >
+              <ArrowLeft className="h-3.5 w-3.5" />
+              Back to Matches
+            </button>
+          </div>
+
+          <LedRemoteControl
+            match={match}
+            tournament={tournament}
+            teamA={teamA}
+            teamB={teamB}
+            variant="inline"
+            title="Post-Match LED Screen Remote"
+            subtitle={match.result_summary || chaseSummary?.summaryText}
+            onLayoutChanged={(nextLayout) => setLedLayout(nextLayout)}
+          />
+        </section>
+      ) : state.isCompleted ? (
         activeInnings.innings_number === 1 ? (
           <section className="space-y-4 rounded-xl border border-amber-500/30 bg-[#0d1422] p-5">
             <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-800 pb-3">

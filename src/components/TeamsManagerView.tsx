@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useState } from 'react';
-import { Plus, Trash2, UserPlus, Users } from 'lucide-react';
+import { ImagePlus, Plus, Trash2, UserPlus, Users, X } from 'lucide-react';
 import {
   createPlayer,
   createTeam,
@@ -7,9 +7,52 @@ import {
   deleteTeam,
   listPlayersByTeam,
   listTeams,
+  updateTeamLogo,
 } from '../services/tournamentService';
 import type { BattingStyle, Player, PlayerRole, Profile, Team } from '../types/database';
 import { TeamCrest } from './TeamCrest';
+
+async function processLogoImageFile(file: File): Promise<string> {
+  const lower = file.name.toLowerCase();
+  const isPng = file.type === 'image/png' || lower.endsWith('.png');
+  const isJpg =
+    file.type === 'image/jpeg' ||
+    file.type === 'image/jpg' ||
+    lower.endsWith('.jpg') ||
+    lower.endsWith('.jpeg');
+
+  if (!isPng && !isJpg) {
+    throw new Error('Please upload a PNG or JPG image file.');
+  }
+
+  const objectUrl = URL.createObjectURL(file);
+  try {
+    const img = await new Promise<HTMLImageElement>((resolve, reject) => {
+      const el = new Image();
+      el.onload = () => resolve(el);
+      el.onerror = () => reject(new Error('Could not read the selected image file.'));
+      el.src = objectUrl;
+    });
+
+    const maxDim = 256;
+    const scale = Math.min(1, maxDim / Math.max(img.width || maxDim, img.height || maxDim));
+    const targetW = Math.max(1, Math.round((img.width || maxDim) * scale));
+    const targetH = Math.max(1, Math.round((img.height || maxDim) * scale));
+
+    const canvas = document.createElement('canvas');
+    canvas.width = targetW;
+    canvas.height = targetH;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) {
+      throw new Error('Browser canvas unavailable for image upload.');
+    }
+    ctx.drawImage(img, 0, 0, targetW, targetH);
+
+    return isPng ? canvas.toDataURL('image/png') : canvas.toDataURL('image/jpeg', 0.88);
+  } finally {
+    URL.revokeObjectURL(objectUrl);
+  }
+}
 
 interface TeamsManagerViewProps {
   profile: Profile | null;
@@ -34,8 +77,10 @@ export function TeamsManagerView({ profile, schemaReady }: TeamsManagerViewProps
   const [shortCode, setShortCode] = useState('');
   const [homeVillage, setHomeVillage] = useState('');
   const [logoUrl, setLogoUrl] = useState('');
+  const [logoFileName, setLogoFileName] = useState('');
   const [primaryColor, setPrimaryColor] = useState('#fbbf24');
   const [savingTeam, setSavingTeam] = useState(false);
+  const [updatingSquadLogo, setUpdatingSquadLogo] = useState(false);
 
   // New player form
   const [playerName, setPlayerName] = useState('');
@@ -104,6 +149,7 @@ export function TeamsManagerView({ profile, schemaReady }: TeamsManagerViewProps
       setShortCode('');
       setHomeVillage('');
       setLogoUrl('');
+      setLogoFileName('');
       setShowNewTeam(false);
       await loadTeams();
       setSelectedTeamId(created.id);
@@ -111,6 +157,38 @@ export function TeamsManagerView({ profile, schemaReady }: TeamsManagerViewProps
       setError(err instanceof Error ? err.message : 'Failed to create team.');
     } finally {
       setSavingTeam(false);
+    }
+  };
+
+  const handleNewTeamLogoChange = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+    setError(null);
+    try {
+      const dataUrl = await processLogoImageFile(file);
+      setLogoUrl(dataUrl);
+      setLogoFileName(file.name);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to load logo image.');
+    }
+  };
+
+  const handleUpdateSelectedTeamLogo = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    if (!selectedTeamId) return;
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+    setUpdatingSquadLogo(true);
+    setError(null);
+    try {
+      const dataUrl = await processLogoImageFile(file);
+      const updated = await updateTeamLogo(selectedTeamId, dataUrl);
+      setTeams((prev) => prev.map((t) => (t.id === updated.id ? updated : t)));
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to update team logo.');
+    } finally {
+      setUpdatingSquadLogo(false);
     }
   };
 
@@ -245,15 +323,42 @@ export function TeamsManagerView({ profile, schemaReady }: TeamsManagerViewProps
           </div>
           <div>
             <label className="mb-1 block text-xs font-medium text-slate-300">
-              Logo URL (Optional)
+              Team Logo (PNG / JPG)
             </label>
-            <input
-              type="url"
-              value={logoUrl}
-              onChange={(e) => setLogoUrl(e.target.value)}
-              placeholder="https://..."
-              className="min-h-[42px] w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-white placeholder-slate-500 focus:border-amber-400 focus:outline-none"
-            />
+            <div className="flex min-h-[42px] items-center gap-2 rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1.5">
+              {logoUrl && (
+                <img
+                  src={logoUrl}
+                  alt="Logo preview"
+                  className="h-7 w-7 shrink-0 rounded object-cover border border-slate-700"
+                />
+              )}
+              <label className="inline-flex min-w-0 flex-1 cursor-pointer items-center gap-2 text-xs font-semibold text-slate-200 hover:text-amber-300">
+                <ImagePlus className="h-4 w-4 shrink-0 text-amber-400" />
+                <span className="truncate">
+                  {logoFileName ? logoFileName : 'Upload PNG / JPG'}
+                </span>
+                <input
+                  type="file"
+                  accept="image/png,image/jpeg,.png,.jpg,.jpeg"
+                  onChange={(e) => void handleNewTeamLogoChange(e)}
+                  className="sr-only"
+                />
+              </label>
+              {logoUrl && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setLogoUrl('');
+                    setLogoFileName('');
+                  }}
+                  className="inline-flex h-6 w-6 shrink-0 items-center justify-center rounded text-slate-400 hover:bg-slate-800 hover:text-white"
+                  aria-label="Remove logo"
+                >
+                  <X className="h-3.5 w-3.5" />
+                </button>
+              )}
+            </div>
           </div>
 
           <div className="flex flex-wrap items-center justify-between gap-4 sm:col-span-2 lg:col-span-4">
@@ -379,6 +484,19 @@ export function TeamsManagerView({ profile, schemaReady }: TeamsManagerViewProps
                     </p>
                   </div>
                 </div>
+                {canEdit && (
+                  <label className="inline-flex min-h-[34px] cursor-pointer items-center gap-1.5 rounded-lg border border-slate-700 bg-slate-950 px-3 py-1.5 text-xs font-semibold text-slate-200 transition hover:border-amber-400/60 hover:text-amber-300">
+                    <ImagePlus className="h-3.5 w-3.5 text-amber-400" />
+                    <span>{updatingSquadLogo ? 'Uploading...' : 'Upload Logo (PNG/JPG)'}</span>
+                    <input
+                      type="file"
+                      accept="image/png,image/jpeg,.png,.jpg,.jpeg"
+                      disabled={updatingSquadLogo}
+                      onChange={(e) => void handleUpdateSelectedTeamLogo(e)}
+                      className="sr-only"
+                    />
+                  </label>
+                )}
               </div>
 
               {canEdit && (

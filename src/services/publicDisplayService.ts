@@ -109,7 +109,10 @@ export interface LedDisplayConfig {
   screenType: LedScreenType;
   scale: LedDisplayScale;
   soundEnabled?: boolean;
+  soundVolume?: number;
   brandLogoUrl?: string;
+  activeCastMatchId?: string;
+  activeCastUpdatedAt?: string;
 }
 
 export function sanitizeBrandLogoUrl(raw: string | undefined | null): string {
@@ -137,17 +140,24 @@ export function parseTournamentLedConfig(
 ): Required<LedDisplayConfig> {
   const raw = rulesJson?.ledDisplay as Partial<LedDisplayConfig> | undefined;
   const rootLogo = typeof rulesJson?.brandLogoUrl === 'string' ? rulesJson.brandLogoUrl : '';
+  const parsedVol =
+    typeof raw?.soundVolume === 'number' && Number.isFinite(raw.soundVolume)
+      ? Math.max(0, Math.min(100, Math.round(raw.soundVolume)))
+      : 40;
   return {
     screenType: raw?.screenType === 'tv' ? 'tv' : 'p4',
     scale: raw?.scale === 'xl' ? 'xl' : 'normal',
     soundEnabled: raw?.soundEnabled !== false,
+    soundVolume: parsedVol,
     brandLogoUrl: typeof raw?.brandLogoUrl === 'string' && raw.brandLogoUrl ? raw.brandLogoUrl : rootLogo,
+    activeCastMatchId: typeof raw?.activeCastMatchId === 'string' ? raw.activeCastMatchId : '',
+    activeCastUpdatedAt: typeof raw?.activeCastUpdatedAt === 'string' ? raw.activeCastUpdatedAt : '',
   };
 }
 
 export async function broadcastLedConfig(
   channelTargetId: string,
-  config: LedDisplayConfig
+  config: Partial<LedDisplayConfig>
 ): Promise<void> {
   const client = getSupabaseClient();
   if (!client) return;
@@ -181,17 +191,26 @@ export async function broadcastLedConfig(
 export async function persistTournamentLedConfig(
   tournamentId: string,
   rulesJson: Record<string, unknown> | null | undefined,
-  config: LedDisplayConfig
+  config: Partial<LedDisplayConfig>
 ): Promise<void> {
   const client = getSupabaseClient();
   if (!client) return;
   const existing = (rulesJson?.ledDisplay as Partial<LedDisplayConfig> | undefined) ?? {};
+  const cleaned: Partial<LedDisplayConfig> = { ...existing };
+  if (config.screenType !== undefined) cleaned.screenType = config.screenType;
+  if (config.scale !== undefined) cleaned.scale = config.scale;
+  if (config.soundEnabled !== undefined) cleaned.soundEnabled = config.soundEnabled;
+  if (typeof config.soundVolume === 'number' && Number.isFinite(config.soundVolume)) {
+    cleaned.soundVolume = Math.max(0, Math.min(100, Math.round(config.soundVolume)));
+  }
+  if (config.brandLogoUrl !== undefined) cleaned.brandLogoUrl = config.brandLogoUrl;
+  if (config.activeCastMatchId !== undefined) {
+    cleaned.activeCastMatchId = config.activeCastMatchId;
+    cleaned.activeCastUpdatedAt = config.activeCastUpdatedAt ?? new Date().toISOString();
+  }
   const nextRules: Record<string, unknown> = {
     ...(rulesJson ?? {}),
-    ledDisplay: {
-      ...existing,
-      ...config,
-    },
+    ledDisplay: cleaned,
   };
   await client.from('tournaments').update({ rules_json: nextRules }).eq('id', tournamentId);
 }
@@ -232,6 +251,100 @@ export function buildLedScreenUrl(
     return `${normalizedBase}?${params.toString()}`;
   }
   return `${window.location.origin}${normalizedBase}?${params.toString()}`;
+}
+
+export function buildTournamentCastUrl(
+  tournamentId: string,
+  screenType: LedScreenType = 'p4',
+  scale: LedDisplayScale = 'normal'
+): string {
+  const base = import.meta.env.BASE_URL || '/';
+  const normalizedBase = base.endsWith('/') ? base : `${base}/`;
+  const params = new URLSearchParams({ cast: tournamentId, screen: screenType, size: scale });
+  if (typeof window === 'undefined') {
+    return `${normalizedBase}?${params.toString()}`;
+  }
+  return `${window.location.origin}${normalizedBase}?${params.toString()}`;
+}
+
+export interface CastResolutionResult {
+  tournament: Tournament;
+  activeMatchId: string | null;
+  savedConfig: Required<LedDisplayConfig>;
+}
+
+export async function resolveTournamentCastMatchId(
+  tournamentId: string
+): Promise<CastResolutionResult> {
+  const client = requireClient();
+  const [{ data: tData, error: tErr }, { data: mData, error: mErr }] = await Promise.all([
+    client.from('tournaments').select('*').eq('id', tournamentId).single(),
+    client
+      .from('matches')
+      .select('*')
+      .eq('tournament_id', tournamentId)
+      .order('match_number', { ascending: true }),
+  ]);
+  if (tErr) throw tErr;
+  if (mErr) throw mErr;
+
+  const tournament = tData as Tournament;
+  const matches = (mData ?? []) as Match[];
+  const savedConfig = parseTournamentLedConfig(tournament.rules_json);
+
+  const liveMatches = matches.filter(
+    (m) => m.status === 'live' || m.status === 'innings_break'
+  );
+  const liveMatch =
+    liveMatches.length > 0
+      ? [...liveMatches].sort(
+          (a, b) =>
+            new Date(b.updated_at).getTime() - new Date(a.updated_at).getTime() ||
+            b.match_number - a.match_number
+        )[0]
+      : null;
+
+  const pinnedMatch = savedConfig.activeCastMatchId
+    ? matches.find((m) => m.id === savedConfig.activeCastMatchId) ?? null
+    : null;
+
+  let activeMatchId: string | null = null;
+
+  if (liveMatch) {
+    if (
+      pinnedMatch &&
+      pinnedMatch.id !== liveMatch.id &&
+      savedConfig.activeCastUpdatedAt &&
+      new Date(savedConfig.activeCastUpdatedAt).getTime() >
+        new Date(liveMatch.updated_at).getTime()
+    ) {
+      activeMatchId = pinnedMatch.id;
+    } else {
+      activeMatchId = liveMatch.id;
+    }
+  } else if (pinnedMatch) {
+    activeMatchId = pinnedMatch.id;
+  } else {
+    const completed = matches
+      .filter((m) => m.status === 'completed')
+      .sort(
+        (a, b) =>
+          new Date(b.updated_at).getTime() - new Date(a.updated_at).getTime() ||
+          b.match_number - a.match_number
+      );
+    if (completed.length > 0) {
+      activeMatchId = completed[0].id;
+    } else {
+      const upcoming = matches.find((m) => m.status === 'scheduled' || m.status === 'toss');
+      activeMatchId = upcoming?.id ?? matches[0]?.id ?? null;
+    }
+  }
+
+  return {
+    tournament,
+    activeMatchId,
+    savedConfig,
+  };
 }
 
 export function buildWheelLedScreenUrl(
@@ -401,11 +514,29 @@ export async function loadLedMatchBundle(matchId: string): Promise<LedMatchBundl
   const bowlRows = (bowlData ?? []) as BowlingScorecardRow[];
   const deliveries = (delData ?? []) as MatchDelivery[];
 
-  const inningsBundles: InningsScorecardBundle[] = inningsList.map((inn) => {
+  const normalizedInnings = inningsList.map((inn) => {
+    const innDeliveries = deliveries.filter((d) => d.innings_id === inn.id);
+    if (innDeliveries.length > 0) {
+      const delRuns = innDeliveries.reduce((sum, d) => sum + (d.total_runs ?? 0), 0);
+      return { ...inn, total_runs: delRuns };
+    }
+    return { ...inn };
+  });
+
+  const inn1Normalized = normalizedInnings.find((i) => i.innings_number === 1);
+  const inn3Normalized = normalizedInnings.find((i) => i.innings_number === 3);
+
+  const inningsBundles: InningsScorecardBundle[] = normalizedInnings.map((inn) => {
     const battingTeam = inn.batting_team_id === matchRow.team_a_id ? matchRow.team_a : matchRow.team_b;
     const bowlingTeam = inn.bowling_team_id === matchRow.team_a_id ? matchRow.team_a : matchRow.team_b;
+    const normalizedTarget =
+      inn.innings_number === 2 && inn1Normalized
+        ? inn1Normalized.total_runs + 1
+        : inn.innings_number === 4 && inn3Normalized
+          ? inn3Normalized.total_runs + 1
+          : inn.target_runs;
     return {
-      innings: inn,
+      innings: { ...inn, target_runs: normalizedTarget },
       battingTeam,
       bowlingTeam,
       battingRows: batRows.filter((b) => b.innings_id === inn.id),

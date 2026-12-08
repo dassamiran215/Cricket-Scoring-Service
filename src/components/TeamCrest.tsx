@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 
 interface TeamCrestProps {
   name: string;
@@ -22,6 +22,10 @@ export function TeamCrest({
   size = 'md',
 }: TeamCrestProps) {
   const [imgFailed, setImgFailed] = useState(false);
+
+  useEffect(() => {
+    setImgFailed(false);
+  }, [logoUrl]);
 
   if (logoUrl && !imgFailed) {
     return (

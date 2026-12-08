@@ -1,6 +1,43 @@
 export type BroadcastSoundEvent = 'four' | 'six' | 'wicket' | 'wide' | 'no_ball' | 'milestone';
 
+function assetUrl(relativePath: string): string {
+  const base = import.meta.env.BASE_URL || '/';
+  const normalizedBase = base.endsWith('/') ? base : `${base}/`;
+  return `${normalizedBase}${relativePath.replace(/^\/+/, '')}`;
+}
+
+const TRACK_URLS = {
+  background: assetUrl(
+    'assets/aistudio/ElevenLabs_audio_elevenlabs-sound-effects-v3_Energetic_India_2026-12-07T14_51_03_d6700a1a.mp3'
+  ),
+  eventCheerOpus: assetUrl(
+    'assets/aistudio/Cricket_match_india_audiance_chearing_stadium_emer_fcaddd04.opus'
+  ),
+  eventCheerFallbackMp3: assetUrl(
+    'assets/aistudio/Cricket_match_india_audiance_chearing_stadium_emer_fcaddd04_fallback.mp3'
+  ),
+  wideBall: assetUrl('assets/aistudio/wide_ball_02c5c807.mp3'),
+  noBall: assetUrl('assets/aistudio/no_ball_c4c06479.mp3'),
+  outCall: assetUrl('assets/aistudio/out_2b7fe6ba.mp3'),
+} as const;
+
 let sharedCtx: AudioContext | null = null;
+let sharedCompressor: DynamicsCompressorNode | null = null;
+
+const decodedBufferCache = new Map<string, AudioBuffer>();
+const inflightDecodes = new Map<string, Promise<AudioBuffer | null>>();
+
+interface AmbienceNodes {
+  source: AudioBufferSourceNode;
+  masterGain: GainNode;
+}
+
+let ambienceNodes: AmbienceNodes | null = null;
+let ambienceStarting = false;
+let ambienceEnabledState = true;
+let ambienceVolumeState = 40;
+let surgeUntilMs = 0;
+let surgeRestoreTimer: number | null = null;
 
 function getAudioContext(): AudioContext | null {
   if (typeof window === 'undefined') return null;
@@ -14,136 +51,425 @@ function getAudioContext(): AudioContext | null {
   return sharedCtx;
 }
 
+function getMasterOutput(ctx: AudioContext): AudioNode {
+  if (!sharedCompressor || sharedCompressor.context !== ctx) {
+    const comp = ctx.createDynamicsCompressor();
+    comp.threshold.setValueAtTime(-12, ctx.currentTime);
+    comp.knee.setValueAtTime(16, ctx.currentTime);
+    comp.ratio.setValueAtTime(5, ctx.currentTime);
+    comp.attack.setValueAtTime(0.004, ctx.currentTime);
+    comp.release.setValueAtTime(0.22, ctx.currentTime);
+    comp.connect(ctx.destination);
+    sharedCompressor = comp;
+  }
+  return sharedCompressor;
+}
+
+function computeBaselineCrowdGain(volume: number): number {
+  const clamped = Math.max(0, Math.min(100, volume));
+  if (clamped <= 0) return 0.0001;
+  const norm = clamped / 100;
+  return 0.04 + Math.pow(norm, 1.2) * 0.42;
+}
+
+function buildSeamlessCrowdLoop(ctx: AudioContext, buf: AudioBuffer): AudioBuffer {
+  const sr = buf.sampleRate;
+  // Trim the 0.45s initial MP3 fade-in and 0.08s trailing encoder padding
+  const trimStart = Math.min(Math.floor(0.45 * sr), Math.floor(buf.length * 0.15));
+  const trimEnd = Math.max(trimStart + 1, buf.length - Math.floor(0.08 * sr));
+  const coreLen = trimEnd - trimStart;
+
+  // Fallback for very short clips
+  if (coreLen < Math.floor(sr * 1.6)) {
+    const fadeSamples = Math.min(Math.floor(sr * 0.25), Math.floor(coreLen / 3));
+    const out = ctx.createBuffer(buf.numberOfChannels, coreLen - fadeSamples, sr);
+    for (let ch = 0; ch < buf.numberOfChannels; ch += 1) {
+      const src = buf.getChannelData(ch);
+      const dst = out.getChannelData(ch);
+      for (let i = 0; i < out.length; i += 1) {
+        if (i < fadeSamples) {
+          const t = i / fadeSamples;
+          const a = src[trimStart + i] * Math.sin(t * Math.PI * 0.5);
+          const b = src[trimStart + out.length + i] * Math.cos(t * Math.PI * 0.5);
+          dst[i] = a + b;
+        } else {
+          dst[i] = src[trimStart + i];
+        }
+      }
+    }
+    return out;
+  }
+
+  // Build Pass A (steady core) + Pass B (half-rotated core) joined with long equal-power crossfades
+  const mid = Math.floor(coreLen * 0.52);
+  const midXfade = Math.min(Math.floor(0.9 * sr), Math.floor(coreLen * 0.25));
+  const lenA = coreLen;
+  const lenB = coreLen - midXfade;
+  const xfade = Math.min(Math.floor(1.35 * sr), Math.floor(Math.min(lenA, lenB) * 0.35));
+  const outLen = lenA - xfade + (lenB - xfade);
+
+  const out = ctx.createBuffer(buf.numberOfChannels, outLen, sr);
+
+  for (let ch = 0; ch < buf.numberOfChannels; ch += 1) {
+    const src = buf.getChannelData(ch);
+    const partA = src.subarray(trimStart, trimEnd);
+
+    // Construct rotated Pass B from second half -> first half with equal-power splice
+    const l1 = coreLen - mid;
+    const partB = new Float32Array(lenB);
+    for (let i = 0; i < lenB; i += 1) {
+      if (i < l1 - midXfade) {
+        partB[i] = partA[mid + i];
+      } else if (i < l1) {
+        const idxInX = i - (l1 - midXfade);
+        const t = idxInX / midXfade;
+        partB[i] =
+          partA[mid + i] * Math.cos(t * Math.PI * 0.5) +
+          partA[idxInX] * Math.sin(t * Math.PI * 0.5);
+      } else {
+        partB[i] = partA[i - (l1 - midXfade)];
+      }
+    }
+
+    // Wrap Pass A and Pass B together with sample-exact circular equal-power crossfades
+    const dst = out.getChannelData(ch);
+    const aPureEnd = lenA - xfade;
+    for (let i = 0; i < outLen; i += 1) {
+      if (i < xfade) {
+        const t = i / xfade;
+        dst[i] =
+          partB[lenB - xfade + i] * Math.cos(t * Math.PI * 0.5) +
+          partA[i] * Math.sin(t * Math.PI * 0.5);
+      } else if (i < aPureEnd) {
+        dst[i] = partA[i];
+      } else if (i < lenA) {
+        const idxInX = i - aPureEnd;
+        const t = idxInX / xfade;
+        dst[i] =
+          partA[i] * Math.cos(t * Math.PI * 0.5) +
+          partB[idxInX] * Math.sin(t * Math.PI * 0.5);
+      } else {
+        dst[i] = partB[i - aPureEnd];
+      }
+    }
+  }
+
+  return out;
+}
+
+async function fetchAndDecodeAudio(
+  ctx: AudioContext,
+  url: string,
+  smoothLoop = false
+): Promise<AudioBuffer | null> {
+  const cached = decodedBufferCache.get(url);
+  if (cached && cached.sampleRate === ctx.sampleRate) {
+    return cached;
+  }
+  const existing = inflightDecodes.get(url);
+  if (existing) return existing;
+
+  const task = (async () => {
+    try {
+      const res = await fetch(url);
+      if (!res.ok) return null;
+      const arr = await res.arrayBuffer();
+      const decoded = await ctx.decodeAudioData(arr);
+      const finalBuf = smoothLoop ? buildSeamlessCrowdLoop(ctx, decoded) : decoded;
+      decodedBufferCache.set(url, finalBuf);
+      return finalBuf;
+    } catch {
+      return null;
+    } finally {
+      inflightDecodes.delete(url);
+    }
+  })();
+
+  inflightDecodes.set(url, task);
+  return task;
+}
+
+async function loadEventCheerBuffer(ctx: AudioContext): Promise<AudioBuffer | null> {
+  const opusBuf = await fetchAndDecodeAudio(ctx, TRACK_URLS.eventCheerOpus);
+  if (opusBuf) return opusBuf;
+  return fetchAndDecodeAudio(ctx, TRACK_URLS.eventCheerFallbackMp3);
+}
+
+function preloadAllTracks(ctx: AudioContext): void {
+  void fetchAndDecodeAudio(ctx, TRACK_URLS.background, true);
+  void loadEventCheerBuffer(ctx);
+  void fetchAndDecodeAudio(ctx, TRACK_URLS.wideBall);
+  void fetchAndDecodeAudio(ctx, TRACK_URLS.noBall);
+  void fetchAndDecodeAudio(ctx, TRACK_URLS.outCall);
+}
+
+function stopAmbienceNodes(ctx: AudioContext | null) {
+  if (!ambienceNodes) return;
+  const nodes = ambienceNodes;
+  ambienceNodes = null;
+  if (surgeRestoreTimer !== null) {
+    window.clearTimeout(surgeRestoreTimer);
+    surgeRestoreTimer = null;
+  }
+  const now = ctx ? ctx.currentTime : 0;
+  try {
+    nodes.masterGain.gain.cancelScheduledValues(now);
+    nodes.masterGain.gain.setTargetAtTime(0.0001, now, 0.08);
+    window.setTimeout(() => {
+      try {
+        nodes.source.stop();
+        nodes.source.disconnect();
+        nodes.masterGain.disconnect();
+      } catch {
+        // already stopped
+      }
+    }, 260);
+  } catch {
+    // ignore teardown errors
+  }
+}
+
+async function ensureAmbienceRunning(ctx: AudioContext): Promise<AmbienceNodes | null> {
+  if (ctx.state !== 'running') return null;
+  if (ambienceNodes && ambienceNodes.masterGain.context === ctx) {
+    return ambienceNodes;
+  }
+  if (ambienceStarting) return ambienceNodes;
+
+  ambienceStarting = true;
+  try {
+    const buffer = await fetchAndDecodeAudio(ctx, TRACK_URLS.background, true);
+    if (!buffer || !ambienceEnabledState || ambienceVolumeState <= 0 || ctx.state !== 'running') {
+      return null;
+    }
+    if (ambienceNodes && ambienceNodes.masterGain.context === ctx) {
+      return ambienceNodes;
+    }
+    if (ambienceNodes) {
+      stopAmbienceNodes(ctx);
+    }
+
+    const out = getMasterOutput(ctx);
+    const source = ctx.createBufferSource();
+    source.buffer = buffer;
+    source.loop = true;
+
+    const masterGain = ctx.createGain();
+    masterGain.gain.setValueAtTime(0.0001, ctx.currentTime);
+    masterGain.gain.setTargetAtTime(
+      computeBaselineCrowdGain(ambienceVolumeState),
+      ctx.currentTime,
+      0.25
+    );
+
+    source.connect(masterGain);
+    masterGain.connect(out);
+    source.start(ctx.currentTime);
+
+    ambienceNodes = { source, masterGain };
+    return ambienceNodes;
+  } finally {
+    ambienceStarting = false;
+  }
+}
+
+export function setStadiumAmbience(params: { enabled: boolean; volume: number }): void {
+  ambienceEnabledState = params.enabled;
+  ambienceVolumeState = Math.max(0, Math.min(100, Math.round(params.volume)));
+
+  const ctx = getAudioContext();
+  if (!ctx) return;
+
+  if (!ambienceEnabledState || ambienceVolumeState <= 0) {
+    stopAmbienceNodes(ctx);
+    return;
+  }
+
+  preloadAllTracks(ctx);
+
+  if (ctx.state === 'suspended') {
+    return;
+  }
+
+  if (ambienceNodes && ambienceNodes.masterGain.context === ctx) {
+    if (Date.now() >= surgeUntilMs) {
+      ambienceNodes.masterGain.gain.setTargetAtTime(
+        computeBaselineCrowdGain(ambienceVolumeState),
+        ctx.currentTime,
+        0.2
+      );
+    }
+  } else {
+    void ensureAmbienceRunning(ctx);
+  }
+}
+
 export async function unlockBroadcastAudio(): Promise<boolean> {
   const ctx = getAudioContext();
   if (!ctx) return false;
   try {
+    preloadAllTracks(ctx);
     if (ctx.state === 'suspended') {
       await ctx.resume();
     }
-    return ctx.state === 'running';
+    const ok = ctx.state === 'running';
+    if (ok && ambienceEnabledState && ambienceVolumeState > 0) {
+      setStadiumAmbience({ enabled: ambienceEnabledState, volume: ambienceVolumeState });
+    }
+    return ok;
   } catch {
     return false;
   }
 }
 
-function playTone(
+function scheduleCrowdGainModulation(
   ctx: AudioContext,
-  freqStart: number,
-  freqEnd: number,
-  startOffset: number,
-  duration: number,
-  type: OscillatorType,
-  peakGain: number
-) {
-  const now = ctx.currentTime + startOffset;
-  const osc = ctx.createOscillator();
-  const gain = ctx.createGain();
-  osc.type = type;
-  osc.frequency.setValueAtTime(freqStart, now);
-  if (freqEnd !== freqStart) {
-    osc.frequency.exponentialRampToValueAtTime(Math.max(20, freqEnd), now + duration);
-  }
-  gain.gain.setValueAtTime(0.0001, now);
-  gain.gain.exponentialRampToValueAtTime(peakGain, now + 0.02);
-  gain.gain.exponentialRampToValueAtTime(0.0001, now + duration);
-  osc.connect(gain);
-  gain.connect(ctx.destination);
-  osc.start(now);
-  osc.stop(now + duration + 0.02);
+  targetGain: number,
+  holdMs: number
+): void {
+  if (!ambienceEnabledState || ambienceVolumeState <= 0) return;
+
+  void ensureAmbienceRunning(ctx).then((nodes) => {
+    if (!nodes) return;
+    const now = ctx.currentTime;
+    surgeUntilMs = Date.now() + holdMs;
+
+    nodes.masterGain.gain.cancelScheduledValues(now);
+    nodes.masterGain.gain.setValueAtTime(nodes.masterGain.gain.value, now);
+    nodes.masterGain.gain.linearRampToValueAtTime(targetGain, now + 0.12);
+
+    if (surgeRestoreTimer !== null) {
+      window.clearTimeout(surgeRestoreTimer);
+    }
+    surgeRestoreTimer = window.setTimeout(() => {
+      surgeRestoreTimer = null;
+      if (!sharedCtx || !ambienceNodes) return;
+      if (!ambienceEnabledState || ambienceVolumeState <= 0) {
+        stopAmbienceNodes(sharedCtx);
+        return;
+      }
+      ambienceNodes.masterGain.gain.setTargetAtTime(
+        computeBaselineCrowdGain(ambienceVolumeState),
+        sharedCtx.currentTime,
+        0.45
+      );
+    }, holdMs);
+  });
 }
 
-function playCrowdNoiseBurst(ctx: AudioContext, startOffset: number, duration: number, peakGain: number, bandFreq = 1200) {
-  const sampleRate = ctx.sampleRate;
-  const frameCount = Math.floor(sampleRate * duration);
-  const buffer = ctx.createBuffer(1, frameCount, sampleRate);
-  const data = buffer.getChannelData(0);
-  for (let i = 0; i < frameCount; i += 1) {
-    data[i] = Math.random() * 2 - 1;
-  }
-
-  const now = ctx.currentTime + startOffset;
-  const source = ctx.createBufferSource();
-  source.buffer = buffer;
-
-  const filter = ctx.createBiquadFilter();
-  filter.type = 'bandpass';
-  filter.frequency.setValueAtTime(bandFreq, now);
-  filter.Q.setValueAtTime(1.1, now);
+function playDecodedBuffer(
+  ctx: AudioContext,
+  buffer: AudioBuffer,
+  gainLevel: number,
+  delaySec = 0
+): void {
+  const out = getMasterOutput(ctx);
+  const startAt = ctx.currentTime + delaySec;
+  const src = ctx.createBufferSource();
+  src.buffer = buffer;
 
   const gain = ctx.createGain();
-  gain.gain.setValueAtTime(0.0001, now);
-  gain.gain.exponentialRampToValueAtTime(peakGain, now + Math.min(0.08, duration * 0.2));
-  gain.gain.exponentialRampToValueAtTime(0.0001, now + duration);
+  gain.gain.setValueAtTime(Math.max(0.01, gainLevel), startAt);
 
-  source.connect(filter);
-  filter.connect(gain);
-  gain.connect(ctx.destination);
-  source.start(now);
-  source.stop(now + duration + 0.02);
+  src.connect(gain);
+  gain.connect(out);
+  src.start(startAt);
 }
 
-export function playBroadcastSound(event: BroadcastSoundEvent): void {
+function playHtmlAudioFallback(urls: string[], volume01: number): void {
+  if (typeof Audio === 'undefined') return;
+  const tryIdx = (idx: number) => {
+    if (idx >= urls.length) return;
+    const el = new Audio(urls[idx]);
+    el.volume = Math.max(0, Math.min(1, volume01));
+    el.onerror = () => tryIdx(idx + 1);
+    void el.play().catch(() => tryIdx(idx + 1));
+  };
+  tryIdx(0);
+}
+
+export function playBroadcastSound(event: BroadcastSoundEvent, volume = ambienceVolumeState): void {
+  const clampedVol = Math.max(0, Math.min(100, volume));
+  if (!ambienceEnabledState || clampedVol <= 0) return;
+
   const ctx = getAudioContext();
   if (!ctx) return;
 
-  const run = () => {
+  const baseCrowd = computeBaselineCrowdGain(clampedVol);
+  const eventGain = Math.max(0.68, Math.min(1.25, 0.58 + (clampedVol / 100) * 0.67));
+
+  const run = async () => {
     switch (event) {
-      case 'four': {
-        // Bat hit + bright ascending stadium fanfare + crowd cheer
-        playCrowdNoiseBurst(ctx, 0, 0.08, 0.25, 2200);
-        playCrowdNoiseBurst(ctx, 0.08, 0.9, 0.14, 1400);
-        playTone(ctx, 523.25, 523.25, 0.02, 0.16, 'triangle', 0.22); // C5
-        playTone(ctx, 659.25, 659.25, 0.11, 0.18, 'triangle', 0.22); // E5
-        playTone(ctx, 783.99, 783.99, 0.2, 0.25, 'triangle', 0.24); // G5
-        playTone(ctx, 1046.5, 1046.5, 0.29, 0.45, 'sawtooth', 0.16); // C6
-        break;
-      }
-      case 'six': {
-        // Heavy crack + rocket sweep + championship major chord + crowd roar
-        playTone(ctx, 150, 55, 0, 0.2, 'sine', 0.35);
-        playCrowdNoiseBurst(ctx, 0.04, 1.35, 0.22, 1600);
-        playTone(ctx, 280, 960, 0.04, 0.32, 'sawtooth', 0.12);
-        playTone(ctx, 392.0, 392.0, 0.18, 0.55, 'triangle', 0.22); // G4
-        playTone(ctx, 493.88, 493.88, 0.25, 0.55, 'triangle', 0.2); // B4
-        playTone(ctx, 587.33, 587.33, 0.32, 0.65, 'sawtooth', 0.16); // D5
-        playTone(ctx, 783.99, 783.99, 0.4, 0.75, 'sawtooth', 0.18); // G5
+      case 'four':
+      case 'six':
+      case 'milestone': {
+        const surgeTarget = Math.min(1.0, Math.max(0.65, baseCrowd * 2.6 + 0.35));
+        const holdMs = event === 'six' ? 4200 : 3600;
+        scheduleCrowdGainModulation(ctx, surgeTarget, holdMs);
+
+        const cheerBuf = await loadEventCheerBuffer(ctx);
+        if (cheerBuf) {
+          playDecodedBuffer(ctx, cheerBuf, event === 'six' ? eventGain * 1.08 : eventGain);
+        } else {
+          playHtmlAudioFallback(
+            [TRACK_URLS.eventCheerOpus, TRACK_URLS.eventCheerFallbackMp3],
+            Math.min(1, eventGain)
+          );
+        }
         break;
       }
       case 'wicket': {
-        // Timber rattle + dramatic descending stadium horn
-        playCrowdNoiseBurst(ctx, 0, 0.12, 0.32, 2800);
-        playCrowdNoiseBurst(ctx, 0.07, 0.14, 0.26, 1900);
-        playTone(ctx, 220, 65, 0.02, 0.35, 'sawtooth', 0.22);
-        playTone(ctx, 440, 293.66, 0.16, 0.42, 'sawtooth', 0.2);
-        playTone(ctx, 293.66, 146.83, 0.42, 0.65, 'triangle', 0.24);
+        const surgeTarget = Math.min(1.0, Math.max(0.7, baseCrowd * 2.7 + 0.38));
+        scheduleCrowdGainModulation(ctx, surgeTarget, 4400);
+
+        const [outBuf, cheerBuf] = await Promise.all([
+          fetchAndDecodeAudio(ctx, TRACK_URLS.outCall),
+          loadEventCheerBuffer(ctx),
+        ]);
+        if (outBuf) {
+          playDecodedBuffer(ctx, outBuf, Math.min(1.3, eventGain * 1.12), 0);
+        } else {
+          playHtmlAudioFallback([TRACK_URLS.outCall], 1);
+        }
+        if (cheerBuf) {
+          // Layer the .opus stadium eruption right behind the crisp "OUT" voice
+          playDecodedBuffer(ctx, cheerBuf, eventGain * 0.95, 0.18);
+        } else {
+          playHtmlAudioFallback(
+            [TRACK_URLS.eventCheerOpus, TRACK_URLS.eventCheerFallbackMp3],
+            Math.min(1, eventGain * 0.95)
+          );
+        }
         break;
       }
       case 'wide': {
-        // Twin crisp umpire whistle chirp
-        playTone(ctx, 1780, 2120, 0, 0.13, 'sine', 0.18);
-        playTone(ctx, 1850, 2240, 0.16, 0.16, 'sine', 0.18);
+        // Slightly duck crowd temporarily so the "Wide ball" call is crystal clear
+        scheduleCrowdGainModulation(ctx, Math.max(0.02, baseCrowd * 0.35), 1400);
+        const wideBuf = await fetchAndDecodeAudio(ctx, TRACK_URLS.wideBall);
+        if (wideBuf) {
+          playDecodedBuffer(ctx, wideBuf, Math.min(1.25, eventGain * 1.05));
+        } else {
+          playHtmlAudioFallback([TRACK_URLS.wideBall], Math.min(1, eventGain));
+        }
         break;
       }
       case 'no_ball': {
-        // Double stadium alert siren buzz
-        playTone(ctx, 580, 520, 0, 0.18, 'square', 0.12);
-        playTone(ctx, 580, 520, 0.24, 0.22, 'square', 0.12);
-        break;
-      }
-      case 'milestone': {
-        playCrowdNoiseBurst(ctx, 0.05, 1.0, 0.18, 1500);
-        playTone(ctx, 523.25, 523.25, 0.02, 0.22, 'triangle', 0.22);
-        playTone(ctx, 659.25, 659.25, 0.14, 0.25, 'triangle', 0.22);
-        playTone(ctx, 783.99, 783.99, 0.26, 0.5, 'triangle', 0.24);
+        // Slightly duck crowd temporarily so the "No ball" call is crystal clear
+        scheduleCrowdGainModulation(ctx, Math.max(0.02, baseCrowd * 0.35), 1400);
+        const nbBuf = await fetchAndDecodeAudio(ctx, TRACK_URLS.noBall);
+        if (nbBuf) {
+          playDecodedBuffer(ctx, nbBuf, Math.min(1.25, eventGain * 1.05));
+        } else {
+          playHtmlAudioFallback([TRACK_URLS.noBall], Math.min(1, eventGain));
+        }
         break;
       }
     }
   };
 
   if (ctx.state === 'suspended') {
-    void ctx.resume().then(run).catch(() => {});
+    void ctx.resume().then(() => void run()).catch(() => {});
   } else {
-    run();
+    void run();
   }
 }

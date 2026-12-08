@@ -10,6 +10,7 @@ import {
 } from '../services/publicDisplayService';
 import { listTournaments } from '../services/tournamentService';
 import type { Tournament } from '../types/database';
+import { BatBallLoader } from './BatBallLoader';
 import { TeamCrest } from './TeamCrest';
 import { TournamentStatsView } from './TournamentStatsView';
 
@@ -446,8 +447,8 @@ export function PublicMatchCentreView({
             </div>
 
             {loading ? (
-              <div className="rounded-xl border border-slate-800 bg-[#0d1422] p-10 text-center text-sm text-slate-400">
-                Loading matches...
+              <div className="flex items-center justify-center rounded-xl border border-slate-800 bg-[#0d1422] p-10 text-center">
+                <BatBallLoader size="md" label="Loading matches" />
               </div>
             ) : filteredMatches.length === 0 ? (
               <div className="rounded-xl border border-slate-800 bg-[#0d1422] p-10 text-center">

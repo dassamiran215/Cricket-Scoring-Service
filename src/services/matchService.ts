@@ -68,7 +68,11 @@ export async function createMatchFixture(input: CreateMatchFixtureInput): Promis
       match_number: input.matchNumber,
       stage: input.stage,
       venue: input.venue.trim(),
-      scheduled_at: input.scheduledAt ? new Date(input.scheduledAt).toISOString() : null,
+      scheduled_at: input.scheduledAt
+        ? /^\d{4}-\d{2}-\d{2}$/.test(input.scheduledAt.trim())
+          ? new Date(`${input.scheduledAt.trim()}T12:00:00Z`).toISOString()
+          : new Date(input.scheduledAt).toISOString()
+        : null,
       match_format: input.matchFormat,
       overs_per_innings: input.oversPerInnings,
       max_overs_per_bowler: input.maxOversPerBowler,

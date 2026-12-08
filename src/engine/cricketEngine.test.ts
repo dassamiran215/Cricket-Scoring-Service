@@ -310,3 +310,80 @@ test('Super Over innings stops at 2 wickets and computes Super Over result', () 
   assert.equal(res.resultType, 'super_over');
   assert.equal(res.summaryText, 'Bravo won the Super Over');
 });
+
+test('5-over chase continues until target crossed or all 30 balls bowled, winning instantly on crossing target', () => {
+  // Team 1 scored 75 in 5 overs -> Target is 76
+  const chaseRules: InningsRules = {
+    ...baseRules,
+    totalOvers: 5,
+    maxOversPerBowler: 2,
+    targetRuns: 76,
+  };
+
+  // Team 2 scores 19/0 after 2.2 overs (14 legal balls) and 23/0 after 3 overs -> must NOT end early
+  const midChaseDeliveries: DeliveryInput[] = [
+    // Over 1 (b1): 11 runs
+    ball(1, { bowlerId: 'b1', runsOffBat: 4 }),
+    ball(2, { bowlerId: 'b1', runsOffBat: 1 }),
+    ball(3, { bowlerId: 'b1', runsOffBat: 2 }),
+    ball(4, { bowlerId: 'b1', runsOffBat: 0 }),
+    ball(5, { bowlerId: 'b1', runsOffBat: 4 }),
+    ball(6, { bowlerId: 'b1', runsOffBat: 0 }),
+    // Over 2 (b2): 4 runs
+    ball(7, { bowlerId: 'b2', runsOffBat: 1 }),
+    ball(8, { bowlerId: 'b2', runsOffBat: 0 }),
+    ball(9, { bowlerId: 'b2', runsOffBat: 2 }),
+    ball(10, { bowlerId: 'b2', runsOffBat: 0 }),
+    ball(11, { bowlerId: 'b2', runsOffBat: 1 }),
+    ball(12, { bowlerId: 'b2', runsOffBat: 0 }),
+    // Over 3 balls 1-2 (b1): 4 runs -> total 19/0
+    ball(13, { bowlerId: 'b1', runsOffBat: 0 }),
+    ball(14, { bowlerId: 'b1', runsOffBat: 4 }),
+  ];
+
+  const midState = replayInnings(chaseRules, midChaseDeliveries);
+  assert.equal(midState.totalRuns, 19);
+  assert.equal(midState.oversDisplay, '2.2');
+  assert.equal(midState.targetRuns, 76);
+  assert.equal(midState.runsRequired, 57);
+  assert.equal(midState.ballsRemaining, 16);
+  assert.equal(midState.isCompleted, false);
+  assert.equal(midState.completionReason, '');
+
+  // Crossing target 76 in over 4 wins immediately without needing remaining balls
+  const finishDeliveries: DeliveryInput[] = [
+    ...midChaseDeliveries,
+    ball(15, { bowlerId: 'b1', runsOffBat: 6 }),
+    ball(16, { bowlerId: 'b1', runsOffBat: 6 }),
+    ball(17, { bowlerId: 'b1', runsOffBat: 6 }),
+    ball(18, { bowlerId: 'b1', runsOffBat: 6 }), // end over 3 -> 43
+    ball(19, { bowlerId: 'b2', runsOffBat: 6 }),
+    ball(20, { bowlerId: 'b2', runsOffBat: 6 }),
+    ball(21, { bowlerId: 'b2', runsOffBat: 6 }),
+    ball(22, { bowlerId: 'b2', runsOffBat: 6 }),
+    ball(23, { bowlerId: 'b2', runsOffBat: 6 }),
+    ball(24, { bowlerId: 'b2', runsOffBat: 4 }), // 77/0 in 4.0 overs
+  ];
+
+  const wonState = replayInnings(chaseRules, finishDeliveries);
+  assert.equal(wonState.totalRuns, 77);
+  assert.equal(wonState.oversDisplay, '4.0');
+  assert.equal(wonState.isCompleted, true);
+  assert.equal(wonState.completionReason, 'target_achieved');
+  assert.equal(wonState.runsRequired, 0);
+
+  // Match result is decided strictly by runs scored, not run rate
+  const shortChaseResult = computeMatchResult({
+    team1Id: 't1',
+    team1Name: 'Borah Brothers',
+    team1Runs: 75,
+    team2Id: 't2',
+    team2Name: 'Maljamuna Starts',
+    team2Runs: 60,
+    team2Wickets: 2,
+    playersPerSide: 11,
+  });
+  assert.equal(shortChaseResult.winnerTeamId, 't1');
+  assert.equal(shortChaseResult.summaryText, 'Borah Brothers won by 15 runs');
+});
+

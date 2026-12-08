@@ -1,8 +1,10 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { CalendarDays, Monitor, Play, Radio } from 'lucide-react';
+import { CalendarDays, Cast, Check, Copy, Monitor, Play, Radio, SlidersHorizontal } from 'lucide-react';
 import { AdminDashboardView } from './components/AdminDashboardView';
+import { BatBallLoader } from './components/BatBallLoader';
 import { ConnectionAndAuthView } from './components/ConnectionAndAuthView';
-import { LedDisplayView, LedWheelDisplayView } from './components/LedDisplayView';
+import { CastDisplayView, LedDisplayView, LedWheelDisplayView } from './components/LedDisplayView';
+import { LedRemoteControl } from './components/LedRemoteControl';
 import { LiveScoringView } from './components/LiveScoringView';
 import { MatchSetupWizard } from './components/MatchSetupWizard';
 import { PublicMatchCentreView } from './components/PublicMatchCentreView';
@@ -21,6 +23,8 @@ import {
 import { listMatchesByTournament, type MatchWithTeams } from './services/matchService';
 import {
   buildLedScreenUrl,
+  buildTournamentCastUrl,
+  parseTournamentLedConfig,
   type LedDisplayScale,
   type LedScreenType,
 } from './services/publicDisplayService';
@@ -30,6 +34,7 @@ import type { Profile, Tournament } from './types/database';
 function parsePublicLocation(): {
   ledMatchId: string | null;
   ledWheelTournamentId: string | null;
+  castTournamentId: string | null;
   screenType: LedScreenType;
   displayScale: LedDisplayScale;
   hasScreenParam: boolean;
@@ -41,6 +46,7 @@ function parsePublicLocation(): {
     return {
       ledMatchId: null,
       ledWheelTournamentId: null,
+      castTournamentId: null,
       screenType: 'p4',
       displayScale: 'normal',
       hasScreenParam: false,
@@ -54,11 +60,26 @@ function parsePublicLocation(): {
   const scaleParam: LedDisplayScale = params.get('size') === 'xl' ? 'xl' : 'normal';
   const hasScreenParam = params.has('screen');
   const hasSizeParam = params.has('size');
+  const queryCast = params.get('cast');
+  if (queryCast) {
+    return {
+      ledMatchId: null,
+      ledWheelTournamentId: null,
+      castTournamentId: queryCast,
+      screenType: screenParam,
+      displayScale: scaleParam,
+      hasScreenParam,
+      hasSizeParam,
+      publicCentre: false,
+      tournamentParam: null,
+    };
+  }
   const queryWheel = params.get('wheel');
   if (queryWheel) {
     return {
       ledMatchId: null,
       ledWheelTournamentId: queryWheel,
+      castTournamentId: null,
       screenType: screenParam,
       displayScale: scaleParam,
       hasScreenParam,
@@ -72,6 +93,7 @@ function parsePublicLocation(): {
     return {
       ledMatchId: queryLed,
       ledWheelTournamentId: null,
+      castTournamentId: null,
       screenType: screenParam,
       displayScale: scaleParam,
       hasScreenParam,
@@ -86,6 +108,7 @@ function parsePublicLocation(): {
     return {
       ledMatchId: decodeURIComponent(pathMatch[1]),
       ledWheelTournamentId: null,
+      castTournamentId: null,
       screenType: screenParam,
       displayScale: scaleParam,
       hasScreenParam,
@@ -101,6 +124,7 @@ function parsePublicLocation(): {
   return {
     ledMatchId: null,
     ledWheelTournamentId: null,
+    castTournamentId: null,
     screenType: screenParam,
     displayScale: scaleParam,
     hasScreenParam,
@@ -112,10 +136,11 @@ function parsePublicLocation(): {
 
 export default function App() {
   const initialPublic = parsePublicLocation();
-  const [ledMatchId, setLedMatchId] = useState<string | null>(initialPublic.ledMatchId);
-  const [ledWheelTournamentId, setLedWheelTournamentId] = useState<string | null>(
+  const [ledMatchId] = useState<string | null>(initialPublic.ledMatchId);
+  const [ledWheelTournamentId] = useState<string | null>(
     initialPublic.ledWheelTournamentId
   );
+  const [castTournamentId] = useState<string | null>(initialPublic.castTournamentId);
   const [ledScreenType] = useState<LedScreenType>(initialPublic.screenType);
   const [ledDisplayScale] = useState<LedDisplayScale>(initialPublic.displayScale);
   const [publicCentreMode, setPublicCentreMode] = useState<boolean>(initialPublic.publicCentre);
@@ -134,6 +159,8 @@ export default function App() {
   const [setupMatch, setSetupMatch] = useState<MatchWithTeams | null>(null);
   const [scoringMatchId, setScoringMatchId] = useState<string | null>(null);
   const [inspectMatchId, setInspectMatchId] = useState<string | null>(null);
+  const [remoteMatch, setRemoteMatch] = useState<MatchWithTeams | null>(null);
+  const [copiedCastUrl, setCopiedCastUrl] = useState(false);
 
   const [tournaments, setTournaments] = useState<Tournament[]>([]);
   const [overviewMatches, setOverviewMatches] = useState<MatchWithTeams[]>([]);
@@ -196,8 +223,8 @@ export default function App() {
   }, []);
 
   useEffect(() => {
-    // Public P4 LED screen view loads directly without waiting for auth bootstrap
-    if (ledMatchId || ledWheelTournamentId) {
+    // Public P4 LED & Permanent Cast screen views load directly without waiting for auth bootstrap
+    if (ledMatchId || ledWheelTournamentId || castTournamentId) {
       setLoadingInit(false);
       return;
     }
@@ -214,7 +241,7 @@ export default function App() {
     return () => {
       subscription.unsubscribe();
     };
-  }, [ledMatchId, ledWheelTournamentId, loadSessionAndSchema]);
+  }, [ledMatchId, ledWheelTournamentId, castTournamentId, loadSessionAndSchema]);
 
   useEffect(() => {
     if (!schemaReady || !selectedTournamentId || !profile) {
@@ -226,7 +253,20 @@ export default function App() {
       .catch(() => setOverviewMatches([]));
   }, [schemaReady, selectedTournamentId, profile, route, setupMatch, scoringMatchId]);
 
-  // 1a. Unauthenticated P4 LED / Normal TV Knockout Wheel & Bracket Route (?wheel=TOURNAMENT_ID)
+  // 1a. Unauthenticated Permanent Cast LED Route (?cast=TOURNAMENT_ID)
+  if (castTournamentId) {
+    return (
+      <CastDisplayView
+        tournamentId={castTournamentId}
+        initialScreenType={ledScreenType}
+        initialScale={ledDisplayScale}
+        hasExplicitScreenParam={initialPublic.hasScreenParam}
+        hasExplicitSizeParam={initialPublic.hasSizeParam}
+      />
+    );
+  }
+
+  // 1b. Unauthenticated P4 LED / Normal TV Knockout Wheel & Bracket Route (?wheel=TOURNAMENT_ID)
   if (ledWheelTournamentId) {
     return (
       <LedWheelDisplayView
@@ -239,7 +279,7 @@ export default function App() {
     );
   }
 
-  // 1b. Unauthenticated P4 LED / Normal LED TV Display Route (?led=MATCH_ID or /led/MATCH_ID)
+  // 1c. Unauthenticated P4 LED / Normal LED TV Display Route (?led=MATCH_ID or /led/MATCH_ID)
   if (ledMatchId) {
     return (
       <LedDisplayView
@@ -253,11 +293,7 @@ export default function App() {
   }
 
   if (loadingInit) {
-    return (
-      <div className="flex min-h-screen items-center justify-center bg-[#070b12] text-sm text-slate-400">
-        Loading Shop Steward Cricket...
-      </div>
-    );
+    return <BatBallLoader fullscreen />;
   }
 
   // 2. Unauthenticated Public Match Centre Route (?public=1)
@@ -369,19 +405,83 @@ export default function App() {
                   Live, upcoming, and completed fixtures synchronized with Supabase.
                 </p>
               </div>
-              {tournaments.length > 0 && (
-                <select
-                  value={selectedTournamentId ?? ''}
-                  onChange={(e) => setSelectedTournamentId(e.target.value || null)}
-                  className="min-h-[42px] rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-xs font-semibold text-white focus:border-amber-400 focus:outline-none"
-                >
-                  {tournaments.map((t) => (
-                    <option key={t.id} value={t.id}>
-                      {t.name} ({t.match_format})
-                    </option>
-                  ))}
-                </select>
-              )}
+              <div className="flex flex-wrap items-center gap-2">
+                {canManageMatches && selectedTournamentId && (() => {
+                  const selT = tournaments.find((t) => t.id === selectedTournamentId);
+                  const savedCfg = parseTournamentLedConfig(selT?.rules_json);
+                  const castUrl = buildTournamentCastUrl(
+                    selectedTournamentId,
+                    savedCfg.screenType,
+                    savedCfg.scale
+                  );
+                  return (
+                    <>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          const markCopied = () => {
+                            setCopiedCastUrl(true);
+                            window.setTimeout(() => setCopiedCastUrl(false), 1800);
+                          };
+                          if (navigator.clipboard?.writeText) {
+                            void navigator.clipboard.writeText(castUrl).then(markCopied).catch(() => {
+                              const ta = document.createElement('textarea');
+                              ta.value = castUrl;
+                              ta.style.position = 'fixed';
+                              ta.style.opacity = '0';
+                              document.body.appendChild(ta);
+                              ta.select();
+                              document.execCommand('copy');
+                              document.body.removeChild(ta);
+                              markCopied();
+                            });
+                          } else {
+                            const ta = document.createElement('textarea');
+                            ta.value = castUrl;
+                            ta.style.position = 'fixed';
+                            ta.style.opacity = '0';
+                            document.body.appendChild(ta);
+                            ta.select();
+                            document.execCommand('copy');
+                            document.body.removeChild(ta);
+                            markCopied();
+                          }
+                        }}
+                        className="inline-flex min-h-[42px] items-center gap-1.5 rounded-lg border border-slate-700 bg-slate-900 px-3 text-xs font-semibold text-slate-200 hover:text-white whitespace-nowrap"
+                      >
+                        {copiedCastUrl ? (
+                          <Check className="h-3.5 w-3.5 text-amber-400" />
+                        ) : (
+                          <Copy className="h-3.5 w-3.5" />
+                        )}
+                        {copiedCastUrl ? 'Cast Link Copied' : 'Copy Cast Link'}
+                      </button>
+                      <a
+                        href={castUrl}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="inline-flex min-h-[42px] items-center gap-1.5 rounded-lg bg-sky-400 px-3.5 text-xs font-bold text-slate-950 hover:bg-sky-300 whitespace-nowrap"
+                      >
+                        <Cast className="h-3.5 w-3.5" />
+                        Cast LED
+                      </a>
+                    </>
+                  );
+                })()}
+                {tournaments.length > 0 && (
+                  <select
+                    value={selectedTournamentId ?? ''}
+                    onChange={(e) => setSelectedTournamentId(e.target.value || null)}
+                    className="min-h-[42px] rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-xs font-semibold text-white focus:border-amber-400 focus:outline-none"
+                  >
+                    {tournaments.map((t) => (
+                      <option key={t.id} value={t.id}>
+                        {t.name} ({t.match_format})
+                      </option>
+                    ))}
+                  </select>
+                )}
+              </div>
             </div>
 
             {overviewMatches.length === 0 ? (
@@ -456,6 +556,16 @@ export default function App() {
                         {m.result_summary || m.venue || 'Venue TBD'}
                       </span>
                       <div className="flex items-center gap-2 shrink-0">
+                        {canManageMatches && (
+                          <button
+                            type="button"
+                            onClick={() => setRemoteMatch(m)}
+                            className="inline-flex min-h-[36px] items-center gap-1 rounded-lg border border-amber-400/40 bg-amber-400/10 px-2.5 py-1.5 text-xs font-bold text-amber-200 hover:bg-amber-400/20 whitespace-nowrap"
+                          >
+                            <SlidersHorizontal className="h-3.5 w-3.5" />
+                            LED Remote
+                          </button>
+                        )}
                         <a
                           href={buildLedScreenUrl(m.id)}
                           target="_blank"
@@ -503,6 +613,36 @@ export default function App() {
           </div>
         )}
       </main>
+
+      {canManageMatches &&
+        remoteMatch &&
+        (() => {
+          const t =
+            tournaments.find((item) => item.id === remoteMatch.tournament_id) ?? tournaments[0];
+          if (!t) return null;
+          return (
+            <LedRemoteControl
+              variant="modal"
+              match={remoteMatch}
+              tournament={t}
+              teamA={remoteMatch.team_a}
+              teamB={remoteMatch.team_b}
+              onLayoutChanged={(nextLayout) => {
+                setOverviewMatches((prev) =>
+                  prev.map((item) =>
+                    item.id === remoteMatch.id
+                      ? { ...item, active_overlay_layout: nextLayout }
+                      : item
+                  )
+                );
+                setRemoteMatch((prev) =>
+                  prev ? { ...prev, active_overlay_layout: nextLayout } : null
+                );
+              }}
+              onClose={() => setRemoteMatch(null)}
+            />
+          );
+        })()}
     </div>
   );
 }

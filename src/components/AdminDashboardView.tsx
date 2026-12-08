@@ -2,12 +2,16 @@ import { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   AlertTriangle,
   CalendarPlus,
+  Cast,
+  Check,
+  Copy,
   Dices,
   Image as ImageIcon,
   Lock,
   Monitor,
   Play,
   Plus,
+  SlidersHorizontal,
   Trash2,
   Trophy,
   Unlock,
@@ -39,6 +43,7 @@ import {
 import {
   broadcastLedConfig,
   buildLedScreenUrl,
+  buildTournamentCastUrl,
   buildWheelLedScreenUrl,
   parseTournamentLedConfig,
   persistTournamentBrandLogo,
@@ -68,6 +73,7 @@ import type {
 } from '../types/database';
 import { KnockoutBracketView } from './KnockoutBracketView';
 import { KnockoutLotteryWheel } from './KnockoutLotteryWheel';
+import { LedRemoteControl } from './LedRemoteControl';
 import { ShopStewardLogo } from './ShopStewardLogo';
 import { TeamCrest } from './TeamCrest';
 
@@ -106,8 +112,11 @@ export function AdminDashboardView({
   const [ledScreenType, setLedScreenType] = useState<LedScreenType>('p4');
   const [ledScale, setLedScale] = useState<LedDisplayScale>('normal');
   const [ledSoundEnabled, setLedSoundEnabled] = useState<boolean>(true);
+  const [ledSoundVolume, setLedSoundVolume] = useState<number>(40);
   const [brandLogoInput, setBrandLogoInput] = useState<string>('');
   const [savingBrandLogo, setSavingBrandLogo] = useState(false);
+  const [remoteMatch, setRemoteMatch] = useState<MatchWithTeams | null>(null);
+  const [copiedCastLink, setCopiedCastLink] = useState(false);
 
   // Create tournament form
   const [showNewTournament, setShowNewTournament] = useState(false);
@@ -199,6 +208,7 @@ export function AdminDashboardView({
       setLedScreenType(savedLed.screenType);
       setLedScale(savedLed.scale);
       setLedSoundEnabled(savedLed.soundEnabled);
+      setLedSoundVolume(savedLed.soundVolume);
       setBrandLogoInput(savedLed.brandLogoUrl);
     }
   }, [activeTournament]);
@@ -206,16 +216,19 @@ export function AdminDashboardView({
   const handleUpdateBackendLedConfig = (
     nextScreen: LedScreenType,
     nextScale: LedDisplayScale,
-    nextSound: boolean = ledSoundEnabled
+    nextSound: boolean = ledSoundEnabled,
+    nextVolume: number = ledSoundVolume
   ) => {
     setLedScreenType(nextScreen);
     setLedScale(nextScale);
     setLedSoundEnabled(nextSound);
+    setLedSoundVolume(nextVolume);
     if (!activeTournament) return;
     const cfg = {
       screenType: nextScreen,
       scale: nextScale,
       soundEnabled: nextSound,
+      soundVolume: nextVolume,
       brandLogoUrl: brandLogoInput || undefined,
     };
     void broadcastLedConfig(activeTournament.id, cfg);
@@ -246,6 +259,7 @@ export function AdminDashboardView({
         screenType: ledScreenType,
         scale: ledScale,
         soundEnabled: ledSoundEnabled,
+        soundVolume: ledSoundVolume,
         brandLogoUrl: saved.brandLogoUrl,
       };
       void broadcastLedConfig(activeTournament.id, cfg);
@@ -1028,24 +1042,103 @@ export function AdminDashboardView({
                         </button>
                       ))}
                     </div>
+                    <div className="inline-flex min-h-[30px] items-center gap-1.5 rounded-lg border border-slate-700 bg-slate-950 px-2">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          const nextSound = !ledSoundEnabled;
+                          const nextVol = nextSound && ledSoundVolume === 0 ? 40 : ledSoundVolume;
+                          handleUpdateBackendLedConfig(ledScreenType, ledScale, nextSound, nextVol);
+                        }}
+                        className={`inline-flex items-center gap-1 text-[11px] font-bold transition ${
+                          ledSoundEnabled && ledSoundVolume > 0
+                            ? 'text-amber-300'
+                            : 'text-slate-400'
+                        }`}
+                      >
+                        {ledSoundEnabled && ledSoundVolume > 0 ? (
+                          <Volume2 className="h-3.5 w-3.5" />
+                        ) : (
+                          <VolumeX className="h-3.5 w-3.5" />
+                        )}
+                        {ledSoundEnabled && ledSoundVolume > 0 ? 'Crowd' : 'Muted'}
+                      </button>
+                      <input
+                        type="range"
+                        aria-label="Tournament LED sound volume"
+                        min={0}
+                        max={100}
+                        step={5}
+                        value={ledSoundEnabled ? ledSoundVolume : 0}
+                        onChange={(e) => {
+                          const nextVol = Number(e.target.value);
+                          handleUpdateBackendLedConfig(
+                            ledScreenType,
+                            ledScale,
+                            nextVol > 0,
+                            nextVol
+                          );
+                        }}
+                        className="h-1.5 w-16 cursor-pointer accent-amber-400"
+                      />
+                      <span className="w-7 text-right font-mono-num text-[10px] font-bold text-slate-300">
+                        {ledSoundEnabled ? `${ledSoundVolume}%` : '0%'}
+                      </span>
+                    </div>
                     <button
                       type="button"
-                      onClick={() =>
-                        handleUpdateBackendLedConfig(ledScreenType, ledScale, !ledSoundEnabled)
-                      }
-                      className={`inline-flex min-h-[30px] items-center gap-1 rounded-lg border px-2 text-[11px] font-bold transition ${
-                        ledSoundEnabled
-                          ? 'border-amber-400/50 bg-amber-400/15 text-amber-300'
-                          : 'border-slate-700 bg-slate-950 text-slate-400'
-                      }`}
+                      onClick={() => {
+                        const castUrl = buildTournamentCastUrl(
+                          activeTournament.id,
+                          ledScreenType,
+                          ledScale
+                        );
+                        const markCopied = () => {
+                          setCopiedCastLink(true);
+                          window.setTimeout(() => setCopiedCastLink(false), 1800);
+                        };
+                        if (navigator.clipboard?.writeText) {
+                          void navigator.clipboard.writeText(castUrl).then(markCopied).catch(() => {
+                            const ta = document.createElement('textarea');
+                            ta.value = castUrl;
+                            ta.style.position = 'fixed';
+                            ta.style.opacity = '0';
+                            document.body.appendChild(ta);
+                            ta.select();
+                            document.execCommand('copy');
+                            document.body.removeChild(ta);
+                            markCopied();
+                          });
+                        } else {
+                          const ta = document.createElement('textarea');
+                          ta.value = castUrl;
+                          ta.style.position = 'fixed';
+                          ta.style.opacity = '0';
+                          document.body.appendChild(ta);
+                          ta.select();
+                          document.execCommand('copy');
+                          document.body.removeChild(ta);
+                          markCopied();
+                        }
+                      }}
+                      className="inline-flex min-h-[30px] items-center gap-1 rounded-lg border border-slate-700 bg-slate-950 px-2.5 text-[11px] font-semibold text-slate-200 hover:text-white"
                     >
-                      {ledSoundEnabled ? (
-                        <Volume2 className="h-3.5 w-3.5" />
+                      {copiedCastLink ? (
+                        <Check className="h-3.5 w-3.5 text-amber-400" />
                       ) : (
-                        <VolumeX className="h-3.5 w-3.5" />
+                        <Copy className="h-3.5 w-3.5" />
                       )}
-                      {ledSoundEnabled ? 'Sound On' : 'Muted'}
+                      {copiedCastLink ? 'Cast Copied' : 'Copy Cast Link'}
                     </button>
+                    <a
+                      href={buildTournamentCastUrl(activeTournament.id, ledScreenType, ledScale)}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="inline-flex min-h-[30px] items-center gap-1 rounded-lg bg-sky-400 px-2.5 text-[11px] font-bold text-slate-950 hover:bg-sky-300 whitespace-nowrap"
+                    >
+                      <Cast className="h-3.5 w-3.5" />
+                      Cast LED
+                    </a>
                   </div>
                 )}
 
@@ -1163,13 +1256,13 @@ export function AdminDashboardView({
                 </div>
                 <div>
                   <label className="mb-1 block text-xs font-medium text-slate-300">
-                    Date &amp; Time
+                    Match Date
                   </label>
                   <input
-                    type="datetime-local"
+                    type="date"
                     value={mScheduledAt}
                     onChange={(e) => setMScheduledAt(e.target.value)}
-                    className="min-h-[40px] w-full rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-2 text-xs text-white"
+                    className="min-h-[40px] w-full rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-2 text-xs text-white [color-scheme:dark] [&::-webkit-calendar-picker-indicator]:cursor-pointer [&::-webkit-calendar-picker-indicator]:brightness-0 [&::-webkit-calendar-picker-indicator]:invert [&::-webkit-calendar-picker-indicator]:opacity-100"
                   />
                 </div>
 
@@ -1359,6 +1452,16 @@ export function AdminDashboardView({
                           Unlock Scorers
                         </button>
                       )}
+                      {canCreateMatch && (
+                        <button
+                          type="button"
+                          onClick={() => setRemoteMatch(m)}
+                          className="inline-flex min-h-[40px] items-center gap-1.5 rounded-lg border border-amber-400/40 bg-amber-400/10 px-3 py-2 text-xs font-bold text-amber-200 transition hover:bg-amber-400/20 whitespace-nowrap"
+                        >
+                          <SlidersHorizontal className="h-3.5 w-3.5" />
+                          LED Remote
+                        </button>
+                      )}
                       <a
                         href={buildLedScreenUrl(m.id, ledScreenType, ledScale)}
                         target="_blank"
@@ -1510,6 +1613,29 @@ export function AdminDashboardView({
             </div>
           </div>
         </div>
+      )}
+
+      {canCreateMatch && remoteMatch && activeTournament && (
+        <LedRemoteControl
+          variant="modal"
+          match={remoteMatch}
+          tournament={activeTournament}
+          teamA={remoteMatch.team_a}
+          teamB={remoteMatch.team_b}
+          onLayoutChanged={(nextLayout) => {
+            setMatches((prev) =>
+              prev.map((item) =>
+                item.id === remoteMatch.id
+                  ? { ...item, active_overlay_layout: nextLayout }
+                  : item
+              )
+            );
+            setRemoteMatch((prev) =>
+              prev ? { ...prev, active_overlay_layout: nextLayout } : null
+            );
+          }}
+          onClose={() => setRemoteMatch(null)}
+        />
       )}
     </div>
   );

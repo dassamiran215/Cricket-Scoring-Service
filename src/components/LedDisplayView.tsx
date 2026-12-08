@@ -1,25 +1,35 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { Award, Trophy } from 'lucide-react';
+import { Award, CheckCircle2, Trophy, XCircle } from 'lucide-react';
 import {
+  computeKnockoutProgress,
   isKnockoutTournament,
   parseKnockoutRules,
   type KnockoutWheelDrawState,
 } from '../engine/knockoutEngine';
 import { getSupabaseClient } from '../lib/supabase';
-import { playBroadcastSound, unlockBroadcastAudio } from '../services/ledSoundEngine';
+import {
+  playBroadcastSound,
+  setStadiumAmbience,
+  unlockBroadcastAudio,
+} from '../services/ledSoundEngine';
 import {
   loadLedMatchBundle,
   loadLedWheelBundle,
   parseTournamentLedConfig,
+  resolveTournamentCastMatchId,
   type LedDisplayConfig,
   type LedDisplayScale,
   type LedMatchBundle,
   type LedScreenType,
   type LedWheelBundle,
+  type TournamentPointWithTeam,
 } from '../services/publicDisplayService';
-import type { MatchDelivery, MatchEvent, OverlayLayout, Team } from '../types/database';
+import type { Match, MatchDelivery, MatchEvent, OverlayLayout, Team, Tournament } from '../types/database';
+import wicketsAnimationData from '../../public/assets/aistudio/wickets_58d9ec1e.json';
+import { BatBallLoader } from './BatBallLoader';
 import { KnockoutBracketView } from './KnockoutBracketView';
 import { KnockoutLotteryWheel } from './KnockoutLotteryWheel';
+import { LottieAnimation } from './LottieAnimation';
 import { ShopStewardLogo } from './ShopStewardLogo';
 import { TeamCrest } from './TeamCrest';
 
@@ -74,6 +84,65 @@ function CricketBallSvg({ className = 'h-7 w-7' }: { className?: string }) {
         />
       </g>
       <ellipse cx="17" cy="14" rx="5" ry="2.5" fill="#ffffff" fillOpacity="0.22" transform="rotate(-28 17 14)" />
+    </svg>
+  );
+}
+
+function ShiningCricketBatIcon({ className = 'h-7 w-7' }: { className?: string }) {
+  return (
+    <svg
+      viewBox="0 0 48 48"
+      className={`animate-bat-shine ${className}`}
+      aria-label="On strike"
+    >
+      <defs>
+        <linearGradient id="strikerBatBlade" x1="0%" y1="0%" x2="100%" y2="100%">
+          <stop offset="0%" stopColor="#fef9c3" />
+          <stop offset="50%" stopColor="#fbbf24" />
+          <stop offset="100%" stopColor="#d97706" />
+        </linearGradient>
+        <clipPath id="strikerBatClip">
+          <path d="M27.5 14.5 L33.5 20.5 L15.5 39.5 C13.8 41.3 11 41.4 9.2 39.7 L8.3 38.8 C6.6 37 6.7 34.2 8.5 32.5 Z" />
+        </clipPath>
+      </defs>
+      {/* Bat Handle */}
+      <path
+        d="M39.5 6.5 L41.5 8.5 C42.4 9.4 42.4 10.8 41.5 11.7 L34.2 19 L29 13.8 L36.3 6.5 C37.2 5.6 38.6 5.6 39.5 6.5 Z"
+        fill="#1e293b"
+        stroke="#fef08a"
+        strokeWidth="1.4"
+      />
+      <line x1="35.2" y1="8.2" x2="39.8" y2="12.8" stroke="#fbbf24" strokeWidth="1.5" strokeLinecap="round" />
+      {/* Bat Blade */}
+      <path
+        d="M27.5 14.5 L33.5 20.5 L15.5 39.5 C13.8 41.3 11 41.4 9.2 39.7 L8.3 38.8 C6.6 37 6.7 34.2 8.5 32.5 Z"
+        fill="url(#strikerBatBlade)"
+        stroke="#fffbeb"
+        strokeWidth="1.6"
+        strokeLinejoin="round"
+      />
+      {/* Willow Spine */}
+      <line x1="29.5" y1="18.5" x2="12.5" y2="35.5" stroke="#fef9c3" strokeWidth="1.3" strokeOpacity="0.85" strokeLinecap="round" />
+      {/* Animated Shine Sweep across Blade */}
+      <g clipPath="url(#strikerBatClip)">
+        <rect
+          x="6"
+          y="6"
+          width="10"
+          height="42"
+          fill="#ffffff"
+          fillOpacity="0.85"
+          transform="rotate(45 24 24)"
+          className="animate-bat-gleam"
+        />
+      </g>
+      {/* Twinkling Star Gleam */}
+      <path
+        d="M15 11 L16.2 14.2 L19.4 15.4 L16.2 16.6 L15 19.8 L13.8 16.6 L10.6 15.4 L13.8 14.2 Z"
+        fill="#fef08a"
+        className="animate-bat-sparkle"
+        style={{ transformOrigin: '15px 15.4px' }}
+      />
     </svg>
   );
 }
@@ -364,6 +433,207 @@ function getHeroSymbolForEvent(eventType: string): string | null {
   }
 }
 
+interface QualificationBoardItem {
+  team: Team;
+  status: 'qualified' | 'eliminated' | 'contender';
+  badge: string;
+  detail: string;
+  won: number;
+  lost: number;
+  nrr: number;
+}
+
+function buildQualificationBoard({
+  tournament,
+  enrolledTeams,
+  matches,
+  standings,
+  isKnockout,
+}: {
+  tournament: Tournament;
+  enrolledTeams: Team[];
+  matches: Match[];
+  standings: TournamentPointWithTeam[];
+  isKnockout: boolean;
+}): {
+  qualified: QualificationBoardItem[];
+  eliminated: QualificationBoardItem[];
+  contenders: QualificationBoardItem[];
+  championTeam: Team | null;
+} {
+  const standingByTeamId = new Map<string, TournamentPointWithTeam>(
+    standings.map((row) => [row.team_id, row])
+  );
+
+  // Build quick W/L/remaining fallback from matches too
+  const statsById = new Map<
+    string,
+    { team: Team; won: number; lost: number; tied: number; played: number; nrr: number; pts: number; remaining: number }
+  >();
+
+  const ensureTeam = (team: Team) => {
+    if (!statsById.has(team.id)) {
+      const st = standingByTeamId.get(team.id);
+      statsById.set(team.id, {
+        team,
+        won: st?.won ?? 0,
+        lost: st?.lost ?? 0,
+        tied: st?.tied ?? 0,
+        played: st?.matches_played ?? 0,
+        nrr: Number(st?.net_run_rate ?? 0),
+        pts: st?.points ?? 0,
+        remaining: 0,
+      });
+    }
+    return statsById.get(team.id)!;
+  };
+
+  for (const t of enrolledTeams) ensureTeam(t);
+  for (const row of standings) ensureTeam(row.team);
+
+  for (const m of matches) {
+    const a = statsById.get(m.team_a_id);
+    const b = statsById.get(m.team_b_id);
+    if (m.status !== 'completed' && m.status !== 'abandoned') {
+      if (a) a.remaining += 1;
+      if (b) b.remaining += 1;
+    } else if (m.status === 'completed' && standings.length === 0) {
+      if (a) a.played += 1;
+      if (b) b.played += 1;
+      if (m.winner_team_id === m.team_a_id) {
+        if (a) a.won += 1;
+        if (b) b.lost += 1;
+      } else if (m.winner_team_id === m.team_b_id) {
+        if (b) b.won += 1;
+        if (a) a.lost += 1;
+      }
+    }
+  }
+
+  if (isKnockout) {
+    const progress = computeKnockoutProgress({ tournament, enrolledTeams, matches });
+    const championTeam = progress.championTeamId
+      ? enrolledTeams.find((t) => t.id === progress.championTeamId) ?? null
+      : null;
+
+    const qualified: QualificationBoardItem[] = [];
+    const eliminated: QualificationBoardItem[] = [];
+    const contenders: QualificationBoardItem[] = [];
+
+    for (const rec of Object.values(progress.teamStatusById)) {
+      const s = ensureTeam(rec.team);
+      const recordText = `${s.won}W - ${s.lost}L`;
+      if (rec.status === 'champion' || rec.status === 'qualified' || rec.status === 'bye') {
+        qualified.push({
+          team: rec.team,
+          status: 'qualified',
+          badge: rec.status === 'champion' ? 'Champion' : rec.status === 'bye' ? 'Bye · Qualified' : 'Qualified',
+          detail: rec.statusLabel || recordText,
+          won: s.won,
+          lost: s.lost,
+          nrr: s.nrr,
+        });
+      } else if (rec.status === 'eliminated') {
+        eliminated.push({
+          team: rec.team,
+          status: 'eliminated',
+          badge: 'Eliminated',
+          detail: rec.statusLabel || recordText,
+          won: s.won,
+          lost: s.lost,
+          nrr: s.nrr,
+        });
+      } else {
+        contenders.push({
+          team: rec.team,
+          status: 'contender',
+          badge: rec.status === 'paired' ? 'Playing' : 'Upcoming',
+          detail: rec.statusLabel || recordText,
+          won: s.won,
+          lost: s.lost,
+          nrr: s.nrr,
+        });
+      }
+    }
+
+    return { qualified, eliminated, contenders, championTeam };
+  }
+
+  const allEntries = Array.from(statsById.values()).sort((x, y) => {
+    if (y.won !== x.won) return y.won - x.won;
+    if (y.pts !== x.pts) return y.pts - x.pts;
+    if (y.nrr !== x.nrr) return y.nrr - x.nrr;
+    return x.lost - y.lost;
+  });
+
+  const totalTeams = allEntries.length;
+  const qualifySlots = totalTeams <= 2 ? 1 : totalTeams <= 5 ? 2 : 4;
+  const ptsWin = Math.max(1, tournament.points_win || 2);
+  const cutoffTeam = allEntries[Math.min(qualifySlots - 1, Math.max(0, totalTeams - 1))];
+  const cutoffPts = cutoffTeam?.pts ?? 0;
+
+  const qualified: QualificationBoardItem[] = [];
+  const eliminated: QualificationBoardItem[] = [];
+  const contenders: QualificationBoardItem[] = [];
+
+  allEntries.forEach((entry, idx) => {
+    const recordText = `${entry.won}W - ${entry.lost}L · NRR ${entry.nrr >= 0 ? '+' : ''}${entry.nrr.toFixed(3)}`;
+    const maxPts = entry.pts + entry.remaining * ptsWin;
+    const chaserMaxPts = allEntries
+      .slice(qualifySlots)
+      .reduce((mx, other) => Math.max(mx, other.pts + other.remaining * ptsWin), 0);
+
+    const noRemaining = entry.remaining === 0;
+    const mathematicallyOut =
+      totalTeams > qualifySlots && idx >= qualifySlots && maxPts < cutoffPts;
+    const mathematicallyIn =
+      idx < qualifySlots &&
+      entry.won > 0 &&
+      (totalTeams <= qualifySlots || entry.pts > chaserMaxPts || noRemaining);
+
+    if (
+      mathematicallyIn ||
+      (noRemaining && entry.played > 0 && entry.won > 0 && idx < qualifySlots) ||
+      (noRemaining && entry.won > 0 && entry.lost === 0)
+    ) {
+      qualified.push({
+        team: entry.team,
+        status: 'qualified',
+        badge: 'Qualified',
+        detail: recordText,
+        won: entry.won,
+        lost: entry.lost,
+        nrr: entry.nrr,
+      });
+    } else if (
+      mathematicallyOut ||
+      (noRemaining && entry.played > 0 && (entry.lost > 0 && entry.won === 0 || idx >= qualifySlots))
+    ) {
+      eliminated.push({
+        team: entry.team,
+        status: 'eliminated',
+        badge: 'Eliminated',
+        detail: recordText,
+        won: entry.won,
+        lost: entry.lost,
+        nrr: entry.nrr,
+      });
+    } else {
+      contenders.push({
+        team: entry.team,
+        status: 'contender',
+        badge: entry.remaining > 0 ? 'Playing' : 'Pending',
+        detail: entry.played > 0 ? recordText : 'Yet to play',
+        won: entry.won,
+        lost: entry.lost,
+        nrr: entry.nrr,
+      });
+    }
+  });
+
+  return { qualified, eliminated, contenders, championTeam: null };
+}
+
 export function LedDisplayView({
   matchId,
   initialScreenType = 'p4',
@@ -379,8 +649,10 @@ export function LedDisplayView({
   const [screenType, setScreenType] = useState<LedScreenType>(initialScreenType);
   const [scale, setScale] = useState<LedDisplayScale>(initialScale);
   const [soundEnabled, setSoundEnabled] = useState<boolean>(true);
+  const [soundVolume, setSoundVolume] = useState<number>(40);
   const [brandLogoUrl, setBrandLogoUrl] = useState<string>('');
   const soundEnabledRef = useRef<boolean>(true);
+  const soundVolumeRef = useRef<number>(40);
   const hasBroadcastOverrideRef = useRef(false);
 
   const [activeBanner, setActiveBanner] = useState<ActiveCelebrationState | null>(null);
@@ -399,7 +671,15 @@ export function LedDisplayView({
 
   useEffect(() => {
     soundEnabledRef.current = soundEnabled;
-  }, [soundEnabled]);
+    soundVolumeRef.current = soundVolume;
+    setStadiumAmbience({ enabled: soundEnabled, volume: soundVolume });
+  }, [soundEnabled, soundVolume]);
+
+  useEffect(() => {
+    return () => {
+      setStadiumAmbience({ enabled: false, volume: 0 });
+    };
+  }, []);
 
   useEffect(() => {
     bundleRef.current = bundle;
@@ -419,7 +699,7 @@ export function LedDisplayView({
       }, 4000);
 
       if (soundEvt && soundEnabledRef.current) {
-        playBroadcastSound(soundEvt);
+        playBroadcastSound(soundEvt, soundVolumeRef.current);
       }
     },
     []
@@ -436,7 +716,7 @@ export function LedDisplayView({
       }, 2000);
 
       if (soundEnabledRef.current) {
-        playBroadcastSound(kind);
+        playBroadcastSound(kind, soundVolumeRef.current);
       }
     },
     []
@@ -575,6 +855,7 @@ export function LedDisplayView({
         if (!hasExplicitScreenParam) setScreenType(saved.screenType);
         if (!hasExplicitSizeParam) setScale(saved.scale);
         setSoundEnabled(saved.soundEnabled);
+        setSoundVolume(saved.soundVolume);
       }
 
       if (!initializedDeliveriesRef.current) {
@@ -734,6 +1015,9 @@ export function LedDisplayView({
       if (typeof payload.soundEnabled === 'boolean') {
         setSoundEnabled(payload.soundEnabled);
       }
+      if (typeof payload.soundVolume === 'number' && Number.isFinite(payload.soundVolume)) {
+        setSoundVolume(Math.max(0, Math.min(100, Math.round(payload.soundVolume))));
+      }
       if (typeof payload.brandLogoUrl === 'string') {
         setBrandLogoUrl(payload.brandLogoUrl);
       }
@@ -776,8 +1060,19 @@ export function LedDisplayView({
   }, [matchId, tournamentId, loadData]);
 
   // Silent keyboard 'F' or double-click fullscreen support + Web Audio unlock (zero visible chrome)
+  const syncUnlockedAudio = useCallback(() => {
+    void unlockBroadcastAudio().then((ok) => {
+      if (ok) {
+        setStadiumAmbience({
+          enabled: soundEnabledRef.current,
+          volume: soundVolumeRef.current,
+        });
+      }
+    });
+  }, []);
+
   const toggleFullscreen = useCallback(async () => {
-    void unlockBroadcastAudio();
+    syncUnlockedAudio();
     try {
       if (!document.fullscreenElement && containerRef.current) {
         await containerRef.current.requestFullscreen();
@@ -787,14 +1082,14 @@ export function LedDisplayView({
     } catch {
       // ignore browser fullscreen rejections
     }
-  }, []);
+  }, [syncUnlockedAudio]);
 
   useEffect(() => {
     const onPointerDown = () => {
-      void unlockBroadcastAudio();
+      syncUnlockedAudio();
     };
     const onKeyDown = (e: KeyboardEvent) => {
-      void unlockBroadcastAudio();
+      syncUnlockedAudio();
       if (e.key === 'f' || e.key === 'F') {
         void toggleFullscreen();
       }
@@ -807,7 +1102,7 @@ export function LedDisplayView({
       if (bannerTimerRef.current) window.clearTimeout(bannerTimerRef.current);
       if (flickerTimerRef.current) window.clearTimeout(flickerTimerRef.current);
     };
-  }, [toggleFullscreen]);
+  }, [toggleFullscreen, syncUnlockedAudio]);
 
   const effectiveLayout: OverlayLayout = useMemo(() => {
     if (!bundle) return 'tv';
@@ -820,9 +1115,13 @@ export function LedDisplayView({
   if (loading || !bundle) {
     return (
       <div className="flex h-screen w-screen items-center justify-center bg-black text-white">
-        <p className="font-broadcast text-3xl font-bold uppercase tracking-wider text-slate-300">
-          {error || 'Connecting to Broadcast Scoreboard...'}
-        </p>
+        {error ? (
+          <p className="font-broadcast text-3xl font-bold uppercase tracking-wider text-slate-300">
+            {error}
+          </p>
+        ) : (
+          <BatBallLoader size="lg" label="Connecting to Broadcast Scoreboard" />
+        )}
       </div>
     );
   }
@@ -953,6 +1252,53 @@ export function LedDisplayView({
 
   const isP4 = screenType === 'p4';
   const xlMode = scale === 'xl';
+  const qualBoard =
+    effectiveLayout === 'compact' || effectiveLayout === 'result'
+      ? buildQualificationBoard({
+          tournament,
+          enrolledTeams: bundle.tournamentTeams,
+          matches: bundle.tournamentMatches,
+          standings,
+          isKnockout,
+        })
+      : null;
+
+  const teamQualStatusById = new Map<string, QualificationBoardItem>();
+  if (qualBoard) {
+    for (const item of qualBoard.qualified) teamQualStatusById.set(item.team.id, item);
+    for (const item of qualBoard.eliminated) teamQualStatusById.set(item.team.id, item);
+    for (const item of qualBoard.contenders) teamQualStatusById.set(item.team.id, item);
+  }
+
+  const allMatchBatRows = inningsBundles.flatMap((b) =>
+    b.battingRows
+      .filter((r) => r.balls_faced > 0 || r.runs > 0 || r.is_out)
+      .map((r) => ({ row: r, team: b.battingTeam }))
+  );
+  const topMatchBatter =
+    allMatchBatRows.length > 0
+      ? [...allMatchBatRows].sort(
+          (a, b) =>
+            b.row.runs - a.row.runs ||
+            a.row.balls_faced - b.row.balls_faced ||
+            b.row.sixes - a.row.sixes
+        )[0]
+      : null;
+
+  const allMatchBowlRows = inningsBundles.flatMap((b) =>
+    b.bowlingRows
+      .filter((r) => r.legal_balls > 0 || r.wickets > 0)
+      .map((r) => ({ row: r, team: b.bowlingTeam }))
+  );
+  const topMatchBowler =
+    allMatchBowlRows.length > 0
+      ? [...allMatchBowlRows].sort(
+          (a, b) =>
+            b.row.wickets - a.row.wickets ||
+            a.row.runs_conceded - b.row.runs_conceded ||
+            b.row.legal_balls - a.row.legal_balls
+        )[0]
+      : null;
 
   // Fullscreen 4-second kinetic TV broadcast celebration stinger
   const bannerStyle = (eventType: string) => {
@@ -1135,38 +1481,116 @@ export function LedDisplayView({
               {tournament.short_name || tournament.name} · {theme.label}
             </div>
 
-            {hero ? (
-              <div className="animate-giant-digit relative z-10 flex items-center justify-center gap-5">
-                {activeBanner.eventType === 'wicket' && (
+            {activeBanner.eventType === 'wicket' ||
+            activeBanner.eventType === 'retired_out' ? (
+              <div className="animate-giant-digit relative z-10 my-2 flex w-full items-center justify-center">
+                <LottieAnimation
+                  animationData={wicketsAnimationData}
+                  loop
+                  autoplay
+                  className="aspect-[260/80] w-[92vw] max-w-[920px] [filter:drop-shadow(0_12px_32px_rgba(0,0,0,0.55))]"
+                  ariaLabel="Wicket stumps animation"
+                />
+              </div>
+            ) : activeBanner.eventType === 'four' || activeBanner.eventType === 'six' ? (
+              <div className="relative z-10 my-2 flex items-center justify-center">
+                {/* Counter-rotating stadium burst & spinning ball crest */}
+                <div className="relative flex h-[clamp(11rem,29vw,21rem)] w-[clamp(11rem,29vw,21rem)] items-center justify-center">
+                  {/* Outer rotating segmented ring with orbiting cricket ball */}
                   <svg
-                    viewBox="0 0 80 80"
-                    className="hidden h-24 w-24 sm:block sm:h-32 sm:w-32"
+                    viewBox="0 0 240 240"
+                    className="animate-spin-orbit pointer-events-none absolute inset-0 h-full w-full"
                     aria-hidden="true"
                   >
-                    <rect x="20" y="20" width="6" height="48" rx="2" fill="#ffffff" transform="rotate(-14 23 68)" />
-                    <rect x="37" y="18" width="6" height="50" rx="2" fill="#fde047" />
-                    <rect x="54" y="22" width="6" height="46" rx="2" fill="#ffffff" transform="rotate(18 57 68)" />
-                    <rect x="16" y="8" width="16" height="4" rx="2" fill="#fde047" transform="rotate(-28 24 10)" />
-                    <rect x="46" y="10" width="16" height="4" rx="2" fill="#fde047" transform="rotate(24 54 12)" />
-                  </svg>
-                )}
-                {activeBanner.eventType === 'six' && (
-                  <svg
-                    viewBox="0 0 90 90"
-                    className="hidden h-24 w-24 sm:block sm:h-32 sm:w-32"
-                    aria-hidden="true"
-                  >
-                    <path
-                      d="M10 72 Q45 8 80 28"
+                    <circle
+                      cx="120"
+                      cy="120"
+                      r="108"
                       fill="none"
-                      stroke="#0f172a"
+                      stroke={activeBanner.eventType === 'six' ? 'rgba(0,0,0,0.45)' : 'rgba(255,255,255,0.45)'}
                       strokeWidth="6"
-                      strokeDasharray="8 6"
+                      strokeDasharray="28 16 10 16"
                       strokeLinecap="round"
                     />
-                    <circle cx="80" cy="28" r="10" fill="#dc2626" stroke="#0f172a" strokeWidth="3" />
+                    <g className="animate-ball-spin-fast" style={{ transformOrigin: '120px 12px' }}>
+                      <circle
+                        cx="120"
+                        cy="12"
+                        r="11"
+                        fill="#dc2626"
+                        stroke={activeBanner.eventType === 'six' ? '#0f172a' : '#ffffff'}
+                        strokeWidth="2.5"
+                      />
+                      <path
+                        d="M113 8 Q120 12 127 8 M113 16 Q120 12 127 16"
+                        fill="none"
+                        stroke="#fef08a"
+                        strokeWidth="1.8"
+                        strokeLinecap="round"
+                      />
+                    </g>
+                    <g className="animate-ball-spin-fast" style={{ transformOrigin: '120px 228px' }}>
+                      <circle
+                        cx="120"
+                        cy="228"
+                        r="11"
+                        fill="#dc2626"
+                        stroke={activeBanner.eventType === 'six' ? '#0f172a' : '#ffffff'}
+                        strokeWidth="2.5"
+                      />
+                      <path
+                        d="M113 224 Q120 228 127 224 M113 232 Q120 228 127 232"
+                        fill="none"
+                        stroke="#fef08a"
+                        strokeWidth="1.8"
+                        strokeLinecap="round"
+                      />
+                    </g>
                   </svg>
-                )}
+
+                  {/* Inner counter-spinning starburst rays */}
+                  <svg
+                    viewBox="0 0 200 200"
+                    className="animate-spin-orbit-reverse pointer-events-none absolute inset-4 h-[calc(100%-2rem)] w-[calc(100%-2rem)]"
+                    aria-hidden="true"
+                  >
+                    <circle
+                      cx="100"
+                      cy="100"
+                      r="86"
+                      fill="none"
+                      stroke={activeBanner.eventType === 'six' ? 'rgba(255,255,255,0.4)' : 'rgba(186,230,253,0.48)'}
+                      strokeWidth="4"
+                      strokeDasharray="12 14"
+                    />
+                    {[0, 45, 90, 135, 180, 225, 270, 315].map((deg) => (
+                      <line
+                        key={deg}
+                        x1="100"
+                        y1="8"
+                        x2="100"
+                        y2="24"
+                        stroke={activeBanner.eventType === 'six' ? '#0f172a' : '#e0f2fe'}
+                        strokeWidth="4"
+                        strokeLinecap="round"
+                        transform={`rotate(${deg} 100 100)`}
+                      />
+                    ))}
+                  </svg>
+
+                  {/* 3D Spin-Slam Hero Digit (4 or 6) */}
+                  <div className="animate-digit-spin-slam relative z-10 flex items-center justify-center">
+                    <span
+                      className={`font-broadcast font-black uppercase leading-[0.82] tracking-tight ${theme.digitClass}`}
+                      style={{ fontSize: 'clamp(6.8rem, 21vw, 15.5rem)' }}
+                    >
+                      {hero}
+                    </span>
+                  </div>
+                </div>
+              </div>
+            ) : hero ? (
+              <div className="animate-giant-digit relative z-10 flex items-center justify-center gap-5">
                 <span
                   className={`font-broadcast font-black uppercase leading-[0.86] tracking-tight ${theme.digitClass}`}
                   style={{ fontSize: 'clamp(6.5rem, 23vw, 17rem)' }}
@@ -1249,312 +1673,595 @@ export function LedDisplayView({
             isP4={isP4}
           />
         </main>
-      ) : effectiveLayout === 'compact' && isKnockout ? (
-        <main className="relative z-10 my-auto flex flex-1 flex-col justify-center gap-4 overflow-y-auto py-3">
-          <div className="flex items-center justify-between border-b border-slate-800 pb-2">
-            <h2 className="flex items-center gap-2.5 font-broadcast text-3xl font-extrabold uppercase tracking-wide text-amber-400 sm:text-4xl">
-              <Trophy className="h-7 w-7" />
-              Knockout Bracket
-            </h2>
-            <span className="font-broadcast text-xl font-bold uppercase tracking-wider text-slate-300">
-              {tournament.season}
-            </span>
-          </div>
-          <KnockoutBracketView
-            tournament={tournament}
-            enrolledTeams={bundle.tournamentTeams}
-            matches={bundle.tournamentMatches}
-            ledMode
-            isP4={isP4}
-          />
-        </main>
-      ) : effectiveLayout === 'compact' ? (
-        <main className="relative z-10 my-auto flex flex-1 flex-col justify-center gap-4 py-3">
-          <div className="flex items-center justify-between border-b border-slate-800 pb-2">
-            <h2 className="flex items-center gap-2.5 font-broadcast text-3xl font-extrabold uppercase tracking-wide text-amber-400 sm:text-4xl">
-              <Trophy className="h-7 w-7" />
-              Tournament Standings
-            </h2>
-            <span className="font-broadcast text-xl font-bold uppercase tracking-wider text-slate-300">
-              {tournament.season}
-            </span>
-          </div>
+      ) : effectiveLayout === 'compact' && qualBoard ? (
+          <main className="relative z-10 my-auto flex flex-1 flex-col justify-center gap-4 py-3">
+            <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-800 pb-2">
+              <h2 className="flex items-center gap-2.5 font-broadcast text-3xl font-extrabold uppercase tracking-wide text-amber-400 sm:text-4xl">
+                <Trophy className="h-7 w-7" />
+                Qualification Status
+              </h2>
+              <span className="font-broadcast text-xl font-bold uppercase tracking-wider text-slate-300">
+                {tournament.season}
+              </span>
+            </div>
 
-          <div className={`overflow-hidden rounded-xl ${surfacePanel}`}>
-            <table className="w-full text-left">
-              <thead>
-                <tr className="border-b border-slate-800 bg-slate-950 font-broadcast text-lg font-extrabold uppercase tracking-wider text-slate-300 sm:text-xl">
-                  <th className="px-5 py-3">#</th>
-                  <th className="px-4 py-3">Team</th>
-                  <th className="px-3 py-3 text-right">M</th>
-                  <th className="px-3 py-3 text-right">W</th>
-                  <th className="px-3 py-3 text-right">L</th>
-                  <th className="px-3 py-3 text-right">T</th>
-                  <th className="px-5 py-3 text-right text-amber-400">Pts</th>
-                  <th className="px-5 py-3 text-right">NRR</th>
-                </tr>
-              </thead>
-              <tbody className="divide-y divide-slate-800/80">
-                {standings.slice(0, 8).map((row, idx) => (
-                  <tr
-                    key={row.id}
-                    className={`font-mono-num text-lg font-bold sm:text-2xl ${
-                      idx < 2 ? 'bg-gradient-to-r from-amber-500/15 to-transparent text-white' : 'text-slate-100'
-                    }`}
-                  >
-                    <td className="px-5 py-3 text-slate-400">{idx + 1}</td>
-                    <td className="px-4 py-3 font-broadcast tracking-wide">
-                      <div className="flex items-center gap-3">
+            {qualBoard.championTeam && (
+              <div className="flex items-center justify-between gap-4 rounded-xl border-2 border-amber-400 bg-gradient-to-r from-amber-500/20 via-amber-400/10 to-transparent px-5 py-3">
+                <div className="flex items-center gap-3">
+                  <TeamCrest
+                    name={qualBoard.championTeam.name}
+                    shortCode={qualBoard.championTeam.short_code}
+                    logoUrl={qualBoard.championTeam.logo_url}
+                    primaryColor={qualBoard.championTeam.primary_color}
+                    size="md"
+                  />
+                  <div>
+                    <p className="font-broadcast text-xs font-extrabold uppercase tracking-[0.2em] text-amber-300">
+                      Tournament Champion
+                    </p>
+                    <p className="font-broadcast text-3xl font-black uppercase leading-none text-white">
+                      {qualBoard.championTeam.name}
+                    </p>
+                  </div>
+                </div>
+                <span className="rounded-lg bg-amber-400 px-3 py-1 font-broadcast text-lg font-black uppercase text-black">
+                  Champion
+                </span>
+              </div>
+            )}
+
+            <div className="grid gap-4 lg:grid-cols-2">
+              {/* QUALIFIED PANEL */}
+              <section className="flex flex-col overflow-hidden rounded-xl border-2 border-emerald-500/50 bg-[#071512]">
+                <div className="flex items-center justify-between border-b border-emerald-500/30 bg-emerald-500/15 px-5 py-3">
+                  <div className="flex items-center gap-2.5">
+                    <CheckCircle2 className="h-6 w-6 text-emerald-400" />
+                    <h3 className="font-broadcast text-2xl font-black uppercase tracking-wider text-emerald-300 sm:text-3xl">
+                      Qualified Teams
+                    </h3>
+                  </div>
+                  <span className="font-mono-num rounded-lg bg-emerald-500/25 px-3 py-0.5 text-lg font-black text-emerald-200">
+                    {qualBoard.qualified.length}
+                  </span>
+                </div>
+
+                <div className="divide-y divide-emerald-500/15 p-2">
+                  {qualBoard.qualified.length === 0 ? (
+                    <p className="py-10 text-center font-broadcast text-xl uppercase tracking-wide text-slate-400">
+                      No teams qualified yet
+                    </p>
+                  ) : (
+                    qualBoard.qualified.map((item) => (
+                      <div
+                        key={item.team.id}
+                        className="flex items-center justify-between gap-3 rounded-lg px-3 py-3"
+                      >
+                        <div className="flex min-w-0 items-center gap-3">
+                          <TeamCrest
+                            name={item.team.name}
+                            shortCode={item.team.short_code}
+                            logoUrl={item.team.logo_url}
+                            primaryColor={item.team.primary_color}
+                            size="md"
+                          />
+                          <div className="min-w-0">
+                            <p className="truncate font-broadcast text-2xl font-extrabold uppercase tracking-wide text-white sm:text-3xl">
+                              {item.team.name}
+                            </p>
+                            <p className="font-mono-num text-xs font-bold text-emerald-200/80 sm:text-sm">
+                              {item.detail}
+                            </p>
+                          </div>
+                        </div>
+                        <span className="shrink-0 rounded-lg border border-emerald-400/50 bg-emerald-500/25 px-3.5 py-1 font-broadcast text-base font-black uppercase tracking-wider text-emerald-200 sm:text-lg">
+                          {item.badge}
+                        </span>
+                      </div>
+                    ))
+                  )}
+                </div>
+              </section>
+
+              {/* ELIMINATED PANEL */}
+              <section className="flex flex-col overflow-hidden rounded-xl border-2 border-red-500/50 bg-[#17090c]">
+                <div className="flex items-center justify-between border-b border-red-500/30 bg-red-500/15 px-5 py-3">
+                  <div className="flex items-center gap-2.5">
+                    <XCircle className="h-6 w-6 text-red-400" />
+                    <h3 className="font-broadcast text-2xl font-black uppercase tracking-wider text-red-300 sm:text-3xl">
+                      Eliminated Teams
+                    </h3>
+                  </div>
+                  <span className="font-mono-num rounded-lg bg-red-500/25 px-3 py-0.5 text-lg font-black text-red-200">
+                    {qualBoard.eliminated.length}
+                  </span>
+                </div>
+
+                <div className="divide-y divide-red-500/15 p-2">
+                  {qualBoard.eliminated.length === 0 ? (
+                    <p className="py-10 text-center font-broadcast text-xl uppercase tracking-wide text-slate-400">
+                      No teams eliminated yet
+                    </p>
+                  ) : (
+                    qualBoard.eliminated.map((item) => (
+                      <div
+                        key={item.team.id}
+                        className="flex items-center justify-between gap-3 rounded-lg px-3 py-3 opacity-90"
+                      >
+                        <div className="flex min-w-0 items-center gap-3">
+                          <TeamCrest
+                            name={item.team.name}
+                            shortCode={item.team.short_code}
+                            logoUrl={item.team.logo_url}
+                            primaryColor={item.team.primary_color}
+                            size="md"
+                          />
+                          <div className="min-w-0">
+                            <p className="truncate font-broadcast text-2xl font-extrabold uppercase tracking-wide text-slate-200 line-through sm:text-3xl">
+                              {item.team.name}
+                            </p>
+                            <p className="font-mono-num text-xs font-bold text-red-200/75 sm:text-sm">
+                              {item.detail}
+                            </p>
+                          </div>
+                        </div>
+                        <span className="shrink-0 rounded-lg border border-red-400/50 bg-red-500/25 px-3.5 py-1 font-broadcast text-base font-black uppercase tracking-wider text-red-200 sm:text-lg">
+                          {item.badge}
+                        </span>
+                      </div>
+                    ))
+                  )}
+                </div>
+              </section>
+            </div>
+
+            {qualBoard.contenders.length > 0 && (
+              <section className={`rounded-xl px-4 py-3 ${surfacePanel}`}>
+                <p className="mb-2 font-broadcast text-sm font-extrabold uppercase tracking-widest text-sky-300">
+                  Still Playing / Upcoming ({qualBoard.contenders.length})
+                </p>
+                <div className="grid gap-2.5 sm:grid-cols-2 lg:grid-cols-4">
+                  {qualBoard.contenders.map((item) => (
+                    <div
+                      key={item.team.id}
+                      className="flex items-center justify-between gap-2 rounded-lg border border-slate-800 bg-slate-950/70 px-3 py-2"
+                    >
+                      <div className="flex min-w-0 items-center gap-2.5">
                         <TeamCrest
-                          name={row.team.name}
-                          shortCode={row.team.short_code}
-                          logoUrl={row.team.logo_url}
-                          primaryColor={row.team.primary_color}
+                          name={item.team.name}
+                          shortCode={item.team.short_code}
+                          logoUrl={item.team.logo_url}
+                          primaryColor={item.team.primary_color}
                           size="sm"
                         />
-                        <span className="truncate font-extrabold uppercase">{row.team.name}</span>
+                        <span className="truncate font-broadcast text-lg font-extrabold uppercase text-white">
+                          {item.team.name}
+                        </span>
                       </div>
-                    </td>
-                    <td className="px-3 py-3 text-right">{row.matches_played}</td>
-                    <td className="px-3 py-3 text-right text-sky-300">{row.won}</td>
-                    <td className="px-3 py-3 text-right text-red-300">{row.lost}</td>
-                    <td className="px-3 py-3 text-right">{row.tied}</td>
-                    <td className="px-5 py-3 text-right font-black text-amber-400">{row.points}</td>
-                    <td
-                      className={`px-5 py-3 text-right ${
-                        Number(row.net_run_rate) >= 0 ? 'text-sky-300' : 'text-orange-300'
-                      }`}
-                    >
-                      {Number(row.net_run_rate) >= 0 ? '+' : ''}
-                      {Number(row.net_run_rate).toFixed(3)}
-                    </td>
-                  </tr>
-                ))}
-                {standings.length === 0 && (
-                  <tr>
-                    <td colSpan={8} className="py-12 text-center font-broadcast text-2xl text-slate-400">
-                      Standings update automatically after the first completed match.
-                    </td>
-                  </tr>
-                )}
-              </tbody>
-            </table>
-          </div>
-        </main>
+                      <span className="shrink-0 rounded bg-sky-500/20 px-2 py-0.5 font-broadcast text-xs font-black uppercase text-sky-300">
+                        {item.badge}
+                      </span>
+                    </div>
+                  ))}
+                </div>
+              </section>
+            )}
+          </main>
       ) : effectiveLayout === 'full' && activeInningsBundle ? (
-        <main className="relative z-10 grid flex-1 grid-cols-1 gap-4 py-3 lg:grid-cols-2">
-          {/* Batting Card */}
-          <section className={`flex flex-col justify-between rounded-xl p-4 sm:p-5 ${surfacePanel}`}>
-            <div>
-              <div className="mb-3 flex items-center justify-between border-b border-slate-800 pb-2.5">
-                <div className="flex items-center gap-3">
-                  <TeamCrest
-                    name={battingTeam.name}
-                    shortCode={battingTeam.short_code}
-                    logoUrl={battingTeam.logo_url}
-                    primaryColor={battingTeam.primary_color}
-                    size="sm"
-                  />
-                  <h2 className="font-broadcast text-2xl font-extrabold uppercase tracking-wide text-white sm:text-3xl">
-                    {battingTeam.name} Batting
-                  </h2>
-                </div>
-                <span className="font-broadcast text-3xl font-extrabold text-amber-400">
-                  {inn?.total_runs ?? 0}/{inn?.wickets ?? 0}{' '}
-                  <span className="text-xl text-slate-300">({oversDisplay})</span>
-                </span>
-              </div>
-
-              <div className="space-y-1.5">
-                {activeInningsBundle.battingRows.slice(0, 8).map((b) => {
-                  const p = playersById[b.player_id];
-                  return (
-                    <div
-                      key={b.id}
-                      className={`flex items-center justify-between gap-2 rounded-lg px-3.5 py-2 ${
-                        b.is_on_strike
-                          ? 'border border-amber-400/70 bg-gradient-to-r from-amber-400/15 to-transparent'
-                          : 'bg-slate-900/60'
-                      }`}
-                    >
-                      <div className="min-w-0">
-                        <p className="truncate font-broadcast text-xl font-bold tracking-wide text-white sm:text-2xl">
-                          {p?.full_name ?? 'Batter'}
-                          {b.is_on_strike && <span className="ml-1.5 text-amber-400">▸</span>}
-                        </p>
-                        <p className="truncate text-xs font-medium text-slate-400">
-                          {b.dismissal_text}
-                        </p>
+        match.status === 'completed' && inningsBundles.length > 1 ? (
+          <main className="relative z-10 grid flex-1 grid-cols-1 gap-4 py-2.5 lg:grid-cols-2">
+            {inningsBundles.slice(0, 2).map((b) => {
+              const innTotalOvers = `${Math.floor(b.innings.legal_balls / 6)}.${b.innings.legal_balls % 6}`;
+              const innCrr =
+                b.innings.legal_balls > 0
+                  ? ((b.innings.total_runs / b.innings.legal_balls) * 6).toFixed(2)
+                  : '0.00';
+              const isWinner = match.winner_team_id === b.battingTeam.id;
+              return (
+                <section
+                  key={b.innings.id}
+                  className={`flex flex-col justify-between rounded-xl p-4 sm:p-5 ${surfacePanel} ${
+                    isWinner ? 'border-amber-400/70' : ''
+                  }`}
+                >
+                  <div>
+                    <div className="mb-2.5 flex items-center justify-between gap-2 border-b border-slate-800 pb-2">
+                      <div className="flex min-w-0 items-center gap-2.5">
+                        <TeamCrest
+                          name={b.battingTeam.name}
+                          shortCode={b.battingTeam.short_code}
+                          logoUrl={b.battingTeam.logo_url}
+                          primaryColor={b.battingTeam.primary_color}
+                          size="sm"
+                        />
+                        <div className="min-w-0">
+                          <p className="font-broadcast text-xs font-extrabold uppercase tracking-wider text-slate-400">
+                            {b.innings.innings_number === 1 ? '1st Innings' : '2nd Innings'}
+                            {isWinner && (
+                              <span className="ml-2 rounded bg-amber-400 px-1.5 py-0.5 text-[10px] font-black text-black">
+                                Winner
+                              </span>
+                            )}
+                          </p>
+                          <h2 className="truncate font-broadcast text-xl font-extrabold uppercase tracking-wide text-white sm:text-2xl">
+                            {b.battingTeam.name}
+                          </h2>
+                        </div>
                       </div>
-                      <div className="font-mono-num flex shrink-0 items-baseline gap-4 text-right">
-                        <span className="text-xl font-extrabold text-white sm:text-2xl">
-                          {b.runs}
-                          <span className="ml-1 text-sm font-semibold text-slate-400">
-                            ({b.balls_faced})
-                          </span>
-                        </span>
-                        <span className="hidden text-xs font-bold text-sky-300 sm:inline">
-                          4s:{b.fours} · 6s:{b.sixes}
-                        </span>
-                      </div>
+                      <span className="shrink-0 font-broadcast text-2xl font-extrabold text-amber-400 sm:text-3xl">
+                        {b.innings.total_runs}/{b.innings.wickets}{' '}
+                        <span className="text-base text-slate-300 sm:text-lg">({innTotalOvers})</span>
+                      </span>
                     </div>
-                  );
-                })}
-              </div>
-            </div>
 
-            {inn && (
-              <div className="mt-2 flex items-center justify-between border-t border-slate-800 pt-2.5 font-mono-num text-sm font-bold text-slate-300">
-                <span>
-                  Extras: {inn.extras_total} (Wd {inn.extras_wides}, Nb {inn.extras_no_balls}, B{' '}
-                  {inn.extras_byes}, LB {inn.extras_leg_byes})
-                </span>
-                <span className="text-amber-300">CRR {crr}</span>
-              </div>
-            )}
-          </section>
+                    {/* Top Batters */}
+                    <div className="space-y-1">
+                      {b.battingRows
+                        .filter((r) => r.balls_faced > 0 || r.runs > 0 || r.is_out)
+                        .slice(0, 5)
+                        .map((bat) => {
+                          const p = playersById[bat.player_id];
+                          return (
+                            <div
+                              key={bat.id}
+                              className="flex items-center justify-between gap-2 rounded-lg bg-slate-900/65 px-3 py-1.5"
+                            >
+                              <div className="min-w-0">
+                                <p className="truncate font-broadcast text-lg font-bold tracking-wide text-white">
+                                  {p?.full_name ?? 'Batter'}
+                                  {!bat.is_out && (
+                                    <span className="ml-1 text-amber-400">*</span>
+                                  )}
+                                </p>
+                                <p className="truncate text-[11px] font-medium text-slate-400">
+                                  {bat.dismissal_text}
+                                </p>
+                              </div>
+                              <div className="font-mono-num shrink-0 text-right">
+                                <span className="text-lg font-extrabold text-white">
+                                  {bat.runs}
+                                  <span className="ml-1 text-xs font-semibold text-slate-400">
+                                    ({bat.balls_faced})
+                                  </span>
+                                </span>
+                                <span className="ml-3 hidden text-[11px] font-bold text-sky-300 sm:inline">
+                                  {bat.fours}×4 · {bat.sixes}×6
+                                </span>
+                              </div>
+                            </div>
+                          );
+                        })}
+                    </div>
 
-          {/* Bowling Card */}
-          <section className={`flex flex-col justify-between rounded-xl p-4 sm:p-5 ${surfacePanel}`}>
-            <div>
-              <div className="mb-3 flex items-center justify-between border-b border-slate-800 pb-2.5">
-                <div className="flex items-center gap-3">
-                  <TeamCrest
-                    name={bowlingTeam.name}
-                    shortCode={bowlingTeam.short_code}
-                    logoUrl={bowlingTeam.logo_url}
-                    primaryColor={bowlingTeam.primary_color}
-                    size="sm"
-                  />
-                  <h2 className="font-broadcast text-2xl font-extrabold uppercase tracking-wide text-white sm:text-3xl">
-                    {bowlingTeam.name} Bowling
-                  </h2>
-                </div>
-                {inn1Bundle && inn?.innings_number === 2 && (
-                  <span className="font-broadcast text-2xl font-extrabold uppercase text-sky-300">
-                    Target {inn.target_runs}
+                    {/* Top Bowlers vs this Innings */}
+                    {b.bowlingRows.length > 0 && (
+                      <div className="mt-2.5 border-t border-slate-800/80 pt-2">
+                        <p className="mb-1 font-broadcast text-xs font-extrabold uppercase tracking-wider text-sky-300">
+                          {b.bowlingTeam.short_code} Bowling
+                        </p>
+                        <div className="grid gap-1.5 sm:grid-cols-2">
+                          {b.bowlingRows.slice(0, 4).map((bw) => {
+                            const p = playersById[bw.player_id];
+                            return (
+                              <div
+                                key={bw.id}
+                                className="flex items-center justify-between rounded-md bg-slate-950/80 px-2.5 py-1.5 font-mono-num text-xs"
+                              >
+                                <span className="truncate font-broadcast text-sm font-bold text-slate-100">
+                                  {p?.full_name ?? 'Bowler'}
+                                </span>
+                                <span className="ml-2 shrink-0 font-bold text-amber-300">
+                                  {bw.wickets}-{bw.runs_conceded}{' '}
+                                  <span className="text-[11px] text-slate-400">
+                                    ({bw.overs_display})
+                                  </span>
+                                </span>
+                              </div>
+                            );
+                          })}
+                        </div>
+                      </div>
+                    )}
+                  </div>
+
+                  <div className="mt-2 flex items-center justify-between border-t border-slate-800 pt-2 font-mono-num text-xs font-bold text-slate-300">
+                    <span>
+                      Extras: {b.innings.extras_total} (Wd {b.innings.extras_wides}, Nb{' '}
+                      {b.innings.extras_no_balls}, B {b.innings.extras_byes}, LB{' '}
+                      {b.innings.extras_leg_byes})
+                    </span>
+                    <span className="text-amber-300">CRR {innCrr}</span>
+                  </div>
+                </section>
+              );
+            })}
+          </main>
+        ) : (
+          <main className="relative z-10 grid flex-1 grid-cols-1 gap-4 py-3 lg:grid-cols-2">
+            {/* Batting Card */}
+            <section className={`flex flex-col justify-between rounded-xl p-4 sm:p-5 ${surfacePanel}`}>
+              <div>
+                <div className="mb-3 flex items-center justify-between border-b border-slate-800 pb-2.5">
+                  <div className="flex items-center gap-3">
+                    <TeamCrest
+                      name={battingTeam.name}
+                      shortCode={battingTeam.short_code}
+                      logoUrl={battingTeam.logo_url}
+                      primaryColor={battingTeam.primary_color}
+                      size="sm"
+                    />
+                    <h2 className="font-broadcast text-2xl font-extrabold uppercase tracking-wide text-white sm:text-3xl">
+                      {battingTeam.name} Batting
+                    </h2>
+                  </div>
+                  <span className="font-broadcast text-3xl font-extrabold text-amber-400">
+                    {inn?.total_runs ?? 0}/{inn?.wickets ?? 0}{' '}
+                    <span className="text-xl text-slate-300">({oversDisplay})</span>
                   </span>
-                )}
-              </div>
-
-              <div className="space-y-2">
-                <div className="grid grid-cols-12 px-3 font-broadcast text-sm font-bold uppercase tracking-wider text-slate-400">
-                  <span className="col-span-5">Bowler</span>
-                  <span className="col-span-2 text-right">O</span>
-                  <span className="col-span-1 text-right">M</span>
-                  <span className="col-span-2 text-right">W-R</span>
-                  <span className="col-span-2 text-right">Econ</span>
                 </div>
-                {activeInningsBundle.bowlingRows.slice(0, 7).map((bw) => {
-                  const p = playersById[bw.player_id];
-                  return (
-                    <div
-                      key={bw.id}
-                      className={`grid grid-cols-12 items-center rounded-lg px-3.5 py-2.5 font-mono-num ${
-                        bw.is_current_bowler
-                          ? 'border border-sky-400/70 bg-gradient-to-r from-sky-400/15 to-transparent'
-                          : 'bg-slate-900/60'
-                      }`}
-                    >
-                      <span className="col-span-5 truncate font-broadcast text-xl font-bold tracking-wide text-white">
-                        {p?.full_name ?? 'Bowler'}
-                      </span>
-                      <span className="col-span-2 text-right text-base font-bold text-slate-200">
-                        {bw.overs_display}
-                      </span>
-                      <span className="col-span-1 text-right text-base font-bold text-slate-300">
-                        {bw.maidens}
-                      </span>
-                      <span className="col-span-2 text-right text-xl font-black text-amber-400">
-                        {bw.wickets}-{bw.runs_conceded}
-                      </span>
-                      <span className="col-span-2 text-right text-sm font-bold text-sky-300">
-                        {Number(bw.economy).toFixed(2)}
-                      </span>
-                    </div>
-                  );
-                })}
-              </div>
-            </div>
 
-            {inn1Bundle && inn?.innings_number === 2 && (
-              <div className="mt-2 rounded-lg border border-slate-800 bg-slate-950 px-3.5 py-2.5 font-mono-num text-sm font-bold text-slate-200">
-                1st Innings: {inn1Bundle.battingTeam.short_code} {inn1Bundle.innings.total_runs}/
-                {inn1Bundle.innings.wickets} ({Math.floor(inn1Bundle.innings.legal_balls / 6)}.
-                {inn1Bundle.innings.legal_balls % 6})
+                <div className="space-y-1.5">
+                  {activeInningsBundle.battingRows.slice(0, 8).map((b) => {
+                    const p = playersById[b.player_id];
+                    return (
+                      <div
+                        key={b.id}
+                        className={`flex items-center justify-between gap-2 rounded-lg px-3.5 py-2 ${
+                          b.is_on_strike
+                            ? 'border border-amber-400/70 bg-gradient-to-r from-amber-400/15 to-transparent'
+                            : 'bg-slate-900/60'
+                        }`}
+                      >
+                        <div className="min-w-0">
+                          <p className="truncate font-broadcast text-xl font-bold tracking-wide text-white sm:text-2xl">
+                            {p?.full_name ?? 'Batter'}
+                            {b.is_on_strike && (
+                              <ShiningCricketBatIcon className="ml-2 inline-block h-6 w-6 align-middle" />
+                            )}
+                          </p>
+                          <p className="truncate text-xs font-medium text-slate-400">
+                            {b.dismissal_text}
+                          </p>
+                        </div>
+                        <div className="font-mono-num flex shrink-0 items-baseline gap-4 text-right">
+                          <span className="text-xl font-extrabold text-white sm:text-2xl">
+                            {b.runs}
+                            <span className="ml-1 text-sm font-semibold text-slate-400">
+                              ({b.balls_faced})
+                            </span>
+                          </span>
+                          <span className="hidden text-xs font-bold text-sky-300 sm:inline">
+                            4s:{b.fours} · 6s:{b.sixes}
+                          </span>
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
               </div>
-            )}
-          </section>
-        </main>
+
+              {inn && (
+                <div className="mt-2 flex items-center justify-between border-t border-slate-800 pt-2.5 font-mono-num text-sm font-bold text-slate-300">
+                  <span>
+                    Extras: {inn.extras_total} (Wd {inn.extras_wides}, Nb {inn.extras_no_balls}, B{' '}
+                    {inn.extras_byes}, LB {inn.extras_leg_byes})
+                  </span>
+                  <span className="text-amber-300">CRR {crr}</span>
+                </div>
+              )}
+            </section>
+
+            {/* Bowling Card */}
+            <section className={`flex flex-col justify-between rounded-xl p-4 sm:p-5 ${surfacePanel}`}>
+              <div>
+                <div className="mb-3 flex items-center justify-between border-b border-slate-800 pb-2.5">
+                  <div className="flex items-center gap-3">
+                    <TeamCrest
+                      name={bowlingTeam.name}
+                      shortCode={bowlingTeam.short_code}
+                      logoUrl={bowlingTeam.logo_url}
+                      primaryColor={bowlingTeam.primary_color}
+                      size="sm"
+                    />
+                    <h2 className="font-broadcast text-2xl font-extrabold uppercase tracking-wide text-white sm:text-3xl">
+                      {bowlingTeam.name} Bowling
+                    </h2>
+                  </div>
+                  {inn1Bundle && inn?.innings_number === 2 && (
+                    <span className="font-broadcast text-2xl font-extrabold uppercase text-sky-300">
+                      Target {inn.target_runs}
+                    </span>
+                  )}
+                </div>
+
+                <div className="space-y-2">
+                  <div className="grid grid-cols-12 px-3 font-broadcast text-sm font-bold uppercase tracking-wider text-slate-400">
+                    <span className="col-span-5">Bowler</span>
+                    <span className="col-span-2 text-right">O</span>
+                    <span className="col-span-1 text-right">M</span>
+                    <span className="col-span-2 text-right">W-R</span>
+                    <span className="col-span-2 text-right">Econ</span>
+                  </div>
+                  {activeInningsBundle.bowlingRows.slice(0, 7).map((bw) => {
+                    const p = playersById[bw.player_id];
+                    return (
+                      <div
+                        key={bw.id}
+                        className={`grid grid-cols-12 items-center rounded-lg px-3.5 py-2.5 font-mono-num ${
+                          bw.is_current_bowler
+                            ? 'border border-sky-400/70 bg-gradient-to-r from-sky-400/15 to-transparent'
+                            : 'bg-slate-900/60'
+                        }`}
+                      >
+                        <span className="col-span-5 truncate font-broadcast text-xl font-bold tracking-wide text-white">
+                          {p?.full_name ?? 'Bowler'}
+                        </span>
+                        <span className="col-span-2 text-right text-base font-bold text-slate-200">
+                          {bw.overs_display}
+                        </span>
+                        <span className="col-span-1 text-right text-base font-bold text-slate-300">
+                          {bw.maidens}
+                        </span>
+                        <span className="col-span-2 text-right text-xl font-black text-amber-400">
+                          {bw.wickets}-{bw.runs_conceded}
+                        </span>
+                        <span className="col-span-2 text-right text-sm font-bold text-sky-300">
+                          {Number(bw.economy).toFixed(2)}
+                        </span>
+                      </div>
+                    );
+                  })}
+                </div>
+              </div>
+
+              {inn1Bundle && inn?.innings_number === 2 && (
+                <div className="mt-2 rounded-lg border border-slate-800 bg-slate-950 px-3.5 py-2.5 font-mono-num text-sm font-bold text-slate-200">
+                  1st Innings: {inn1Bundle.battingTeam.short_code} {inn1Bundle.innings.total_runs}/
+                  {inn1Bundle.innings.wickets} ({Math.floor(inn1Bundle.innings.legal_balls / 6)}.
+                  {inn1Bundle.innings.legal_balls % 6})
+                </div>
+              )}
+            </section>
+          </main>
+        )
       ) : effectiveLayout === 'result' && (match.status === 'completed' || inn2Bundle) ? (
-        <main className="relative z-10 my-auto flex flex-1 flex-col items-center justify-center gap-6 py-4 text-center">
+        <main className="relative z-10 my-auto flex flex-1 flex-col items-center justify-center gap-5 py-3 text-center">
           <div className="hud-cut-both bg-gradient-to-r from-amber-300 via-amber-400 to-amber-500 px-10 py-1.5 font-broadcast text-lg font-extrabold uppercase tracking-[0.22em] text-black sm:text-2xl">
             Official Match Result
           </div>
           <h1
             className="font-broadcast max-w-5xl font-extrabold uppercase leading-none tracking-tight text-white"
-            style={{ fontSize: 'clamp(2.5rem, 6vw, 5.25rem)' }}
+            style={{ fontSize: 'clamp(2.35rem, 5.5vw, 4.8rem)' }}
           >
             {match.result_summary || 'Match Completed'}
           </h1>
 
           <div className="grid w-full max-w-5xl gap-4 sm:grid-cols-2">
-            {inningsBundles.map(
-              (b) =>
-                b && (
-                  <div
-                    key={b.innings.id}
-                    className={`flex items-center justify-between rounded-xl border p-5 ${
-                      match.winner_team_id === b.battingTeam.id
-                        ? 'border-amber-400 bg-gradient-to-br from-amber-400/20 to-[#0b1220]'
-                        : 'border-slate-800 bg-[#0b1220]'
-                    }`}
-                  >
-                    <div className="flex items-center gap-4 text-left">
-                      <TeamCrest
-                        name={b.battingTeam.name}
-                        shortCode={b.battingTeam.short_code}
-                        logoUrl={b.battingTeam.logo_url}
-                        primaryColor={b.battingTeam.primary_color}
-                        size="lg"
-                      />
-                      <div>
-                        <p className="font-broadcast text-2xl font-extrabold uppercase text-white sm:text-3xl">
-                          {b.battingTeam.name}
-                        </p>
-                        <p className="font-broadcast text-sm font-bold uppercase tracking-wider text-slate-400">
+            {inningsBundles.map((b) => {
+              if (!b) return null;
+              const qItem = teamQualStatusById.get(b.battingTeam.id);
+              const qBadgeClass =
+                qItem?.status === 'qualified'
+                  ? 'border-emerald-400/60 bg-emerald-500/25 text-emerald-200'
+                  : qItem?.status === 'eliminated'
+                    ? 'border-red-400/60 bg-red-500/25 text-red-200'
+                    : 'border-sky-400/50 bg-sky-500/20 text-sky-200';
+              return (
+                <div
+                  key={b.innings.id}
+                  className={`flex items-center justify-between gap-3 rounded-xl border p-4 sm:p-5 ${
+                    match.winner_team_id === b.battingTeam.id
+                      ? 'border-amber-400 bg-gradient-to-br from-amber-400/20 to-[#0b1220]'
+                      : 'border-slate-800 bg-[#0b1220]'
+                  }`}
+                >
+                  <div className="flex min-w-0 items-center gap-4 text-left">
+                    <TeamCrest
+                      name={b.battingTeam.name}
+                      shortCode={b.battingTeam.short_code}
+                      logoUrl={b.battingTeam.logo_url}
+                      primaryColor={b.battingTeam.primary_color}
+                      size="lg"
+                    />
+                    <div className="min-w-0">
+                      <p className="truncate font-broadcast text-2xl font-extrabold uppercase text-white sm:text-3xl">
+                        {b.battingTeam.name}
+                      </p>
+                      <div className="mt-1 flex flex-wrap items-center gap-2">
+                        <span className="font-broadcast text-xs font-bold uppercase tracking-wider text-slate-400 sm:text-sm">
                           {b.innings.innings_number === 3
                             ? 'Super Over · 1st Inns'
                             : b.innings.innings_number === 4
                               ? 'Super Over · Chase'
                               : `Innings ${b.innings.innings_number}`}
-                        </p>
+                        </span>
+                        {qItem && (
+                          <span
+                            className={`rounded-md border px-2 py-0.5 font-broadcast text-xs font-black uppercase tracking-wider ${qBadgeClass}`}
+                          >
+                            {qItem.badge}
+                          </span>
+                        )}
                       </div>
                     </div>
-                    <div className="text-right font-broadcast">
-                      <p className="text-5xl font-extrabold text-amber-400 sm:text-6xl">
-                        {b.innings.total_runs}/{b.innings.wickets}
-                      </p>
-                      <p className="font-mono-num text-base font-bold text-slate-300">
-                        {Math.floor(b.innings.legal_balls / 6)}.{b.innings.legal_balls % 6} Overs
-                      </p>
-                    </div>
                   </div>
-                )
-            )}
+                  <div className="shrink-0 text-right font-broadcast">
+                    <p className="text-4xl font-extrabold text-amber-400 sm:text-5xl">
+                      {b.innings.total_runs}/{b.innings.wickets}
+                    </p>
+                    <p className="font-mono-num text-sm font-bold text-slate-300 sm:text-base">
+                      {Math.floor(b.innings.legal_balls / 6)}.{b.innings.legal_balls % 6} Overs
+                    </p>
+                  </div>
+                </div>
+              );
+            })}
           </div>
 
-          {match.player_of_match_id && playersById[match.player_of_match_id] && (
-            <div className="hud-cut-both inline-flex items-center gap-4 bg-gradient-to-r from-amber-300 to-amber-500 px-8 py-3 text-black shadow-[0_0_28px_rgba(251,191,36,0.35)]">
-              <Award className="h-8 w-8" />
-              <div className="text-left">
-                <p className="font-broadcast text-xs font-extrabold uppercase tracking-[0.2em]">
-                  Player of the Match
-                </p>
-                <p className="font-broadcast text-3xl font-extrabold uppercase leading-none">
-                  {playersById[match.player_of_match_id].full_name}
-                </p>
-              </div>
+          {/* Match Star Performers + Player of the Match */}
+          {(topMatchBatter ||
+            topMatchBowler ||
+            (match.player_of_match_id && playersById[match.player_of_match_id])) && (
+            <div className="flex w-full max-w-5xl flex-wrap items-stretch justify-center gap-3">
+              {topMatchBatter && (
+                <div className="flex min-w-[220px] flex-1 items-center justify-between gap-3 rounded-xl border border-slate-700/80 bg-[#0b1220] px-4 py-3 text-left">
+                  <div className="min-w-0">
+                    <p className="font-broadcast text-xs font-extrabold uppercase tracking-widest text-sky-300">
+                      Top Batter · {topMatchBatter.team.short_code}
+                    </p>
+                    <p className="truncate font-broadcast text-2xl font-extrabold uppercase text-white">
+                      {playersById[topMatchBatter.row.player_id]?.full_name ?? 'Batter'}
+                    </p>
+                  </div>
+                  <div className="shrink-0 text-right font-mono-num">
+                    <p className="text-2xl font-black text-amber-400">
+                      {topMatchBatter.row.runs}
+                      {!topMatchBatter.row.is_out ? '*' : ''}
+                      <span className="ml-1 text-sm font-bold text-slate-300">
+                        ({topMatchBatter.row.balls_faced})
+                      </span>
+                    </p>
+                    <p className="text-xs font-bold text-slate-400">
+                      {topMatchBatter.row.fours}×4 · {topMatchBatter.row.sixes}×6
+                    </p>
+                  </div>
+                </div>
+              )}
+
+              {topMatchBowler && (
+                <div className="flex min-w-[220px] flex-1 items-center justify-between gap-3 rounded-xl border border-slate-700/80 bg-[#0b1220] px-4 py-3 text-left">
+                  <div className="min-w-0">
+                    <p className="font-broadcast text-xs font-extrabold uppercase tracking-widest text-emerald-300">
+                      Best Bowler · {topMatchBowler.team.short_code}
+                    </p>
+                    <p className="truncate font-broadcast text-2xl font-extrabold uppercase text-white">
+                      {playersById[topMatchBowler.row.player_id]?.full_name ?? 'Bowler'}
+                    </p>
+                  </div>
+                  <div className="shrink-0 text-right font-mono-num">
+                    <p className="text-2xl font-black text-amber-400">
+                      {topMatchBowler.row.wickets}-{topMatchBowler.row.runs_conceded}
+                    </p>
+                    <p className="text-xs font-bold text-slate-400">
+                      {topMatchBowler.row.overs_display} Ov · Econ{' '}
+                      {Number(topMatchBowler.row.economy).toFixed(2)}
+                    </p>
+                  </div>
+                </div>
+              )}
+
+              {match.player_of_match_id && playersById[match.player_of_match_id] && (
+                <div className="hud-cut-both inline-flex items-center gap-3.5 bg-gradient-to-r from-amber-300 to-amber-500 px-7 py-3 text-black shadow-[0_0_28px_rgba(251,191,36,0.35)]">
+                  <Award className="h-8 w-8 shrink-0" />
+                  <div className="text-left">
+                    <p className="font-broadcast text-xs font-extrabold uppercase tracking-[0.2em]">
+                      Player of the Match
+                    </p>
+                    <p className="font-broadcast text-3xl font-extrabold uppercase leading-none">
+                      {playersById[match.player_of_match_id].full_name}
+                    </p>
+                  </div>
+                </div>
+              )}
             </div>
           )}
         </main>
@@ -1845,13 +2552,11 @@ export function LedDisplayView({
                           : 'border border-slate-800/80 bg-gradient-to-r from-slate-900/80 to-slate-950/60'
                       }`}
                     >
-                      <div className="col-span-6 flex min-w-0 items-center gap-2 pr-2">
+                      <div className="col-span-6 flex min-w-0 items-center gap-2.5 pr-2">
                         {idx === 0 ? (
-                          <span className="font-broadcast text-xl font-black text-amber-400 sm:text-2xl">
-                            ▸
-                          </span>
+                          <ShiningCricketBatIcon className="h-7 w-7 shrink-0 sm:h-9 sm:w-9" />
                         ) : (
-                          <span className="w-3 shrink-0" />
+                          <span className="w-7 shrink-0 sm:w-9" />
                         )}
                         <p
                           className="truncate font-broadcast font-extrabold uppercase tracking-wide text-white"
@@ -2241,9 +2946,13 @@ export function LedWheelDisplayView({
   if (loading || !bundle) {
     return (
       <div className="flex h-screen w-screen items-center justify-center bg-black text-white">
-        <p className="font-broadcast text-3xl font-bold uppercase text-slate-300">
-          {error || 'Connecting to Knockout Broadcast Display...'}
-        </p>
+        {error ? (
+          <p className="font-broadcast text-3xl font-bold uppercase text-slate-300">
+            {error}
+          </p>
+        ) : (
+          <BatBallLoader size="lg" label="Connecting to Knockout Broadcast Display" />
+        )}
       </div>
     );
   }
@@ -2316,3 +3025,155 @@ export function LedWheelDisplayView({
     </div>
   );
 }
+
+interface CastDisplayViewProps {
+  tournamentId: string;
+  initialScreenType?: LedScreenType;
+  initialScale?: LedDisplayScale;
+  hasExplicitScreenParam?: boolean;
+  hasExplicitSizeParam?: boolean;
+}
+
+export function CastDisplayView({
+  tournamentId,
+  initialScreenType = 'p4',
+  initialScale = 'normal',
+  hasExplicitScreenParam = false,
+  hasExplicitSizeParam = false,
+}: CastDisplayViewProps) {
+  const [tournament, setTournament] = useState<Tournament | null>(null);
+  const [activeMatchId, setActiveMatchId] = useState<string | null>(null);
+  const [screenType, setScreenType] = useState<LedScreenType>(initialScreenType);
+  const [scale, setScale] = useState<LedDisplayScale>(initialScale);
+  const [hasBroadcastOverride, setHasBroadcastOverride] = useState(false);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState<string | null>(null);
+  const pinnedCastAtRef = useRef<number>(0);
+
+  const resolveCast = useCallback(async () => {
+    try {
+      const res = await resolveTournamentCastMatchId(tournamentId);
+      setTournament(res.tournament);
+      setError(null);
+      if (!hasBroadcastOverride) {
+        if (!hasExplicitScreenParam) setScreenType(res.savedConfig.screenType);
+        if (!hasExplicitSizeParam) setScale(res.savedConfig.scale);
+      }
+      // Keep recent local broadcast pin (e.g. scorer casting a specific completed match)
+      if (Date.now() - pinnedCastAtRef.current > 60_000) {
+        setActiveMatchId(res.activeMatchId);
+      }
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Unable to connect Cast LED Display.');
+    } finally {
+      setLoading(false);
+    }
+  }, [tournamentId, hasBroadcastOverride, hasExplicitScreenParam, hasExplicitSizeParam]);
+
+  useEffect(() => {
+    void resolveCast();
+    const timer = window.setInterval(() => {
+      void resolveCast();
+    }, 10000);
+    return () => window.clearInterval(timer);
+  }, [resolveCast]);
+
+  useEffect(() => {
+    const client = getSupabaseClient();
+    if (!client) return;
+
+    const dbChannel = client
+      .channel(`cast-db-${tournamentId}`)
+      .on(
+        'postgres_changes',
+        { event: '*', schema: 'public', table: 'matches', filter: `tournament_id=eq.${tournamentId}` },
+        () => {
+          void resolveCast();
+        }
+      )
+      .on(
+        'postgres_changes',
+        { event: 'UPDATE', schema: 'public', table: 'tournaments', filter: `id=eq.${tournamentId}` },
+        () => {
+          void resolveCast();
+        }
+      )
+      .subscribe();
+
+    const cfgChannel = client
+      .channel(`led-config-${tournamentId}`)
+      .on('broadcast', { event: 'led_config' }, (msg) => {
+        const payload = msg.payload as Partial<LedDisplayConfig> | undefined;
+        if (!payload) return;
+        setHasBroadcastOverride(true);
+        if (payload.screenType === 'p4' || payload.screenType === 'tv') {
+          setScreenType(payload.screenType);
+        }
+        if (payload.scale === 'normal' || payload.scale === 'xl') {
+          setScale(payload.scale);
+        }
+        if (payload.activeCastMatchId) {
+          pinnedCastAtRef.current = Date.now();
+          setActiveMatchId(payload.activeCastMatchId);
+        }
+      })
+      .subscribe();
+
+    return () => {
+      void client.removeChannel(dbChannel);
+      void client.removeChannel(cfgChannel);
+    };
+  }, [tournamentId, resolveCast]);
+
+  if (loading) {
+    return (
+      <div className="flex h-screen w-screen items-center justify-center bg-black text-white">
+        <BatBallLoader size="lg" />
+      </div>
+    );
+  }
+
+  if (error || !tournament) {
+    return (
+      <div className="flex h-screen w-screen items-center justify-center bg-black px-6 text-center text-white">
+        <p className="font-broadcast text-3xl font-bold uppercase tracking-wider text-slate-300">
+          {error || 'Tournament Cast Display unavailable.'}
+        </p>
+      </div>
+    );
+  }
+
+  if (activeMatchId) {
+    return (
+      <LedDisplayView
+        key={activeMatchId}
+        matchId={activeMatchId}
+        initialScreenType={screenType}
+        initialScale={scale}
+        hasExplicitScreenParam={hasExplicitScreenParam || hasBroadcastOverride}
+        hasExplicitSizeParam={hasExplicitSizeParam || hasBroadcastOverride}
+      />
+    );
+  }
+
+  const savedCfg = parseTournamentLedConfig(tournament.rules_json);
+  return (
+    <div
+      className={`flex min-h-screen w-screen flex-col items-center justify-center gap-6 px-6 text-center text-white ${
+        screenType === 'p4' ? 'bg-black' : 'bg-[#040812]'
+      }`}
+    >
+      <ShopStewardLogo customLogoUrl={savedCfg.brandLogoUrl} size="hero" tone="light" />
+      <div className="hud-cut-both bg-gradient-to-r from-amber-300 to-amber-500 px-8 py-1.5 font-broadcast text-lg font-extrabold uppercase tracking-[0.22em] text-black">
+        Live Stadium Cast Ready
+      </div>
+      <h1 className="font-broadcast text-4xl font-black uppercase tracking-wide text-white sm:text-6xl">
+        {tournament.name}
+      </h1>
+      <p className="font-broadcast text-xl font-bold uppercase tracking-widest text-slate-400">
+        {tournament.location || tournament.season || 'Waiting for match broadcast'}
+      </p>
+    </div>
+  );
+}
+

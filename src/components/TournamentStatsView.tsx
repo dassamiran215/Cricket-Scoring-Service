@@ -6,6 +6,7 @@ import {
   type TournamentStatsBundle,
 } from '../services/publicDisplayService';
 import type { Tournament } from '../types/database';
+import { BatBallLoader } from './BatBallLoader';
 import { KnockoutBracketView } from './KnockoutBracketView';
 import { TeamCrest } from './TeamCrest';
 
@@ -162,8 +163,8 @@ export function TournamentStatsView({
       )}
 
       {loading && !stats ? (
-        <div className="rounded-xl border border-slate-800 bg-[#0d1422] p-10 text-center text-sm text-slate-400">
-          Loading tournament statistics...
+        <div className="flex items-center justify-center rounded-xl border border-slate-800 bg-[#0d1422] p-10 text-center">
+          <BatBallLoader size="md" label="Loading tournament statistics" />
         </div>
       ) : !stats ? null : tab === 'points' ? (
         isKnockout ? (

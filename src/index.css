@@ -215,15 +215,126 @@
   animation: giantHeroDigit 0.6s cubic-bezier(0.16, 1, 0.3, 1) both;
 }
 
+@keyframes batShinePulse {
+  0%, 100% {
+    filter: drop-shadow(0 0 6px rgba(251, 191, 36, 0.75)) drop-shadow(0 0 12px rgba(250, 204, 21, 0.35));
+    transform: rotate(-8deg) scale(1);
+  }
+  50% {
+    filter: drop-shadow(0 0 12px rgba(254, 240, 138, 1)) drop-shadow(0 0 22px rgba(251, 191, 36, 0.75));
+    transform: rotate(-4deg) scale(1.07);
+  }
+}
+
+@keyframes batGleamSweep {
+  0% {
+    transform: translate(-18px, 18px);
+    opacity: 0;
+  }
+  25% {
+    opacity: 0.95;
+  }
+  55% {
+    transform: translate(20px, -20px);
+    opacity: 0;
+  }
+  100% {
+    transform: translate(20px, -20px);
+    opacity: 0;
+  }
+}
+
+@keyframes batSparkleTwinkle {
+  0%, 100% {
+    opacity: 0.35;
+    transform: scale(0.75);
+  }
+  50% {
+    opacity: 1;
+    transform: scale(1.2);
+  }
+}
+
+@keyframes digitSpinSlam {
+  0% {
+    opacity: 0;
+    transform: perspective(900px) rotateY(-540deg) rotate(-180deg) scale(0.25);
+  }
+  55% {
+    opacity: 1;
+    transform: perspective(900px) rotateY(18deg) rotate(10deg) scale(1.12);
+  }
+  78% {
+    transform: perspective(900px) rotateY(-8deg) rotate(-4deg) scale(0.97);
+  }
+  100% {
+    opacity: 1;
+    transform: perspective(900px) rotateY(0deg) rotate(0deg) scale(1);
+  }
+}
+
+@keyframes spinOrbitSlow {
+  0% {
+    transform: rotate(0deg);
+  }
+  100% {
+    transform: rotate(360deg);
+  }
+}
+
+@keyframes spinOrbitReverse {
+  0% {
+    transform: rotate(360deg);
+  }
+  100% {
+    transform: rotate(0deg);
+  }
+}
+
+.animate-digit-spin-slam {
+  animation: digitSpinSlam 0.95s cubic-bezier(0.16, 1, 0.3, 1) both;
+}
+
+.animate-spin-orbit {
+  animation: spinOrbitSlow 3.6s linear infinite;
+}
+
+.animate-spin-orbit-reverse {
+  animation: spinOrbitReverse 2.4s linear infinite;
+}
+
+.animate-ball-spin-fast {
+  animation: ballSpin 0.55s linear infinite;
+}
+
 .animate-screen-flicker {
   animation: screenFlickerPulse 2s linear forwards;
+}
+
+.animate-bat-shine {
+  animation: batShinePulse 1.8s ease-in-out infinite;
+}
+
+.animate-bat-gleam {
+  animation: batGleamSweep 2.1s ease-in-out infinite;
+}
+
+.animate-bat-sparkle {
+  animation: batSparkleTwinkle 1.4s ease-in-out infinite;
 }
 
 @media (prefers-reduced-motion: reduce) {
   .animate-hud-sweep,
   .animate-ball-spin,
+  .animate-ball-spin-fast,
+  .animate-spin-orbit,
+  .animate-spin-orbit-reverse,
+  .animate-digit-spin-slam,
   .animate-stinger-ring,
-  .animate-stinger-lines {
+  .animate-stinger-lines,
+  .animate-bat-shine,
+  .animate-bat-gleam,
+  .animate-bat-sparkle {
     animation: none !important;
   }
 }

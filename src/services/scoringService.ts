@@ -25,6 +25,40 @@ function requireClient() {
   return client;
 }
 
+async function resolveAuthoritativeInningsRuns(
+  client: ReturnType<typeof requireClient>,
+  innings: MatchInnings
+): Promise<number> {
+  const [{ data: innRow }, { data: delRows }] = await Promise.all([
+    client.from('match_innings').select('total_runs').eq('id', innings.id).maybeSingle(),
+    client
+      .from('match_deliveries')
+      .select('total_runs')
+      .eq('innings_id', innings.id)
+      .eq('is_undone', false),
+  ]);
+
+  const activeDels = (delRows ?? []) as { total_runs: number | null }[];
+  const dbRuns =
+    typeof (innRow as { total_runs?: number } | null)?.total_runs === 'number'
+      ? (innRow as { total_runs: number }).total_runs
+      : null;
+
+  if (activeDels.length > 0) {
+    const delSum = activeDels.reduce((sum, d) => sum + (d.total_runs ?? 0), 0);
+    if (dbRuns !== null && delSum !== dbRuns) {
+      try {
+        await client.from('match_innings').update({ total_runs: delSum }).eq('id', innings.id);
+      } catch {
+        // Ignore RLS write errors for read-only viewers
+      }
+    }
+    return delSum;
+  }
+
+  return Math.max(dbRuns ?? 0, innings.total_runs);
+}
+
 export interface LiveMatchBundle {
   match: Match;
   tournament: Tournament;
@@ -158,6 +192,44 @@ export async function loadLiveMatchBundle(matchId: string): Promise<LiveMatchBun
       .order('created_at', { ascending: true });
     if (delErr) throw delErr;
     rawDeliveries = (delData ?? []) as MatchDelivery[];
+
+    // Self-heal chase target_runs from the authoritative prior innings total (fixes stale targets)
+    if (activeInnings.innings_number === 2 || activeInnings.innings_number === 4) {
+      const baseInnNumber = activeInnings.innings_number === 2 ? 1 : 3;
+      const baseInn = inningsList.find((i) => i.innings_number === baseInnNumber);
+      if (baseInn) {
+        const authoritativeBaseRuns = await resolveAuthoritativeInningsRuns(client, baseInn);
+        baseInn.total_runs = authoritativeBaseRuns;
+        const expectedTarget = authoritativeBaseRuns + 1;
+        const activeRunsSum = rawDeliveries
+          .filter((d) => !d.is_undone)
+          .reduce((sum, d) => sum + (d.total_runs ?? 0), 0);
+        const shouldReopen =
+          activeInnings.is_completed &&
+          activeInnings.completion_reason === 'target_achieved' &&
+          activeRunsSum < expectedTarget &&
+          matchRow.status !== 'completed';
+
+        if (activeInnings.target_runs !== expectedTarget || shouldReopen) {
+          activeInnings.target_runs = expectedTarget;
+          if (shouldReopen) {
+            activeInnings.is_completed = false;
+            activeInnings.completion_reason = '';
+          }
+          try {
+            await client
+              .from('match_innings')
+              .update({
+                target_runs: expectedTarget,
+                ...(shouldReopen ? { is_completed: false, completion_reason: '' } : {}),
+              })
+              .eq('id', activeInnings.id);
+          } catch {
+            // Ignore RLS write errors for read-only viewers
+          }
+        }
+      }
+    }
   }
 
   // Attach original ball #1 strikers onto first active delivery for deterministic replay on reload
@@ -681,7 +753,8 @@ export async function startSecondInnings(params: {
 
   const battingTeamId = firstInnings.bowling_team_id;
   const bowlingTeamId = firstInnings.batting_team_id;
-  const targetRuns = firstInnings.total_runs + 1;
+  const authoritativeFirstInningsRuns = await resolveAuthoritativeInningsRuns(client, firstInnings);
+  const targetRuns = authoritativeFirstInningsRuns + 1;
 
   const { data: inn2, error: innErr } = await client
     .from('match_innings')
@@ -907,7 +980,8 @@ export async function startSuperOverInnings2(params: {
 
   const battingTeamId = superOverInnings1.bowling_team_id;
   const bowlingTeamId = superOverInnings1.batting_team_id;
-  const targetRuns = superOverInnings1.total_runs + 1;
+  const authoritativeSo1Runs = await resolveAuthoritativeInningsRuns(client, superOverInnings1);
+  const targetRuns = authoritativeSo1Runs + 1;
 
   const { data: inn4, error: innErr } = await client
     .from('match_innings')
@@ -1036,12 +1110,15 @@ export async function finalizeMatchAndStandings(params: {
 
   const getTeamName = (teamId: string) => (teamId === teamA.id ? teamA.name : teamB.name);
 
+  const inn1Runs = await resolveAuthoritativeInningsRuns(client, inn1);
+  const inn3Runs = inn3 ? await resolveAuthoritativeInningsRuns(client, inn3) : 0;
+
   const summary =
     inn3 && inn4
       ? computeSuperOverResult({
           team1Id: inn3.batting_team_id,
           team1Name: getTeamName(inn3.batting_team_id),
-          team1Runs: inn3.total_runs,
+          team1Runs: inn3Runs,
           team2Id: inn4.batting_team_id,
           team2Name: getTeamName(inn4.batting_team_id),
           team2Runs: inn4.total_runs,
@@ -1051,7 +1128,7 @@ export async function finalizeMatchAndStandings(params: {
       : computeMatchResult({
           team1Id: inn1.batting_team_id,
           team1Name: getTeamName(inn1.batting_team_id),
-          team1Runs: inn1.total_runs,
+          team1Runs: inn1Runs,
           team2Id: inn2.batting_team_id,
           team2Name: getTeamName(inn2.batting_team_id),
           team2Runs: inn2.total_runs,
