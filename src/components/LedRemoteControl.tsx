@@ -6,6 +6,7 @@ import {
   Copy,
   Megaphone,
   Monitor,
+  Play,
   Square,
   Trophy,
   Tv,
@@ -21,8 +22,10 @@ import {
   cancelStatusCast,
   dismissChampionCelebration,
   dismissFinalistsReveal,
+  dismissMatchIntroBanner,
   parseChampionCelebration,
   parseFinalistsReveal,
+  parseMatchIntroBanner,
   parseTournamentLedConfig,
   persistTournamentLedConfig,
   pinMatchToTournamentCast,
@@ -34,6 +37,7 @@ import {
   type FinalistsRevealState,
   type LedDisplayScale,
   type LedScreenType,
+  type MatchIntroBannerState,
 } from '../services/publicDisplayService';
 import type { Match, OverlayLayout, Team, Tournament } from '../types/database';
 import { PushAdModal } from './PushAdModal';
@@ -126,7 +130,10 @@ export function LedRemoteControl({
   );
   const [championCelebration, setChampionCelebration] =
     useState<ChampionCelebrationState | null>(saved.championCelebration);
+  const [matchIntroBanner, setMatchIntroBanner] =
+    useState<MatchIntroBannerState | null>(saved.matchIntroBanner);
   const [castingStatusBusy, setCastingStatusBusy] = useState(false);
+  const [goingLiveBusy, setGoingLiveBusy] = useState(false);
   const [dismissingOverlay, setDismissingOverlay] = useState<'finalists' | 'champion' | null>(null);
 
   useEffect(() => {
@@ -145,6 +152,7 @@ export function LedRemoteControl({
     setStatusCast(nextSaved.statusCast);
     setFinalistsReveal(nextSaved.finalistsReveal);
     setChampionCelebration(nextSaved.championCelebration);
+    setMatchIntroBanner(nextSaved.matchIntroBanner);
   }, [match.id, match.status, match.active_overlay_layout, tournament.rules_json]);
 
   useEffect(() => {
@@ -160,6 +168,9 @@ export function LedRemoteControl({
       }
       if ('championCelebration' in cfg) {
         setChampionCelebration(parseChampionCelebration(cfg.championCelebration));
+      }
+      if ('matchIntroBanner' in cfg) {
+        setMatchIntroBanner(parseMatchIntroBanner(cfg.matchIntroBanner));
       }
     });
     return () => unsub();
@@ -206,12 +217,53 @@ export function LedRemoteControl({
     }
   };
 
+  const isIntroBannerShowing = Boolean(
+    matchIntroBanner && matchIntroBanner.matchId === match.id
+  );
+
+  const handleGoLiveToScoreboard = async () => {
+    setStatusError(null);
+    setStatusNotice(null);
+    setGoingLiveBusy(true);
+    setMatchIntroBanner(null);
+    setLedLayout('tv');
+    setCastingNow(true);
+    try {
+      const { nextRules } = await dismissMatchIntroBanner({
+        tournamentId: tournament.id,
+        matchId: match.id,
+        rulesJson: tournament.rules_json,
+        config: {
+          screenType,
+          scale: ledScale,
+          soundEnabled,
+          soundVolume,
+        },
+      });
+      if (nextRules) {
+        onTournamentRulesUpdated?.(tournament.id, nextRules);
+      }
+      onLayoutChanged?.('tv');
+      setStatusNotice(`Match ${match.match_number} is now LIVE on the Big Screen scoreboard.`);
+    } catch (err) {
+      setStatusError(
+        err instanceof Error ? err.message : 'Unable to switch Big Screen to live scoreboard.'
+      );
+    } finally {
+      setGoingLiveBusy(false);
+    }
+  };
+
   const handleSelectLayout = async (mode: OverlayLayout) => {
     setStatusError(null);
     setStatusNotice(null);
     setBusyMode(mode);
     setLedLayout(mode);
     setCastingNow(true);
+    const clearingIntro = isIntroBannerShowing;
+    if (clearingIntro) {
+      setMatchIntroBanner(null);
+    }
     try {
       await updateMatchLedLayout(match.id, mode);
       const { nextRules } = await pinMatchToTournamentCast({
@@ -224,6 +276,7 @@ export function LedRemoteControl({
           soundEnabled,
           soundVolume,
           layout: mode,
+          ...(clearingIntro ? { matchIntroBanner: null } : {}),
         },
       });
       if (nextRules) {
@@ -344,24 +397,57 @@ export function LedRemoteControl({
           <span className="text-xs font-bold text-white">{teamB.short_code}</span>
         </div>
 
-        <button
-          type="button"
-          disabled={busyCast}
-          onClick={() => void handleCastThisMatch()}
-          className={`inline-flex min-h-[38px] items-center gap-1.5 rounded-lg px-3.5 text-xs font-bold transition disabled:opacity-60 ${
-            castingNow
-              ? 'border border-emerald-400/50 bg-emerald-500/20 text-emerald-200 hover:bg-emerald-500/30'
-              : 'bg-sky-400 text-slate-950 hover:bg-sky-300'
-          }`}
-        >
-          <Cast className="h-3.5 w-3.5" />
-          {busyCast
-            ? 'Casting...'
-            : castingNow
-              ? 'Casting on Big Screen'
-              : 'Cast Match on Big Screen'}
-        </button>
+        <div className="flex flex-wrap items-center gap-2">
+          <button
+            type="button"
+            disabled={goingLiveBusy}
+            onClick={() => void handleGoLiveToScoreboard()}
+            className={`inline-flex min-h-[38px] items-center gap-1.5 rounded-lg px-3.5 text-xs font-extrabold transition disabled:opacity-60 whitespace-nowrap ${
+              isIntroBannerShowing
+                ? 'bg-emerald-400 text-slate-950 shadow-[0_0_20px_rgba(52,211,153,0.45)] hover:bg-emerald-300'
+                : 'border border-emerald-400/50 bg-emerald-500/15 text-emerald-200 hover:bg-emerald-500/25'
+            }`}
+          >
+            <Play className="h-3.5 w-3.5 fill-current" />
+            {goingLiveBusy ? 'Going Live...' : "Go Live · Let's Play"}
+          </button>
+
+          <button
+            type="button"
+            disabled={busyCast}
+            onClick={() => void handleCastThisMatch()}
+            className={`inline-flex min-h-[38px] items-center gap-1.5 rounded-lg px-3.5 text-xs font-bold transition disabled:opacity-60 ${
+              castingNow
+                ? 'border border-emerald-400/50 bg-emerald-500/20 text-emerald-200 hover:bg-emerald-500/30'
+                : 'bg-sky-400 text-slate-950 hover:bg-sky-300'
+            }`}
+          >
+            <Cast className="h-3.5 w-3.5" />
+            {busyCast
+              ? 'Casting...'
+              : castingNow
+                ? 'Casting on Big Screen'
+                : 'Cast Match on Big Screen'}
+          </button>
+        </div>
       </div>
+
+      {isIntroBannerShowing && matchIntroBanner && (
+        <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-emerald-400/45 bg-emerald-500/10 px-3.5 py-2.5 text-xs">
+          <div className="min-w-0">
+            <span className="font-extrabold uppercase tracking-wider text-emerald-300">
+              Matchup &amp; Toss Banner Live on Screen:
+            </span>{' '}
+            <span className="font-semibold text-white">
+              {matchIntroBanner.tossWinnerName} won the toss &amp; opted to{' '}
+              {matchIntroBanner.tossDecision === 'bat' ? 'Bat' : 'Bowl'}
+            </span>
+          </div>
+          <span className="font-semibold text-emerald-200">
+            Click Go Live · Let&apos;s Play to switch to Match Scoreboard
+          </span>
+        </div>
+      )}
 
       {statusError && (
         <div className="rounded-lg border border-red-500/40 bg-red-950/30 px-3 py-2 text-xs text-red-200">

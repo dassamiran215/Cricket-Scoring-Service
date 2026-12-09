@@ -43,6 +43,11 @@ class AppErrorBoundary extends Component<{ children: ReactNode }, ErrorBoundaryS
 
 const rootEl = document.getElementById('root')!;
 rootEl.setAttribute('data-mounted', '1');
+try {
+  sessionStorage.removeItem('ssc_boot_retry');
+} catch {
+  // ignore storage restrictions
+}
 createRoot(rootEl).render(
   <AppErrorBoundary>
     <App />

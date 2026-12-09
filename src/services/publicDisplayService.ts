@@ -146,6 +146,30 @@ export interface ChampionCelebrationState {
   celebratedAt: string;
 }
 
+export interface MatchIntroBannerState {
+  matchId: string;
+  matchNumber: number;
+  stageLabel: string;
+  teamAId: string;
+  teamBId: string;
+  teamAName: string;
+  teamAShortCode: string;
+  teamALogoUrl: string;
+  teamAColor: string;
+  teamBName: string;
+  teamBShortCode: string;
+  teamBLogoUrl: string;
+  teamBColor: string;
+  tossWinnerTeamId: string;
+  tossWinnerName: string;
+  tossDecision: 'bat' | 'bowl';
+  battingFirstTeamName: string;
+  bowlingFirstTeamName: string;
+  oversPerInnings: number;
+  venue: string;
+  startedAt: string;
+}
+
 export interface LedDisplayConfig {
   screenType: LedScreenType;
   scale: LedDisplayScale;
@@ -163,6 +187,8 @@ export interface LedDisplayConfig {
   finalistsRevealUpdatedAt?: string;
   championCelebration?: ChampionCelebrationState | null;
   championCelebrationUpdatedAt?: string;
+  matchIntroBanner?: MatchIntroBannerState | null;
+  matchIntroBannerUpdatedAt?: string;
   fromMatchStart?: boolean;
 }
 
@@ -374,6 +400,53 @@ export function parseChampionCelebration(raw: unknown): ChampionCelebrationState
   };
 }
 
+export function parseMatchIntroBanner(raw: unknown): MatchIntroBannerState | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const obj = raw as Partial<MatchIntroBannerState>;
+  if (
+    typeof obj.matchId !== 'string' ||
+    !obj.matchId ||
+    typeof obj.teamAId !== 'string' ||
+    typeof obj.teamBId !== 'string'
+  ) {
+    return null;
+  }
+  const decision: 'bat' | 'bowl' = obj.tossDecision === 'bowl' ? 'bowl' : 'bat';
+  return {
+    matchId: obj.matchId,
+    matchNumber: typeof obj.matchNumber === 'number' ? obj.matchNumber : 1,
+    stageLabel: typeof obj.stageLabel === 'string' && obj.stageLabel ? obj.stageLabel : 'MATCH DAY',
+    teamAId: obj.teamAId,
+    teamBId: obj.teamBId,
+    teamAName: typeof obj.teamAName === 'string' && obj.teamAName ? obj.teamAName : 'Team A',
+    teamAShortCode: typeof obj.teamAShortCode === 'string' ? obj.teamAShortCode : 'TMA',
+    teamALogoUrl: typeof obj.teamALogoUrl === 'string' ? obj.teamALogoUrl : '',
+    teamAColor: typeof obj.teamAColor === 'string' && obj.teamAColor ? obj.teamAColor : '#fbbf24',
+    teamBName: typeof obj.teamBName === 'string' && obj.teamBName ? obj.teamBName : 'Team B',
+    teamBShortCode: typeof obj.teamBShortCode === 'string' ? obj.teamBShortCode : 'TMB',
+    teamBLogoUrl: typeof obj.teamBLogoUrl === 'string' ? obj.teamBLogoUrl : '',
+    teamBColor: typeof obj.teamBColor === 'string' && obj.teamBColor ? obj.teamBColor : '#38bdf8',
+    tossWinnerTeamId:
+      typeof obj.tossWinnerTeamId === 'string' && obj.tossWinnerTeamId
+        ? obj.tossWinnerTeamId
+        : obj.teamAId,
+    tossWinnerName:
+      typeof obj.tossWinnerName === 'string' && obj.tossWinnerName
+        ? obj.tossWinnerName
+        : typeof obj.teamAName === 'string'
+          ? obj.teamAName
+          : 'Toss Winner',
+    tossDecision: decision,
+    battingFirstTeamName:
+      typeof obj.battingFirstTeamName === 'string' ? obj.battingFirstTeamName : '',
+    bowlingFirstTeamName:
+      typeof obj.bowlingFirstTeamName === 'string' ? obj.bowlingFirstTeamName : '',
+    oversPerInnings: typeof obj.oversPerInnings === 'number' ? obj.oversPerInnings : 5,
+    venue: typeof obj.venue === 'string' ? obj.venue : '',
+    startedAt: typeof obj.startedAt === 'string' ? obj.startedAt : '',
+  };
+}
+
 export function parseTournamentLedConfig(
   rulesJson: Record<string, unknown> | null | undefined
 ): Required<Omit<LedDisplayConfig, 'layout' | 'fromMatchStart'>> {
@@ -403,6 +476,9 @@ export function parseTournamentLedConfig(
       typeof raw?.championCelebrationUpdatedAt === 'string'
         ? raw.championCelebrationUpdatedAt
         : '',
+    matchIntroBanner: parseMatchIntroBanner(raw?.matchIntroBanner),
+    matchIntroBannerUpdatedAt:
+      typeof raw?.matchIntroBannerUpdatedAt === 'string' ? raw.matchIntroBannerUpdatedAt : '',
   };
 }
 
@@ -572,6 +648,11 @@ export async function persistTournamentLedConfig(
     cleaned.championCelebration = config.championCelebration;
     cleaned.championCelebrationUpdatedAt =
       config.championCelebrationUpdatedAt ?? new Date().toISOString();
+  }
+  if (config.matchIntroBanner !== undefined) {
+    cleaned.matchIntroBanner = config.matchIntroBanner;
+    cleaned.matchIntroBannerUpdatedAt =
+      config.matchIntroBannerUpdatedAt ?? new Date().toISOString();
   }
   const nextRules: Record<string, unknown> = {
     ...baseRules,
@@ -794,6 +875,104 @@ export async function dismissChampionCelebration(params: {
   return { nextRules, updatedAt };
 }
 
+export async function dismissMatchIntroBanner(params: {
+  tournamentId: string;
+  matchId: string;
+  rulesJson?: Record<string, unknown> | null;
+  config?: Partial<LedDisplayConfig>;
+}): Promise<{ nextRules: Record<string, unknown> | null; updatedAt: string }> {
+  const updatedAt = new Date().toISOString();
+  const payload: Partial<LedDisplayConfig> = {
+    ...(params.config ?? {}),
+    layout: 'tv',
+    activeCastMatchId: params.matchId,
+    activeCastUpdatedAt: updatedAt,
+    matchIntroBanner: null,
+    matchIntroBannerUpdatedAt: updatedAt,
+    statusCast: false,
+    statusCastUpdatedAt: updatedAt,
+  };
+
+  void broadcastLedConfig(params.tournamentId, payload);
+  void broadcastLedConfig(params.matchId, payload);
+
+  const client = getSupabaseClient();
+  if (!client) return { nextRules: null, updatedAt };
+
+  const [nextRules] = await Promise.all([
+    persistTournamentLedConfig(params.tournamentId, params.rulesJson, payload).catch(() => null),
+    client
+      .from('matches')
+      .update({ active_overlay_layout: 'tv' })
+      .eq('id', params.matchId),
+    client.from('match_events').insert({
+      tournament_id: params.tournamentId,
+      match_id: params.matchId,
+      event_type: 'overlay_layout_change',
+      title: 'Match Going Live',
+      subtitle: 'tv',
+      payload: {
+        castPin: true,
+        layout: 'tv',
+        screenType: params.config?.screenType,
+        scale: params.config?.scale,
+        soundEnabled: params.config?.soundEnabled,
+        soundVolume: params.config?.soundVolume,
+        pinnedAt: updatedAt,
+        matchIntroBanner: null,
+        statusCast: false,
+        updatedAt,
+      },
+    }),
+  ]);
+  return { nextRules, updatedAt };
+}
+
+export async function triggerMatchIntroBanner(params: {
+  tournamentId: string;
+  banner: MatchIntroBannerState;
+  rulesJson?: Record<string, unknown> | null;
+}): Promise<{ nextRules: Record<string, unknown> | null; updatedAt: string }> {
+  const updatedAt = new Date().toISOString();
+  const nextBanner: MatchIntroBannerState = {
+    ...params.banner,
+    startedAt: updatedAt,
+  };
+  const payload: Partial<LedDisplayConfig> = {
+    activeCastMatchId: params.banner.matchId,
+    activeCastUpdatedAt: updatedAt,
+    matchIntroBanner: nextBanner,
+    matchIntroBannerUpdatedAt: updatedAt,
+    statusCast: false,
+    statusCastUpdatedAt: updatedAt,
+  };
+
+  void broadcastLedConfig(params.tournamentId, payload);
+  void broadcastLedConfig(params.banner.matchId, payload);
+
+  const client = getSupabaseClient();
+  if (!client) return { nextRules: null, updatedAt };
+
+  const [nextRules] = await Promise.all([
+    persistTournamentLedConfig(params.tournamentId, params.rulesJson, payload).catch(() => null),
+    client.from('match_events').insert({
+      tournament_id: params.tournamentId,
+      match_id: params.banner.matchId,
+      event_type: 'overlay_layout_change',
+      title: 'Match Intro & Toss Banner',
+      subtitle: `${params.banner.teamAName} vs ${params.banner.teamBName}`,
+      payload: {
+        castPin: true,
+        pinnedAt: updatedAt,
+        matchIntroBanner: nextBanner,
+        statusCast: false,
+        updatedAt,
+      },
+    }),
+  ]);
+  return { nextRules, updatedAt };
+}
+
 export async function pinMatchToTournamentCast(params: {
   tournamentId: string;
   matchId: string;
@@ -832,6 +1011,12 @@ export async function pinMatchToTournamentCast(params: {
       soundVolume: params.config.soundVolume,
       fromMatchStart: Boolean(params.config.fromMatchStart),
       pinnedAt,
+      ...('matchIntroBanner' in params.config
+        ? {
+            matchIntroBanner: params.config.matchIntroBanner ?? null,
+            updatedAt: pinnedAt,
+          }
+        : {}),
     },
   });
 
@@ -961,6 +1146,11 @@ export async function resolveTournamentCastMatchId(
     updatedAtMs: number;
     updatedAtIso: string;
   } | null = null;
+  let latestMatchIntroEvent: {
+    banner: MatchIntroBannerState | null;
+    updatedAtMs: number;
+    updatedAtIso: string;
+  } | null = null;
 
   for (const row of (evtData ?? []) as Array<{
     match_id: string;
@@ -1028,12 +1218,25 @@ export async function resolveTournamentCastMatchId(
         };
       }
     }
+    if (!latestMatchIntroEvent && row.payload && 'matchIntroBanner' in row.payload) {
+      const iso =
+        typeof row.payload.updatedAt === 'string' ? row.payload.updatedAt : row.created_at;
+      const ms = new Date(iso).getTime();
+      if (!Number.isNaN(ms)) {
+        latestMatchIntroEvent = {
+          banner: parseMatchIntroBanner(row.payload.matchIntroBanner),
+          updatedAtMs: ms,
+          updatedAtIso: iso,
+        };
+      }
+    }
     if (
       latestCastEvent &&
       latestAdEvent &&
       latestStatusEvent &&
       latestFinalistsEvent &&
-      latestChampionEvent
+      latestChampionEvent &&
+      latestMatchIntroEvent
     ) {
       break;
     }
@@ -1115,6 +1318,17 @@ export async function resolveTournamentCastMatchId(
   ) {
     savedConfig.championCelebration = latestChampionEvent.celebration;
     savedConfig.championCelebrationUpdatedAt = latestChampionEvent.updatedAtIso;
+  }
+
+  const rulesIntroMs = baseSavedConfig.matchIntroBannerUpdatedAt
+    ? new Date(baseSavedConfig.matchIntroBannerUpdatedAt).getTime()
+    : 0;
+  if (
+    latestMatchIntroEvent &&
+    latestMatchIntroEvent.updatedAtMs >= (Number.isNaN(rulesIntroMs) ? 0 : rulesIntroMs)
+  ) {
+    savedConfig.matchIntroBanner = latestMatchIntroEvent.banner;
+    savedConfig.matchIntroBannerUpdatedAt = latestMatchIntroEvent.updatedAtIso;
   }
 
   const liveMatches = matches.filter(

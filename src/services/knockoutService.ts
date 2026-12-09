@@ -104,6 +104,171 @@ export async function setTournamentFormatMode(
   return updated;
 }
 
+export const WHEEL_SPIN_DURATION_MS = 10000;
+
+export interface WheelSpinCommand {
+  spinId: string;
+  spinNonce: number;
+  poolTeamIds: string[];
+  chosenIndex: number;
+  pickedTeamId: string;
+  pickKind: 'bye' | 'team_a' | 'team_b';
+  durationMs: number;
+  startedAtMs: number;
+}
+
+type WheelSpinListener = (cmd: WheelSpinCommand) => void;
+
+interface WheelSpinChannelEntry {
+  channel: ReturnType<NonNullable<ReturnType<typeof getSupabaseClient>>['channel']>;
+  listeners: Set<WheelSpinListener>;
+  isSubscribed: boolean;
+  readyWaiters: Array<() => void>;
+}
+
+const activeWheelSpinChannels = new Map<string, WheelSpinChannelEntry>();
+
+function getOrCreateWheelSpinEntry(tournamentId: string): WheelSpinChannelEntry | null {
+  const client = getSupabaseClient();
+  if (!client) return null;
+  let entry = activeWheelSpinChannels.get(tournamentId);
+  if (entry) return entry;
+
+  const listeners = new Set<WheelSpinListener>();
+  const readyWaiters: Array<() => void> = [];
+  const created: WheelSpinChannelEntry = {
+    channel: client
+      .channel(`knockout-wheel-spin-${tournamentId}`)
+      .on('broadcast', { event: 'wheel_spin_start' }, (msg) => {
+        const cmd = msg.payload as WheelSpinCommand | undefined;
+        if (!cmd || !cmd.spinId || !Array.isArray(cmd.poolTeamIds)) return;
+        for (const cb of created.listeners) {
+          try {
+            cb(cmd);
+          } catch {
+            // ignore listener errors
+          }
+        }
+      }),
+    listeners,
+    isSubscribed: false,
+    readyWaiters,
+  };
+  activeWheelSpinChannels.set(tournamentId, created);
+  created.channel.subscribe((status) => {
+    if (status === 'SUBSCRIBED') {
+      created.isSubscribed = true;
+      while (created.readyWaiters.length > 0) {
+        const w = created.readyWaiters.shift();
+        w?.();
+      }
+    }
+  });
+  entry = created;
+  return entry;
+}
+
+export function subscribeWheelSpinStart(
+  tournamentId: string,
+  listener: WheelSpinListener
+): () => void {
+  const entry = getOrCreateWheelSpinEntry(tournamentId);
+  entry?.listeners.add(listener);
+
+  let bc: BroadcastChannel | null = null;
+  if (typeof window !== 'undefined' && 'BroadcastChannel' in window) {
+    try {
+      bc = new BroadcastChannel(`ssc-wheel-spin-${tournamentId}`);
+      bc.onmessage = (ev) => {
+        const cmd = ev.data as WheelSpinCommand | undefined;
+        if (cmd?.spinId) listener(cmd);
+      };
+    } catch {
+      bc = null;
+    }
+  }
+
+  const storageKey = `ssc_wheel_spin_${tournamentId}`;
+  const onStorage = (e: StorageEvent) => {
+    if (e.key !== storageKey || !e.newValue) return;
+    try {
+      const cmd = JSON.parse(e.newValue) as WheelSpinCommand;
+      if (cmd?.spinId) listener(cmd);
+    } catch {
+      // ignore malformed storage signal
+    }
+  };
+  if (typeof window !== 'undefined') {
+    window.addEventListener('storage', onStorage);
+  }
+
+  return () => {
+    if (typeof window !== 'undefined') {
+      window.removeEventListener('storage', onStorage);
+    }
+    if (bc) {
+      try {
+        bc.close();
+      } catch {
+        // ignore close error
+      }
+    }
+    const current = activeWheelSpinChannels.get(tournamentId);
+    if (!current) return;
+    current.listeners.delete(listener);
+    if (current.listeners.size === 0) {
+      activeWheelSpinChannels.delete(tournamentId);
+      const client = getSupabaseClient();
+      if (client) {
+        void client.removeChannel(current.channel);
+      }
+    }
+  };
+}
+
+export async function broadcastWheelSpinStart(
+  tournamentId: string,
+  command: WheelSpinCommand
+): Promise<void> {
+  if (typeof window !== 'undefined' && 'BroadcastChannel' in window) {
+    try {
+      const bc = new BroadcastChannel(`ssc-wheel-spin-${tournamentId}`);
+      bc.postMessage(command);
+      bc.close();
+    } catch {
+      // ignore BroadcastChannel failures
+    }
+  }
+  if (typeof window !== 'undefined') {
+    try {
+      window.localStorage.setItem(`ssc_wheel_spin_${tournamentId}`, JSON.stringify(command));
+    } catch {
+      // ignore storage quota errors
+    }
+  }
+
+  const entry = getOrCreateWheelSpinEntry(tournamentId);
+  if (!entry) return;
+  if (!entry.isSubscribed) {
+    await new Promise<void>((resolve) => {
+      const timer = window.setTimeout(resolve, 450);
+      entry.readyWaiters.push(() => {
+        window.clearTimeout(timer);
+        resolve();
+      });
+    });
+  }
+  try {
+    await entry.channel.send({
+      type: 'broadcast',
+      event: 'wheel_spin_start',
+      payload: command,
+    });
+  } catch {
+    // Non-fatal
+  }
+}
+
 export async function broadcastWheelDrawState(
   tournamentId: string,
   draw: KnockoutWheelDrawState | null

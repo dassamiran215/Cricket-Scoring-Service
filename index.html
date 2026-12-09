@@ -14,14 +14,20 @@
     <meta property="og:description" content="Shop Steward Cricket tournament management, online ball-by-ball live scoring, points table, and P4 LED &amp; TV stadium display platform." />
     <meta property="og:type" content="website" />
     <meta name="twitter:card" content="summary_large_image" />
+    <meta http-equiv="Cache-Control" content="no-cache, no-store, must-revalidate" />
+    <meta http-equiv="Pragma" content="no-cache" />
+    <meta http-equiv="Expires" content="0" />
     <link rel="preconnect" href="https://fonts.googleapis.com" />
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
     <link
       href="https://fonts.googleapis.com/css2?family=Barlow+Condensed:wght@600;700;800&family=DM+Sans:wght@400;500;600;700&family=JetBrains+Mono:wght@500;600;700&family=Plus+Jakarta+Sans:wght@600;700;800&display=swap"
       rel="stylesheet"
+      media="print"
+      onload="this.media='all'"
     />
     <script>
       (function () {
+        var RETRY_KEY = 'ssc_boot_retry';
         function showBootError(msg) {
           var root = document.getElementById('root');
           if (!root || root.getAttribute('data-mounted') === '1') return;
@@ -32,16 +38,48 @@
             '<p style="margin:0 0 14px;font-size:13px;color:#cbd5e1;word-break:break-word;">' +
             String(msg || 'Browser failed to initialize the application.') +
             '</p>' +
-            '<button onclick="location.reload()" style="background:#fbbf24;color:#0f172a;border:0;border-radius:8px;padding:10px 16px;font-size:12px;font-weight:700;cursor:pointer;">Reload Page</button>' +
+            '<button onclick="try{sessionStorage.removeItem(\'ssc_boot_retry\')}catch(e){};location.reload()" style="background:#fbbf24;color:#0f172a;border:0;border-radius:8px;padding:10px 16px;font-size:12px;font-weight:700;cursor:pointer;">Reload Page</button>' +
             '</div></div>';
         }
-        window.addEventListener('error', function (e) {
-          showBootError(e && e.message ? e.message : 'Script error while loading app.');
-        });
+        window.addEventListener(
+          'error',
+          function (e) {
+            var target = e && e.target;
+            if (target && target.tagName === 'SCRIPT') {
+              var src = target.src || 'app script';
+              try {
+                if (!sessionStorage.getItem(RETRY_KEY)) {
+                  sessionStorage.setItem(RETRY_KEY, '1');
+                  fetch(window.location.href, { cache: 'reload' })
+                    .catch(function () {})
+                    .finally(function () {
+                      window.location.reload();
+                    });
+                  return;
+                }
+              } catch (err) {
+                // ignore storage restriction
+              }
+              showBootError('Failed to load application script (' + src + '). Check your connection or tap Reload Page.');
+              return;
+            }
+            if (target && target.tagName === 'LINK') {
+              return;
+            }
+            showBootError(e && e.message ? e.message : 'Script error while loading app.');
+          },
+          true
+        );
         window.addEventListener('unhandledrejection', function (e) {
           var reason = e && e.reason ? (e.reason.message || String(e.reason)) : 'Startup rejected.';
           showBootError(reason);
         });
+        window.setTimeout(function () {
+          var root = document.getElementById('root');
+          if (root && root.getAttribute('data-mounted') !== '1') {
+            showBootError('The page took too long to load. Please check your internet connection and tap Reload Page.');
+          }
+        }, 8000);
       })();
     </script>
   </head>

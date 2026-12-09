@@ -10,6 +10,7 @@ import {
   Flag,
   Megaphone,
   Monitor,
+  Play,
   RefreshCw,
   RotateCcw,
   Square,
@@ -34,8 +35,10 @@ import {
   cancelStatusCast,
   dismissChampionCelebration,
   dismissFinalistsReveal,
+  dismissMatchIntroBanner,
   parseChampionCelebration,
   parseFinalistsReveal,
+  parseMatchIntroBanner,
   parseTournamentLedConfig,
   persistTournamentLedConfig,
   pinMatchToTournamentCast,
@@ -47,6 +50,7 @@ import {
   type FinalistsRevealState,
   type LedDisplayScale,
   type LedScreenType,
+  type MatchIntroBannerState,
 } from '../services/publicDisplayService';
 import { LedRemoteControl } from './LedRemoteControl';
 import { PushAdModal } from './PushAdModal';
@@ -186,7 +190,9 @@ export function LiveScoringView({ matchId, onExit }: LiveScoringViewProps) {
   const [finalistsReveal, setFinalistsReveal] = useState<FinalistsRevealState | null>(null);
   const [championCelebration, setChampionCelebration] =
     useState<ChampionCelebrationState | null>(null);
+  const [matchIntroBanner, setMatchIntroBanner] = useState<MatchIntroBannerState | null>(null);
   const [castingStatusBusy, setCastingStatusBusy] = useState(false);
+  const [goingLiveBusy, setGoingLiveBusy] = useState(false);
   const [dismissingOverlay, setDismissingOverlay] = useState<'finalists' | 'champion' | null>(null);
   const autoCastSyncedForMatchRef = useRef<string | null>(null);
 
@@ -207,6 +213,7 @@ export function LiveScoringView({ matchId, onExit }: LiveScoringViewProps) {
       setStatusCast(savedLed.statusCast);
       setFinalistsReveal(savedLed.finalistsReveal);
       setChampionCelebration(savedLed.championCelebration);
+      setMatchIntroBanner(savedLed.matchIntroBanner);
 
       if (data.activeInnings?.current_bowler_id) {
         setSelectedBowlerId(data.activeInnings.current_bowler_id);
@@ -239,6 +246,9 @@ export function LiveScoringView({ matchId, onExit }: LiveScoringViewProps) {
       if ('championCelebration' in cfg) {
         setChampionCelebration(parseChampionCelebration(cfg.championCelebration));
       }
+      if ('matchIntroBanner' in cfg) {
+        setMatchIntroBanner(parseMatchIntroBanner(cfg.matchIntroBanner));
+      }
     });
     return () => unsub();
   }, [activeTournamentIdForAd]);
@@ -268,6 +278,41 @@ export function LiveScoringView({ matchId, onExit }: LiveScoringViewProps) {
     },
     [bundle, ledLayout, screenType, ledScale, soundEnabled, soundVolume]
   );
+
+  const isIntroBannerShowing = Boolean(
+    bundle && matchIntroBanner && matchIntroBanner.matchId === bundle.match.id
+  );
+
+  const handleGoLiveToScoreboard = useCallback(async () => {
+    if (!bundle) return;
+    setGoingLiveBusy(true);
+    setError(null);
+    setMatchIntroBanner(null);
+    setLedLayout('tv');
+    autoCastSyncedForMatchRef.current = bundle.match.id;
+    try {
+      const { nextRules } = await dismissMatchIntroBanner({
+        tournamentId: bundle.tournament.id,
+        matchId: bundle.match.id,
+        rulesJson: bundle.tournament.rules_json,
+        config: {
+          screenType,
+          scale: ledScale,
+          soundEnabled,
+          soundVolume,
+        },
+      });
+      if (nextRules) {
+        setBundle((prev) =>
+          prev ? { ...prev, tournament: { ...prev.tournament, rules_json: nextRules } } : null
+        );
+      }
+    } catch (err) {
+      setError(formatErrorMessage(err, 'Failed to switch display to live match scoreboard.'));
+    } finally {
+      setGoingLiveBusy(false);
+    }
+  }, [bundle, screenType, ledScale, soundEnabled, soundVolume]);
 
   // Compute deterministic innings state from rules + deliveries
   const { rules, state } = useMemo(() => {
@@ -906,51 +951,92 @@ export function LiveScoringView({ matchId, onExit }: LiveScoringViewProps) {
       )}
 
       {/* Backend LED Screen Remote Controller (P4 LED / Normal TV, Size, & View Mode) */}
-      <section className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-slate-800 bg-[#0d1422] px-3.5 py-2.5">
-        <div className="flex flex-wrap items-center gap-1.5">
-          <span className="mr-1 inline-flex items-center gap-1.5 text-xs font-semibold text-slate-300">
-            <Monitor className="h-3.5 w-3.5 text-amber-400" />
-            LED Screen:
-          </span>
-          {(
-            [
-              { id: 'tv', label: 'Live' },
-              { id: 'full', label: 'Scorecard' },
-              { id: 'compact', label: 'Qualified' },
-              { id: 'result', label: 'Result' },
-            ] as { id: OverlayLayout; label: string }[]
-          ).map((mode) => (
+      <section className="space-y-2 rounded-xl border border-slate-800 bg-[#0d1422] px-3.5 py-2.5">
+        {isIntroBannerShowing && matchIntroBanner && (
+          <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-emerald-400/45 bg-emerald-500/10 px-3 py-2">
+            <div className="min-w-0 text-xs">
+              <span className="font-extrabold uppercase tracking-wider text-emerald-300">
+                Matchup &amp; Toss Banner Live on Screen:
+              </span>{' '}
+              <span className="font-semibold text-white">
+                {matchIntroBanner.tossWinnerName} won toss &amp; opted to{' '}
+                {matchIntroBanner.tossDecision === 'bat' ? 'Bat' : 'Bowl'}
+              </span>
+            </div>
             <button
-              key={mode.id}
               type="button"
-              onClick={() => {
-                setLedLayout(mode.id);
-                void pinMatchToTournamentCast({
-                  tournamentId: tournament.id,
-                  matchId: match.id,
-                  rulesJson: tournament.rules_json,
-                  config: {
-                    screenType,
-                    scale: ledScale,
-                    soundEnabled,
-                    soundVolume,
-                    layout: mode.id,
-                  },
-                }).catch(() => {});
-                void updateMatchLedLayout(match.id, mode.id).catch((err) => {
-                  setError(formatErrorMessage(err, 'Failed to switch LED screen mode.'));
-                });
-              }}
-              className={`min-h-[34px] rounded-lg px-2.5 text-xs font-semibold transition ${
-                ledLayout === mode.id
-                  ? 'bg-amber-400 text-slate-950'
-                  : 'border border-slate-700 bg-slate-950 text-slate-300 hover:text-white'
+              disabled={goingLiveBusy}
+              onClick={() => void handleGoLiveToScoreboard()}
+              className="inline-flex min-h-[34px] items-center gap-1.5 rounded-lg bg-emerald-400 px-3.5 text-xs font-black uppercase tracking-wider text-slate-950 shadow-[0_0_20px_rgba(52,211,153,0.45)] transition hover:bg-emerald-300 disabled:opacity-60 whitespace-nowrap"
+            >
+              <Play className="h-3.5 w-3.5 fill-current" />
+              {goingLiveBusy ? 'Switching...' : "Go Live · Let's Play"}
+            </button>
+          </div>
+        )}
+
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex flex-wrap items-center gap-1.5">
+            <span className="mr-1 inline-flex items-center gap-1.5 text-xs font-semibold text-slate-300">
+              <Monitor className="h-3.5 w-3.5 text-amber-400" />
+              LED Screen:
+            </span>
+            <button
+              type="button"
+              disabled={goingLiveBusy}
+              onClick={() => void handleGoLiveToScoreboard()}
+              className={`inline-flex min-h-[34px] items-center gap-1.5 rounded-lg px-3 text-xs font-extrabold transition disabled:opacity-60 whitespace-nowrap ${
+                isIntroBannerShowing
+                  ? 'bg-emerald-400 text-slate-950 shadow-[0_0_18px_rgba(52,211,153,0.4)] hover:bg-emerald-300'
+                  : 'border border-emerald-400/50 bg-emerald-500/15 text-emerald-200 hover:bg-emerald-500/25'
               }`}
             >
-              {mode.label}
+              <Play className="h-3.5 w-3.5 fill-current" />
+              {goingLiveBusy ? 'Starting...' : "Go Live · Let's Play"}
             </button>
-          ))}
-        </div>
+            {(
+              [
+                { id: 'tv', label: 'Live' },
+                { id: 'full', label: 'Scorecard' },
+                { id: 'compact', label: 'Qualified' },
+                { id: 'result', label: 'Result' },
+              ] as { id: OverlayLayout; label: string }[]
+            ).map((mode) => (
+              <button
+                key={mode.id}
+                type="button"
+                onClick={() => {
+                  setLedLayout(mode.id);
+                  if (isIntroBannerShowing) {
+                    setMatchIntroBanner(null);
+                  }
+                  void pinMatchToTournamentCast({
+                    tournamentId: tournament.id,
+                    matchId: match.id,
+                    rulesJson: tournament.rules_json,
+                    config: {
+                      screenType,
+                      scale: ledScale,
+                      soundEnabled,
+                      soundVolume,
+                      layout: mode.id,
+                      ...(isIntroBannerShowing ? { matchIntroBanner: null } : {}),
+                    },
+                  }).catch(() => {});
+                  void updateMatchLedLayout(match.id, mode.id).catch((err) => {
+                    setError(formatErrorMessage(err, 'Failed to switch LED screen mode.'));
+                  });
+                }}
+                className={`min-h-[34px] rounded-lg px-2.5 text-xs font-semibold transition ${
+                  ledLayout === mode.id && !isIntroBannerShowing
+                    ? 'bg-amber-400 text-slate-950'
+                    : 'border border-slate-700 bg-slate-950 text-slate-300 hover:text-white'
+                }`}
+              >
+                {mode.label}
+              </button>
+            ))}
+          </div>
 
         <div className="flex flex-wrap items-center gap-1.5">
           <div className="inline-flex rounded-lg border border-slate-700 bg-slate-950 p-0.5">
@@ -1293,6 +1379,7 @@ export function LiveScoringView({ matchId, onExit }: LiveScoringViewProps) {
               {cancellingAd ? 'Stopping...' : `Cancel Ad (${activeAd.title})`}
             </button>
           )}
+          </div>
         </div>
       </section>
 

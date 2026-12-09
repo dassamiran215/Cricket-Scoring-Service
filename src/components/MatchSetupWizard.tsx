@@ -1,7 +1,6 @@
 import { useEffect, useState } from 'react';
 import { ArrowLeft, Check, Play } from 'lucide-react';
 import { saveMatchSetupAndStart, type MatchWithTeams } from '../services/matchService';
-import { pinMatchToTournamentCast } from '../services/publicDisplayService';
 import { listPlayersByTeams } from '../services/tournamentService';
 import type { Player } from '../types/database';
 import { TeamCrest } from './TeamCrest';
@@ -135,11 +134,6 @@ export function MatchSetupWizard({ match, onCancel, onStarted }: MatchSetupWizar
         openingNonStrikerId: nonStrikerId,
         openingBowlerId: bowlerId,
       });
-      void pinMatchToTournamentCast({
-        tournamentId: match.tournament_id,
-        matchId: match.id,
-        config: { layout: 'tv' },
-      }).catch(() => {});
       onStarted();
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Unable to start match.');

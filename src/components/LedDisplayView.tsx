@@ -10,6 +10,7 @@ import { getSupabaseClient } from '../lib/supabase';
 import { cancelAdTakeover } from '../services/adMediaService';
 import {
   playBroadcastSound,
+  resumeWheelAudioContext,
   setAdAudioSilenced,
   setStadiumAmbience,
   subscribeBroadcastAudioState,
@@ -21,6 +22,7 @@ import {
   parseActiveAdTakeover,
   parseChampionCelebration,
   parseFinalistsReveal,
+  parseMatchIntroBanner,
   parseTournamentLedConfig,
   resolveTournamentCastMatchId,
   subscribeLedConfig,
@@ -32,6 +34,7 @@ import {
   type LedMatchBundle,
   type LedScreenType,
   type LedWheelBundle,
+  type MatchIntroBannerState,
   type TournamentPointWithTeam,
 } from '../services/publicDisplayService';
 import type { Match, MatchDelivery, MatchEvent, OverlayLayout, Team, Tournament } from '../types/database';
@@ -57,6 +60,24 @@ interface LedDisplayViewProps {
 function normalizeTeamColor(hex: string | undefined | null, fallback = '#fbbf24'): string {
   const trimmed = (hex ?? '').trim();
   return /^#[0-9a-fA-F]{3,8}$/.test(trimmed) ? trimmed : fallback;
+}
+
+async function withRequestTimeout<T>(
+  promise: Promise<T>,
+  ms: number,
+  timeoutMessage: string
+): Promise<T> {
+  let timerId: number | undefined;
+  try {
+    return await Promise.race([
+      promise,
+      new Promise<never>((_, reject) => {
+        timerId = window.setTimeout(() => reject(new Error(timeoutMessage)), ms);
+      }),
+    ]);
+  } finally {
+    if (timerId !== undefined) window.clearTimeout(timerId);
+  }
 }
 
 function CricketBallSvg({ className = 'h-7 w-7' }: { className?: string }) {
@@ -934,6 +955,186 @@ function FinalistsRevealOverlay({
   );
 }
 
+function MatchIntroBannerOverlay({
+  banner,
+  tournament,
+  brandLogoUrl,
+  isP4,
+}: {
+  banner: MatchIntroBannerState;
+  tournament: Tournament;
+  brandLogoUrl?: string;
+  isP4: boolean;
+}) {
+  const colorA = normalizeTeamColor(banner.teamAColor, '#fbbf24');
+  const colorB = normalizeTeamColor(banner.teamBColor, '#38bdf8');
+  const isTeamATossWinner = banner.tossWinnerTeamId === banner.teamAId;
+  const isBatDecision = banner.tossDecision === 'bat';
+
+  return (
+    <div
+      className={`fixed inset-0 z-[56] flex flex-col items-center justify-between overflow-hidden px-4 py-4 text-center text-white sm:px-8 sm:py-6 ${
+        isP4 ? 'bg-black' : 'bg-[#040812]'
+      }`}
+      style={{
+        backgroundImage: `radial-gradient(circle at 18% 48%, ${colorA}33, transparent 46%), radial-gradient(circle at 82% 48%, ${colorB}33, transparent 46%), radial-gradient(circle at 50% 18%, rgba(251,191,36,0.18), transparent 44%)`,
+      }}
+    >
+      {/* Expanding stadium shockwave rings & kinetic speed lines */}
+      <div
+        aria-hidden="true"
+        className="animate-stinger-ring pointer-events-none absolute top-1/2 left-1/2 h-[48vw] w-[48vw] -translate-x-1/2 -translate-y-1/2 rounded-full border-2 border-amber-400/25"
+      />
+      <div
+        aria-hidden="true"
+        className="animate-stinger-ring pointer-events-none absolute top-1/2 left-1/2 h-[32vw] w-[32vw] -translate-x-1/2 -translate-y-1/2 rounded-full border-2 border-sky-400/25"
+        style={{ animationDelay: '0.6s' }}
+      />
+      <svg
+        aria-hidden="true"
+        viewBox="0 0 1200 600"
+        preserveAspectRatio="none"
+        className="animate-stinger-lines pointer-events-none absolute inset-0 h-full w-full opacity-35"
+      >
+        <line x1="-100" y1="88" x2="1300" y2="88" stroke="rgba(251,191,36,0.22)" strokeWidth="4" />
+        <line x1="-100" y1="512" x2="1300" y2="512" stroke="rgba(56,189,248,0.22)" strokeWidth="4" />
+      </svg>
+
+      {/* Top Section: Brand Logo + Tournament & Match Pill */}
+      <div className="relative z-10 flex flex-col items-center gap-2 pt-1">
+        <div className="animate-logo-hero">
+          <ShopStewardLogo customLogoUrl={brandLogoUrl} size="hero" tone="light" />
+        </div>
+        <div className="hud-cut-both bg-gradient-to-r from-amber-300 via-amber-400 to-amber-500 px-8 py-1.5 font-broadcast text-base font-black uppercase tracking-[0.24em] text-black shadow-[0_0_28px_rgba(251,191,36,0.35)] sm:text-xl">
+          Match {banner.matchNumber} · {banner.stageLabel} · {banner.oversPerInnings} Overs
+        </div>
+        <p className="font-broadcast text-xl font-extrabold uppercase tracking-[0.18em] text-slate-200 sm:text-3xl">
+          {tournament.name}
+        </p>
+      </div>
+
+      {/* Center Section: Who vs Who Showcase */}
+      <div className="relative z-10 my-auto flex w-full max-w-6xl flex-col items-center justify-center gap-4 sm:flex-row sm:gap-8">
+        {/* Team A Card */}
+        <div
+          className="animate-versus-left relative flex w-full flex-1 flex-col items-center gap-3 overflow-hidden rounded-2xl border-2 px-5 py-5 shadow-[0_0_50px_rgba(0,0,0,0.65)] sm:py-7"
+          style={{
+            borderColor: isTeamATossWinner ? '#fbbf24' : `${colorA}bb`,
+            background: `linear-gradient(155deg, ${colorA}28, rgba(7,12,24,0.94))`,
+          }}
+        >
+          <div
+            aria-hidden="true"
+            className="animate-hud-sweep pointer-events-none absolute inset-y-0 left-0 w-1/3 bg-gradient-to-r from-transparent via-white/[0.08] to-transparent"
+          />
+          <TeamCrest
+            name={banner.teamAName}
+            shortCode={banner.teamAShortCode}
+            logoUrl={banner.teamALogoUrl}
+            primaryColor={banner.teamAColor}
+            size="lg"
+          />
+          <div className="relative z-10 flex flex-col items-center gap-1.5">
+            <span
+              className={`rounded-md px-3 py-0.5 font-broadcast text-xs font-black uppercase tracking-[0.22em] ${
+                isTeamATossWinner
+                  ? 'bg-amber-400 text-black'
+                  : 'bg-white/10 text-slate-300'
+              }`}
+            >
+              {isTeamATossWinner ? 'Toss Winner' : banner.teamAShortCode}
+            </span>
+            <h2
+              className="font-broadcast font-black uppercase leading-none tracking-tight text-white"
+              style={{ fontSize: 'clamp(2rem, 4.4vw, 4.1rem)' }}
+            >
+              {banner.teamAName}
+            </h2>
+          </div>
+        </div>
+
+        {/* Center VS Badge */}
+        <div className="animate-vs-clash relative z-10 flex shrink-0 flex-col items-center justify-center">
+          <div className="hud-cut-both bg-gradient-to-r from-amber-300 via-amber-400 to-amber-500 px-8 py-3 font-broadcast text-4xl font-black tracking-widest text-black shadow-[0_0_38px_rgba(251,191,36,0.5)] sm:text-5xl">
+            VS
+          </div>
+        </div>
+
+        {/* Team B Card */}
+        <div
+          className="animate-versus-right relative flex w-full flex-1 flex-col items-center gap-3 overflow-hidden rounded-2xl border-2 px-5 py-5 shadow-[0_0_50px_rgba(0,0,0,0.65)] sm:py-7"
+          style={{
+            borderColor: !isTeamATossWinner ? '#fbbf24' : `${colorB}bb`,
+            background: `linear-gradient(155deg, ${colorB}28, rgba(7,12,24,0.94))`,
+          }}
+        >
+          <div
+            aria-hidden="true"
+            className="animate-hud-sweep pointer-events-none absolute inset-y-0 left-0 w-1/3 bg-gradient-to-r from-transparent via-white/[0.08] to-transparent"
+          />
+          <TeamCrest
+            name={banner.teamBName}
+            shortCode={banner.teamBShortCode}
+            logoUrl={banner.teamBLogoUrl}
+            primaryColor={banner.teamBColor}
+            size="lg"
+          />
+          <div className="relative z-10 flex flex-col items-center gap-1.5">
+            <span
+              className={`rounded-md px-3 py-0.5 font-broadcast text-xs font-black uppercase tracking-[0.22em] ${
+                !isTeamATossWinner
+                  ? 'bg-amber-400 text-black'
+                  : 'bg-white/10 text-slate-300'
+              }`}
+            >
+              {!isTeamATossWinner ? 'Toss Winner' : banner.teamBShortCode}
+            </span>
+            <h2
+              className="font-broadcast font-black uppercase leading-none tracking-tight text-white"
+              style={{ fontSize: 'clamp(2rem, 4.4vw, 4.1rem)' }}
+            >
+              {banner.teamBName}
+            </h2>
+          </div>
+        </div>
+      </div>
+
+      {/* Bottom Section: Animated Toss Winner & Bat / Bowl Decision Banner */}
+      <div className="animate-toss-reveal relative z-10 w-full max-w-5xl pb-1">
+        <div className="relative overflow-hidden rounded-2xl border-2 border-amber-400/75 bg-gradient-to-r from-amber-500/20 via-[#0c1424]/95 to-sky-500/20 px-6 py-4 shadow-[0_0_44px_rgba(251,191,36,0.22)]">
+          <div className="flex flex-col items-center justify-center gap-2 sm:flex-row sm:gap-5">
+            <span className="inline-flex items-center gap-2 rounded-lg bg-amber-400 px-3.5 py-1 font-broadcast text-sm font-black uppercase tracking-[0.2em] text-black sm:text-base">
+              <Trophy className="h-4 w-4" />
+              Toss Report
+            </span>
+            <p
+              className="font-broadcast font-black uppercase leading-tight tracking-wide text-white"
+              style={{ fontSize: 'clamp(1.45rem, 3.2vw, 2.75rem)' }}
+            >
+              <span className="text-amber-300">{banner.tossWinnerName}</span> WON THE TOSS &amp; OPTED TO{' '}
+              <span
+                className={`inline-block rounded-lg px-3 py-0.5 font-black ${
+                  isBatDecision
+                    ? 'bg-gradient-to-r from-amber-300 to-amber-500 text-black'
+                    : 'bg-gradient-to-r from-sky-300 to-sky-500 text-black'
+                }`}
+              >
+                {isBatDecision ? 'BAT FIRST' : 'BOWL FIRST'}
+              </span>
+            </p>
+          </div>
+          <p className="mt-1.5 font-broadcast text-sm font-bold uppercase tracking-[0.2em] text-slate-300 sm:text-base">
+            {banner.battingFirstTeamName && banner.bowlingFirstTeamName
+              ? `Batting: ${banner.battingFirstTeamName} · Bowling: ${banner.bowlingFirstTeamName}`
+              : ''}
+            {banner.venue ? ` · ${banner.venue}` : ''}
+          </p>
+        </div>
+      </div>
+    </div>
+  );
+}
+
 function ChampionCelebrationOverlay({
   celebration,
   tournamentName,
@@ -1316,6 +1517,9 @@ export function LedDisplayView({
   );
   const [championCelebration, setChampionCelebration] =
     useState<ChampionCelebrationState | null>(externalConfig?.championCelebration ?? null);
+  const [matchIntroBanner, setMatchIntroBanner] = useState<MatchIntroBannerState | null>(
+    externalConfig?.matchIntroBanner ?? null
+  );
   const activeAdUpdatedAtRef = useRef<number>(
     externalConfig?.activeAdUpdatedAt
       ? new Date(externalConfig.activeAdUpdatedAt).getTime() || 0
@@ -1334,6 +1538,11 @@ export function LedDisplayView({
   const championUpdatedAtRef = useRef<number>(
     externalConfig?.championCelebrationUpdatedAt
       ? new Date(externalConfig.championCelebrationUpdatedAt).getTime() || 0
+      : 0
+  );
+  const matchIntroUpdatedAtRef = useRef<number>(
+    externalConfig?.matchIntroBannerUpdatedAt
+      ? new Date(externalConfig.matchIntroBannerUpdatedAt).getTime() || 0
       : 0
   );
   const lastCelebratedSoundKeyRef = useRef<string | null>(null);
@@ -1457,6 +1666,21 @@ export function LedDisplayView({
           }
         }
       }
+    },
+    []
+  );
+
+  const applyMatchIntroUpdate = useCallback(
+    (nextBanner: MatchIntroBannerState | null, updatedAtIso?: string, fromLiveBroadcast = false) => {
+      const parsedMs = updatedAtIso ? new Date(updatedAtIso).getTime() : NaN;
+      const tsMs = Number.isFinite(parsedMs)
+        ? parsedMs
+        : fromLiveBroadcast
+          ? Date.now()
+          : 0;
+      if (tsMs < matchIntroUpdatedAtRef.current) return;
+      matchIntroUpdatedAtRef.current = tsMs;
+      setMatchIntroBanner(nextBanner);
     },
     []
   );
@@ -1659,7 +1883,11 @@ export function LedDisplayView({
 
   const loadData = useCallback(async () => {
     try {
-      const data = await loadLedMatchBundle(matchId);
+      const data = await withRequestTimeout(
+        loadLedMatchBundle(matchId),
+        10000,
+        'Scoreboard connection timed out. Please check internet and tap Retry.'
+      );
       setBundle(data);
       setError(null);
 
@@ -1686,6 +1914,12 @@ export function LedDisplayView({
         ? new Date(resolvedChampionTs).getTime() || 0
         : 0;
 
+      let resolvedIntro: MatchIntroBannerState | null = saved.matchIntroBanner;
+      let resolvedIntroTs = saved.matchIntroBannerUpdatedAt;
+      const resolvedIntroMs = resolvedIntroTs
+        ? new Date(resolvedIntroTs).getTime() || 0
+        : 0;
+
       let overlaySourceEvents = data.recentEvents;
       const client = getSupabaseClient();
       if (client) {
@@ -1705,6 +1939,7 @@ export function LedDisplayView({
       let foundStatus = false;
       let foundFinalists = false;
       let foundChampion = false;
+      let foundIntro = false;
 
       for (const ev of overlaySourceEvents) {
         if (ev.event_type !== 'overlay_layout_change' || !ev.payload) continue;
@@ -1745,13 +1980,21 @@ export function LedDisplayView({
             resolvedChampionTs = evIso;
           }
         }
-        if (foundAd && foundStatus && foundFinalists && foundChampion) break;
+        if (!foundIntro && 'matchIntroBanner' in ev.payload) {
+          foundIntro = true;
+          if (evMs >= resolvedIntroMs) {
+            resolvedIntro = parseMatchIntroBanner(ev.payload.matchIntroBanner);
+            resolvedIntroTs = evIso;
+          }
+        }
+        if (foundAd && foundStatus && foundFinalists && foundChampion && foundIntro) break;
       }
 
       applyActiveAdUpdate(resolvedAd, resolvedAdTs, false);
       applyStatusCastUpdate(resolvedStatusCast, resolvedStatusTs, false);
       applyFinalistsUpdate(resolvedFinalists, resolvedFinalistsTs, false);
       applyChampionUpdate(resolvedChampion, resolvedChampionTs, false);
+      applyMatchIntroUpdate(resolvedIntro, resolvedIntroTs, false);
 
       if (!hasBroadcastOverrideRef.current) {
         if (!hasExplicitScreenParam) setScreenType(saved.screenType);
@@ -1846,6 +2089,7 @@ export function LedDisplayView({
     applyStatusCastUpdate,
     applyFinalistsUpdate,
     applyChampionUpdate,
+    applyMatchIntroUpdate,
   ]);
 
   useEffect(() => {
@@ -1957,6 +2201,13 @@ export function LedDisplayView({
                 true
               );
             }
+            if ('matchIntroBanner' in ev.payload) {
+              applyMatchIntroUpdate(
+                parseMatchIntroBanner(ev.payload.matchIntroBanner),
+                evIso,
+                true
+              );
+            }
           }
           if (ev) triggerBanner(ev);
           void loadData();
@@ -1987,9 +2238,10 @@ export function LedDisplayView({
     applyStatusCastUpdate,
     applyFinalistsUpdate,
     applyChampionUpdate,
+    applyMatchIntroUpdate,
   ]);
 
-  // Subscribe to backend LED config changes (P4/TV, Normal/XL, Sound, Layout, Brand Logo, Push Ad, Status Cast, Finalists, Champion) and Knockout Wheel broadcast
+  // Subscribe to backend LED config changes (P4/TV, Normal/XL, Sound, Layout, Brand Logo, Push Ad, Status Cast, Finalists, Champion, Match Intro) and Knockout Wheel broadcast
   const tournamentId = bundle?.tournament.id ?? null;
 
   const applyLedConfigBroadcast = useCallback(
@@ -2037,6 +2289,13 @@ export function LedDisplayView({
           true
         );
       }
+      if ('matchIntroBanner' in payload) {
+        applyMatchIntroUpdate(
+          payload.matchIntroBanner ? parseMatchIntroBanner(payload.matchIntroBanner) : null,
+          payload.matchIntroBannerUpdatedAt,
+          true
+        );
+      }
       if (
         !managedByCast &&
         payload.activeCastMatchId &&
@@ -2070,6 +2329,7 @@ export function LedDisplayView({
       applyStatusCastUpdate,
       applyFinalistsUpdate,
       applyChampionUpdate,
+      applyMatchIntroUpdate,
     ]
   );
 
@@ -2160,6 +2420,13 @@ export function LedDisplayView({
                         true
                       );
                     }
+                    if ('matchIntroBanner' in row.payload) {
+                      applyMatchIntroUpdate(
+                        parseMatchIntroBanner(row.payload.matchIntroBanner),
+                        evIso,
+                        true
+                      );
+                    }
                   }
                   if (
                     row?.event_type === 'overlay_layout_change' &&
@@ -2205,6 +2472,7 @@ export function LedDisplayView({
     applyStatusCastUpdate,
     applyFinalistsUpdate,
     applyChampionUpdate,
+    applyMatchIntroUpdate,
   ]);
 
   // Silent keyboard 'F' or double-click fullscreen support + Web Audio unlock
@@ -2288,11 +2556,33 @@ export function LedDisplayView({
 
   if (loading || !bundle) {
     return (
-      <div className="flex h-screen w-screen items-center justify-center bg-black text-white">
+      <div className="flex h-screen w-screen flex-col items-center justify-center gap-4 bg-black px-6 text-center text-white">
         {error ? (
-          <p className="font-broadcast text-3xl font-bold uppercase tracking-wider text-slate-300">
-            {error}
-          </p>
+          <>
+            <p className="max-w-lg font-broadcast text-2xl font-bold uppercase tracking-wider text-slate-200 sm:text-3xl">
+              {error}
+            </p>
+            <div className="flex items-center gap-3">
+              <button
+                type="button"
+                onClick={() => {
+                  setError(null);
+                  setLoading(true);
+                  void loadData();
+                }}
+                className="rounded-lg bg-amber-400 px-5 py-2.5 text-xs font-extrabold uppercase tracking-wider text-slate-950 hover:bg-amber-300"
+              >
+                Retry
+              </button>
+              <button
+                type="button"
+                onClick={() => window.location.reload()}
+                className="rounded-lg border border-slate-700 bg-slate-900 px-5 py-2.5 text-xs font-bold uppercase tracking-wider text-slate-200 hover:bg-slate-800"
+              >
+                Reload Page
+              </button>
+            </div>
+          </>
         ) : (
           <BatBallLoader size="lg" label="Connecting to Broadcast Scoreboard" />
         )}
@@ -2602,6 +2892,21 @@ export function LedDisplayView({
         />
       )}
 
+      {/* Animated Pre-Match Versus & Toss Decision Banner (Until Controller Switches to Live) */}
+      {matchIntroBanner &&
+        matchIntroBanner.matchId === match.id &&
+        !activeAd &&
+        !championCelebration &&
+        !statusCast &&
+        !finalistsReveal && (
+          <MatchIntroBannerOverlay
+            banner={matchIntroBanner}
+            tournament={tournament}
+            brandLogoUrl={brandLogoUrl}
+            isP4={isP4}
+          />
+        )}
+
       {/* Floating one-tap audio unlock shown ONLY when browser autoplay blocks stadium sound */}
       {audioBlocked && !activeAd && (
         <button
@@ -2888,7 +3193,7 @@ export function LedDisplayView({
       {activeDraw &&
       activeDraw.stage !== 'final' &&
       (activeDraw.status !== 'completed' || (managedByCast && match.status === 'completed')) ? (
-        <main className="relative z-10 my-auto flex-1 py-2">
+        <main className="relative z-10 flex flex-1 items-center py-2">
           <KnockoutLotteryWheel
             tournamentId={tournament.id}
             tournamentName={tournament.name}
@@ -4077,6 +4382,8 @@ export function LedWheelDisplayView({
   );
   const [screenType, setScreenType] = useState<LedScreenType>(initialScreenType);
   const [scale, setScale] = useState<LedDisplayScale>(initialScale);
+  const [wheelSoundEnabled, setWheelSoundEnabled] = useState<boolean>(true);
+  const [wheelAudioReady, setWheelAudioReady] = useState<boolean>(false);
   const [wheelActiveAd, setWheelActiveAd] = useState<ActiveAdTakeover | null>(null);
   const [wheelFinalists, setWheelFinalists] = useState<FinalistsRevealState | null>(null);
   const [wheelChampion, setWheelChampion] = useState<ChampionCelebrationState | null>(null);
@@ -4092,6 +4399,12 @@ export function LedWheelDisplayView({
   const currentDrawRef = useRef<KnockoutWheelDrawState | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
+
+  useEffect(() => {
+    void resumeWheelAudioContext().then((ok) => {
+      if (ok) setWheelAudioReady(true);
+    });
+  }, []);
 
   broadcastDrawRef.current = broadcastDraw;
   const resolvedCurrentDraw =
@@ -4152,7 +4465,11 @@ export function LedWheelDisplayView({
 
   const loadData = useCallback(async () => {
     try {
-      const data = await loadLedWheelBundle(tournamentId);
+      const data = await withRequestTimeout(
+        loadLedWheelBundle(tournamentId),
+        10000,
+        'Knockout broadcast connection timed out. Please check internet and tap Retry.'
+      );
       setBundle(data);
       setError(null);
       const saved = parseTournamentLedConfig(data.tournament.rules_json);
@@ -4166,6 +4483,7 @@ export function LedWheelDisplayView({
       if (!hasBroadcastOverrideRef.current) {
         if (!hasExplicitScreenParam) setScreenType(saved.screenType);
         if (!hasExplicitSizeParam) setScale(saved.scale);
+        setWheelSoundEnabled(saved.soundEnabled);
       }
 
       const liveMatches = data.matches
@@ -4233,6 +4551,9 @@ export function LedWheelDisplayView({
       }
       if (payload.scale === 'normal' || payload.scale === 'xl') {
         setScale(payload.scale);
+      }
+      if (typeof payload.soundEnabled === 'boolean') {
+        setWheelSoundEnabled(payload.soundEnabled);
       }
       if ('activeAd' in payload) {
         applyWheelAdUpdate(
@@ -4386,11 +4707,33 @@ export function LedWheelDisplayView({
 
   if (loading || !bundle) {
     return (
-      <div className="flex h-screen w-screen items-center justify-center bg-black text-white">
+      <div className="flex h-screen w-screen flex-col items-center justify-center gap-4 bg-black px-6 text-center text-white">
         {error ? (
-          <p className="font-broadcast text-3xl font-bold uppercase text-slate-300">
-            {error}
-          </p>
+          <>
+            <p className="max-w-lg font-broadcast text-2xl font-bold uppercase tracking-wider text-slate-200 sm:text-3xl">
+              {error}
+            </p>
+            <div className="flex items-center gap-3">
+              <button
+                type="button"
+                onClick={() => {
+                  setError(null);
+                  setLoading(true);
+                  void loadData();
+                }}
+                className="rounded-lg bg-amber-400 px-5 py-2.5 text-xs font-extrabold uppercase tracking-wider text-slate-950 hover:bg-amber-300"
+              >
+                Retry
+              </button>
+              <button
+                type="button"
+                onClick={() => window.location.reload()}
+                className="rounded-lg border border-slate-700 bg-slate-900 px-5 py-2.5 text-xs font-bold uppercase tracking-wider text-slate-200 hover:bg-slate-800"
+              >
+                Reload Page
+              </button>
+            </div>
+          </>
         ) : (
           <BatBallLoader size="lg" label="Connecting to Knockout Broadcast Display" />
         )}
@@ -4410,6 +4753,11 @@ export function LedWheelDisplayView({
   return (
     <div
       ref={containerRef}
+      onClick={() => {
+        void resumeWheelAudioContext().then((ok) => {
+          if (ok) setWheelAudioReady(true);
+        });
+      }}
       onDoubleClick={() => void toggleFullscreen()}
       className={`relative flex min-h-screen w-full flex-col justify-between overflow-x-hidden px-3 py-3 text-white sm:px-6 sm:py-4 ${
         isP4 ? 'bg-black' : 'bg-[#040812]'
@@ -4467,7 +4815,23 @@ export function LedWheelDisplayView({
         </span>
       </header>
 
-      <main className="relative z-10 my-auto flex-1 py-4">
+      {!wheelAudioReady && wheelSoundEnabled && !wheelActiveAd && (
+        <button
+          type="button"
+          onClick={(e) => {
+            e.stopPropagation();
+            void resumeWheelAudioContext().then((ok) => {
+              if (ok) setWheelAudioReady(true);
+            });
+          }}
+          className="fixed right-5 bottom-5 z-[75] inline-flex items-center gap-2 rounded-full border border-amber-400/75 bg-black/85 px-4 py-2 text-xs font-extrabold uppercase tracking-wider text-amber-300 shadow-[0_8px_28px_rgba(0,0,0,0.65)] backdrop-blur-md transition hover:scale-105 hover:bg-amber-400 hover:text-black"
+        >
+          <Volume2 className="h-4 w-4 animate-pulse" />
+          Tap Anywhere to Enable Wheel Sound
+        </button>
+      )}
+
+      <main className="relative z-10 flex flex-1 items-center py-3">
         {activeDraw && activeDraw.stage !== 'final' ? (
           <KnockoutLotteryWheel
             tournamentId={bundle.tournament.id}
@@ -4478,13 +4842,15 @@ export function LedWheelDisplayView({
             isP4={isP4}
           />
         ) : (
-          <KnockoutBracketView
-            tournament={bundle.tournament}
-            enrolledTeams={bundle.teams}
-            matches={bundle.matches}
-            ledMode
-            isP4={isP4}
-          />
+          <div className="w-full">
+            <KnockoutBracketView
+              tournament={bundle.tournament}
+              enrolledTeams={bundle.teams}
+              matches={bundle.matches}
+              ledMode
+              isP4={isP4}
+            />
+          </div>
         )}
       </main>
 
@@ -4528,6 +4894,7 @@ export function CastDisplayView({
   const statusUpdatedAtRef = useRef<number>(0);
   const finalistsUpdatedAtRef = useRef<number>(0);
   const championUpdatedAtRef = useRef<number>(0);
+  const matchIntroUpdatedAtRef = useRef<number>(0);
   const activeMatchIdRef = useRef<string | null>(initialMatchId);
   activeMatchIdRef.current = activeMatchId;
 
@@ -4571,6 +4938,14 @@ export function CastDisplayView({
     return true;
   }, []);
 
+  const acceptMatchIntroTs = useCallback((updatedAtIso?: string, fromLiveBroadcast = false) => {
+    const parsedMs = updatedAtIso ? new Date(updatedAtIso).getTime() : NaN;
+    const tsMs = Number.isFinite(parsedMs) ? parsedMs : fromLiveBroadcast ? Date.now() : 0;
+    if (tsMs < matchIntroUpdatedAtRef.current) return false;
+    matchIntroUpdatedAtRef.current = tsMs;
+    return true;
+  }, []);
+
   const handleCastAdAutoEnded = useCallback(() => {
     const nowIso = new Date().toISOString();
     activeAdUpdatedAtRef.current = new Date(nowIso).getTime();
@@ -4589,7 +4964,11 @@ export function CastDisplayView({
 
   const resolveCast = useCallback(async () => {
     try {
-      const res = await resolveTournamentCastMatchId(tournamentId);
+      const res = await withRequestTimeout(
+        resolveTournamentCastMatchId(tournamentId),
+        10000,
+        'Cast Display connection timed out. Please check internet and tap Retry.'
+      );
       setTournament(res.tournament);
       setError(null);
       const adAccepted = applyCastAdUpdate(
@@ -4600,6 +4979,7 @@ export function CastDisplayView({
       const statusAccepted = acceptStatusTs(res.savedConfig.statusCastUpdatedAt, false);
       const finalistsAccepted = acceptFinalistsTs(res.savedConfig.finalistsRevealUpdatedAt, false);
       const championAccepted = acceptChampionTs(res.savedConfig.championCelebrationUpdatedAt, false);
+      const introAccepted = acceptMatchIntroTs(res.savedConfig.matchIntroBannerUpdatedAt, false);
       if (!hasBroadcastOverride) {
         if (!hasExplicitScreenParam) setScreenType(res.savedConfig.screenType);
         if (!hasExplicitSizeParam) setScale(res.savedConfig.scale);
@@ -4640,8 +5020,20 @@ export function CastDisplayView({
                 championCelebrationUpdatedAt: res.savedConfig.championCelebrationUpdatedAt,
               }
             : {}),
+          ...(introAccepted
+            ? {
+                matchIntroBanner: res.savedConfig.matchIntroBanner,
+                matchIntroBannerUpdatedAt: res.savedConfig.matchIntroBannerUpdatedAt,
+              }
+            : {}),
         }));
-      } else if (adAccepted || statusAccepted || finalistsAccepted || championAccepted) {
+      } else if (
+        adAccepted ||
+        statusAccepted ||
+        finalistsAccepted ||
+        championAccepted ||
+        introAccepted
+      ) {
         setExternalConfig((prev) => ({
           ...(prev ?? {}),
           ...(adAccepted
@@ -4666,6 +5058,12 @@ export function CastDisplayView({
             ? {
                 championCelebration: res.savedConfig.championCelebration,
                 championCelebrationUpdatedAt: res.savedConfig.championCelebrationUpdatedAt,
+              }
+            : {}),
+          ...(introAccepted
+            ? {
+                matchIntroBanner: res.savedConfig.matchIntroBanner,
+                matchIntroBannerUpdatedAt: res.savedConfig.matchIntroBannerUpdatedAt,
               }
             : {}),
         }));
@@ -4697,6 +5095,7 @@ export function CastDisplayView({
     acceptStatusTs,
     acceptFinalistsTs,
     acceptChampionTs,
+    acceptMatchIntroTs,
   ]);
 
   useEffect(() => {
@@ -4759,6 +5158,9 @@ export function CastDisplayView({
       }
       if ('championCelebration' in payload) {
         acceptChampionTs(payload.championCelebrationUpdatedAt, true);
+      }
+      if ('matchIntroBanner' in payload) {
+        acceptMatchIntroTs(payload.matchIntroBannerUpdatedAt, true);
       }
       setExternalConfig((prev) => {
         const merged: Partial<LedDisplayConfig> = { ...(prev ?? {}), ...payload };
@@ -4874,6 +5276,12 @@ export function CastDisplayView({
                   );
                   overlayPatch.championCelebrationUpdatedAt = evIso;
                 }
+                if ('matchIntroBanner' in row.payload && acceptMatchIntroTs(evIso, true)) {
+                  overlayPatch.matchIntroBanner = parseMatchIntroBanner(
+                    row.payload.matchIntroBanner
+                  );
+                  overlayPatch.matchIntroBannerUpdatedAt = evIso;
+                }
                 if (Object.keys(overlayPatch).length > 0) {
                   setExternalConfig((prev) => ({ ...(prev ?? {}), ...overlayPatch }));
                 }
@@ -4902,6 +5310,7 @@ export function CastDisplayView({
     acceptStatusTs,
     acceptFinalistsTs,
     acceptChampionTs,
+    acceptMatchIntroTs,
   ]);
 
   if (loading) {
@@ -4914,10 +5323,30 @@ export function CastDisplayView({
 
   if (error || !tournament) {
     return (
-      <div className="flex h-screen w-screen items-center justify-center bg-black px-6 text-center text-white">
-        <p className="font-broadcast text-3xl font-bold uppercase tracking-wider text-slate-300">
+      <div className="flex h-screen w-screen flex-col items-center justify-center gap-4 bg-black px-6 text-center text-white">
+        <p className="max-w-lg font-broadcast text-2xl font-bold uppercase tracking-wider text-slate-200 sm:text-3xl">
           {error || 'Tournament Cast Display unavailable.'}
         </p>
+        <div className="flex items-center gap-3">
+          <button
+            type="button"
+            onClick={() => {
+              setError(null);
+              setLoading(true);
+              void resolveCast();
+            }}
+            className="rounded-lg bg-amber-400 px-5 py-2.5 text-xs font-extrabold uppercase tracking-wider text-slate-950 hover:bg-amber-300"
+          >
+            Retry
+          </button>
+          <button
+            type="button"
+            onClick={() => window.location.reload()}
+            className="rounded-lg border border-slate-700 bg-slate-900 px-5 py-2.5 text-xs font-bold uppercase tracking-wider text-slate-200 hover:bg-slate-800"
+          >
+            Reload Page
+          </button>
+        </div>
       </div>
     );
   }

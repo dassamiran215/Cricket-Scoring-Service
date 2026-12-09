@@ -11,6 +11,7 @@ import {
   broadcastLedConfig,
   parseTournamentLedConfig,
   persistTournamentLedConfig,
+  type MatchIntroBannerState,
 } from './publicDisplayService';
 import { resolveTeamLogosMap } from './tournamentService';
 
@@ -134,7 +135,7 @@ export async function deleteMatchFixture(matchId: string): Promise<void> {
 }
 
 export interface StartMatchSetupInput {
-  match: Match;
+  match: MatchWithTeams | (Match & { team_a?: Team; team_b?: Team });
   oversPerInnings: number;
   maxOversPerBowler: number;
   playersPerSide: number;
@@ -296,16 +297,62 @@ export async function saveMatchSetupAndStart(
     .eq('id', match.tournament_id)
     .eq('status', 'upcoming');
 
+  const teamAName = match.team_a?.name || 'Team A';
+  const teamAShort = match.team_a?.short_code || 'TMA';
+  const teamAColor = match.team_a?.primary_color || '#fbbf24';
+  const teamBName = match.team_b?.name || 'Team B';
+  const teamBShort = match.team_b?.short_code || 'TMB';
+  const teamBColor = match.team_b?.primary_color || '#38bdf8';
+
+  const tossWinnerName =
+    input.tossWinnerTeamId === match.team_a_id ? teamAName : teamBName;
+  const battingFirstName =
+    battingFirstTeamId === match.team_a_id ? teamAName : teamBName;
+  const bowlingFirstName =
+    bowlingFirstTeamId === match.team_a_id ? teamAName : teamBName;
+
   let savedCfg = parseTournamentLedConfig(null);
+  let introBannerPayload: MatchIntroBannerState | null = null;
   try {
-    const { data: tRow } = await client
-      .from('tournaments')
-      .select('rules_json')
-      .eq('id', match.tournament_id)
-      .single();
+    const [{ data: tRow }, logoById] = await Promise.all([
+      client
+        .from('tournaments')
+        .select('rules_json')
+        .eq('id', match.tournament_id)
+        .single(),
+      resolveTeamLogosMap().catch(() => ({} as Record<string, string>)),
+    ]);
     const tRules = (tRow?.rules_json ?? null) as Record<string, unknown> | null;
     savedCfg = parseTournamentLedConfig(tRules);
     const koState = parseKnockoutRules(tRules);
+    const stageLabel =
+      match.stage === 'league' && koState.formatMode === 'knockout'
+        ? 'ROUND 1'
+        : match.stage.replace('_', ' ').toUpperCase();
+
+    introBannerPayload = {
+      matchId: match.id,
+      matchNumber: match.match_number,
+      stageLabel,
+      teamAId: match.team_a_id,
+      teamBId: match.team_b_id,
+      teamAName,
+      teamAShortCode: teamAShort,
+      teamALogoUrl: logoById[match.team_a_id] ?? match.team_a?.logo_url ?? '',
+      teamAColor,
+      teamBName,
+      teamBShortCode: teamBShort,
+      teamBLogoUrl: logoById[match.team_b_id] ?? match.team_b?.logo_url ?? '',
+      teamBColor,
+      tossWinnerTeamId: input.tossWinnerTeamId,
+      tossWinnerName,
+      tossDecision: input.tossDecision,
+      battingFirstTeamName: battingFirstName,
+      bowlingFirstTeamName: bowlingFirstName,
+      oversPerInnings: input.oversPerInnings,
+      venue: match.venue || '',
+      startedAt: startedAtIso,
+    };
 
     if (koState.activeWheelDraw && koState.activeWheelDraw.status === 'completed') {
       const nextKo = { ...koState, activeWheelDraw: null };
@@ -336,13 +383,13 @@ export async function saveMatchSetupAndStart(
       }
     }
 
-    void broadcastLedConfig(match.tournament_id, {
+    const startLedCfg = {
       screenType: savedCfg.screenType,
       scale: savedCfg.scale,
       soundEnabled: savedCfg.soundEnabled,
       soundVolume: savedCfg.soundVolume,
       brandLogoUrl: savedCfg.brandLogoUrl,
-      layout: 'tv',
+      layout: 'tv' as const,
       activeCastMatchId: match.id,
       activeCastUpdatedAt: startedAtIso,
       fromMatchStart: true,
@@ -352,66 +399,131 @@ export async function saveMatchSetupAndStart(
       finalistsRevealUpdatedAt: startedAtIso,
       championCelebration: null,
       championCelebrationUpdatedAt: startedAtIso,
-    });
+      matchIntroBanner: introBannerPayload,
+      matchIntroBannerUpdatedAt: startedAtIso,
+    };
 
-    void persistTournamentLedConfig(match.tournament_id, tRules, {
-      activeCastMatchId: match.id,
-      activeCastUpdatedAt: startedAtIso,
-      statusCast: false,
-      statusCastUpdatedAt: startedAtIso,
-      finalistsReveal: null,
-      finalistsRevealUpdatedAt: startedAtIso,
-      championCelebration: null,
-      championCelebrationUpdatedAt: startedAtIso,
-    }).catch(() => null);
-  } catch {
-    // Non-fatal: still insert match_start + castPin events below
-    void broadcastLedConfig(match.tournament_id, {
-      layout: 'tv',
-      activeCastMatchId: match.id,
-      activeCastUpdatedAt: startedAtIso,
-      fromMatchStart: true,
-      statusCast: false,
-      statusCastUpdatedAt: startedAtIso,
-      finalistsReveal: null,
-      finalistsRevealUpdatedAt: startedAtIso,
-      championCelebration: null,
-      championCelebrationUpdatedAt: startedAtIso,
-    });
-  }
+    void broadcastLedConfig(match.tournament_id, startLedCfg);
+    void broadcastLedConfig(match.id, startLedCfg);
 
-  await client.from('match_events').insert([
-    {
-      tournament_id: match.tournament_id,
-      match_id: match.id,
-      innings_id: typedInnings.id,
-      event_type: 'match_start',
-      title: 'Match Started',
-      subtitle: '1st Innings Underway',
-    },
-    {
-      tournament_id: match.tournament_id,
-      match_id: match.id,
-      innings_id: typedInnings.id,
-      event_type: 'overlay_layout_change',
-      title: 'Cast to Big Screen',
-      subtitle: 'tv',
-      payload: {
-        castPin: true,
-        fromMatchStart: true,
-        layout: 'tv',
-        screenType: savedCfg.screenType,
-        scale: savedCfg.scale,
-        soundEnabled: savedCfg.soundEnabled,
-        soundVolume: savedCfg.soundVolume,
-        pinnedAt: startedAtIso,
+    await Promise.all([
+      persistTournamentLedConfig(match.tournament_id, tRules, {
+        activeCastMatchId: match.id,
+        activeCastUpdatedAt: startedAtIso,
         statusCast: false,
+        statusCastUpdatedAt: startedAtIso,
         finalistsReveal: null,
+        finalistsRevealUpdatedAt: startedAtIso,
         championCelebration: null,
-        updatedAt: startedAtIso,
+        championCelebrationUpdatedAt: startedAtIso,
+        matchIntroBanner: introBannerPayload,
+        matchIntroBannerUpdatedAt: startedAtIso,
+      }).catch(() => null),
+      client.from('match_events').insert([
+        {
+          tournament_id: match.tournament_id,
+          match_id: match.id,
+          innings_id: typedInnings.id,
+          event_type: 'match_start',
+          title: 'Match Started',
+          subtitle: `${tossWinnerName} won toss & chose to ${input.tossDecision}`,
+        },
+        {
+          tournament_id: match.tournament_id,
+          match_id: match.id,
+          innings_id: typedInnings.id,
+          event_type: 'overlay_layout_change',
+          title: 'Cast to Big Screen',
+          subtitle: 'tv',
+          payload: {
+            castPin: true,
+            fromMatchStart: true,
+            layout: 'tv',
+            screenType: savedCfg.screenType,
+            scale: savedCfg.scale,
+            soundEnabled: savedCfg.soundEnabled,
+            soundVolume: savedCfg.soundVolume,
+            pinnedAt: startedAtIso,
+            statusCast: false,
+            finalistsReveal: null,
+            championCelebration: null,
+            matchIntroBanner: introBannerPayload,
+            updatedAt: startedAtIso,
+          },
+        },
+      ]),
+    ]);
+  } catch {
+    introBannerPayload = {
+      matchId: match.id,
+      matchNumber: match.match_number,
+      stageLabel: match.stage.replace('_', ' ').toUpperCase(),
+      teamAId: match.team_a_id,
+      teamBId: match.team_b_id,
+      teamAName,
+      teamAShortCode: teamAShort,
+      teamALogoUrl: match.team_a?.logo_url ?? '',
+      teamAColor,
+      teamBName,
+      teamBShortCode: teamBShort,
+      teamBLogoUrl: match.team_b?.logo_url ?? '',
+      teamBColor,
+      tossWinnerTeamId: input.tossWinnerTeamId,
+      tossWinnerName,
+      tossDecision: input.tossDecision,
+      battingFirstTeamName: battingFirstName,
+      bowlingFirstTeamName: bowlingFirstName,
+      oversPerInnings: input.oversPerInnings,
+      venue: match.venue || '',
+      startedAt: startedAtIso,
+    };
+    const fallbackCfg = {
+      layout: 'tv' as const,
+      activeCastMatchId: match.id,
+      activeCastUpdatedAt: startedAtIso,
+      fromMatchStart: true,
+      statusCast: false,
+      statusCastUpdatedAt: startedAtIso,
+      finalistsReveal: null,
+      finalistsRevealUpdatedAt: startedAtIso,
+      championCelebration: null,
+      championCelebrationUpdatedAt: startedAtIso,
+      matchIntroBanner: introBannerPayload,
+      matchIntroBannerUpdatedAt: startedAtIso,
+    };
+    void broadcastLedConfig(match.tournament_id, fallbackCfg);
+    void broadcastLedConfig(match.id, fallbackCfg);
+
+    await client.from('match_events').insert([
+      {
+        tournament_id: match.tournament_id,
+        match_id: match.id,
+        innings_id: typedInnings.id,
+        event_type: 'match_start',
+        title: 'Match Started',
+        subtitle: `${tossWinnerName} won toss & chose to ${input.tossDecision}`,
       },
-    },
-  ]);
+      {
+        tournament_id: match.tournament_id,
+        match_id: match.id,
+        innings_id: typedInnings.id,
+        event_type: 'overlay_layout_change',
+        title: 'Cast to Big Screen',
+        subtitle: 'tv',
+        payload: {
+          castPin: true,
+          fromMatchStart: true,
+          layout: 'tv',
+          pinnedAt: startedAtIso,
+          statusCast: false,
+          finalistsReveal: null,
+          championCelebration: null,
+          matchIntroBanner: introBannerPayload,
+          updatedAt: startedAtIso,
+        },
+      },
+    ]);
+  }
 
   return { match: updatedMatch as Match, innings: typedInnings };
 }

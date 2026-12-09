@@ -124,8 +124,11 @@ function parsePublicLocation(): {
     };
   }
 
+  const publicParam = params.get('public');
   const isPublic =
-    params.get('public') === '1' || /\/public\/?$/i.test(window.location.pathname);
+    publicParam === '1' ||
+    publicParam === 'true' ||
+    /\/public\/?$/i.test(window.location.pathname);
 
   return {
     ledMatchId: null,
@@ -190,13 +193,38 @@ export default function App() {
       return initInFlightRef.current;
     }
     const task = (async () => {
+      let timeoutId: number | undefined;
       try {
-        const [readiness, currentProf, adminExists, tList] = await Promise.all([
+        const bootPromise = Promise.all([
           verifySchemaReadiness(),
           fetchCurrentProfile().catch(() => null),
           checkHasAnyAdmin().catch(() => null),
           listTournaments().catch(() => [] as Tournament[]),
         ]);
+        const timeoutFallback = new Promise<
+          [SchemaVerificationResult, Profile | null, boolean | null, Tournament[]]
+        >((resolve) => {
+          timeoutId = window.setTimeout(() => {
+            resolve([
+              {
+                configured: true,
+                connected: false,
+                missingTables: [],
+                verifiedTables: [],
+                errorMessage: 'Connection timed out. Please check internet and tap Retry.',
+              },
+              null,
+              null,
+              [],
+            ]);
+          }, 9000);
+        });
+
+        const [readiness, currentProf, adminExists, tList] = await Promise.race([
+          bootPromise,
+          timeoutFallback,
+        ]);
+        if (timeoutId !== undefined) window.clearTimeout(timeoutId);
         setSchemaStatus(readiness);
 
         if (readiness.configured && readiness.connected && readiness.missingTables.length === 0) {
@@ -223,6 +251,7 @@ export default function App() {
           setTournaments([]);
         }
       } finally {
+        if (timeoutId !== undefined) window.clearTimeout(timeoutId);
         setLoadingInit(false);
         initInFlightRef.current = null;
       }
