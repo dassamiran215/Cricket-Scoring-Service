@@ -329,34 +329,11 @@ export async function syncComputedInningsToDb(params: {
   innings: MatchInnings;
   state: ComputedInningsState;
   playersById: Record<string, Player>;
+  pruneStaleRows?: boolean;
 }): Promise<void> {
   const client = requireClient();
-  const { match, innings, state, playersById } = params;
+  const { match, innings, state, playersById, pruneStaleRows = false } = params;
 
-  // 1. Update match_innings summary
-  const { error: innErr } = await client
-    .from('match_innings')
-    .update({
-      total_runs: state.totalRuns,
-      wickets: state.wickets,
-      legal_balls: state.legalBalls,
-      extras_total: state.extrasTotal,
-      extras_wides: state.extrasWides,
-      extras_no_balls: state.extrasNoBalls,
-      extras_byes: state.extrasByes,
-      extras_leg_byes: state.extrasLegByes,
-      extras_penalty: state.extrasPenalty,
-      striker_id: state.strikerId,
-      non_striker_id: state.nonStrikerId,
-      current_bowler_id: state.currentBowlerId,
-      is_completed: state.isCompleted,
-      completion_reason: state.completionReason,
-    })
-    .eq('id', innings.id);
-
-  if (innErr) throw innErr;
-
-  // 2. Replace/sync batting_scorecards cleanly so undoing/editing a wicket removes stale rows
   const battingRows = state.battingOrder.map((playerId) => {
     const b = state.batters[playerId];
     return {
@@ -383,30 +360,6 @@ export async function syncComputedInningsToDb(params: {
     };
   });
 
-  if (battingRows.length > 0) {
-    const { error: batErr } = await client
-      .from('batting_scorecards')
-      .upsert(battingRows, { onConflict: 'innings_id,player_id' });
-    if (batErr) throw batErr;
-  }
-
-  // Delete any batting scorecard rows for players no longer in battingOrder (after undo)
-  const { data: existingBatRows } = await client
-    .from('batting_scorecards')
-    .select('player_id')
-    .eq('innings_id', innings.id);
-  const staleBatIds = (existingBatRows ?? [])
-    .map((r: { player_id: string }) => r.player_id)
-    .filter((pid) => !state.batters[pid]);
-  if (staleBatIds.length > 0) {
-    await client
-      .from('batting_scorecards')
-      .delete()
-      .eq('innings_id', innings.id)
-      .in('player_id', staleBatIds);
-  }
-
-  // 3. Sync bowling_scorecards
   const bowlingRows = state.bowlingOrder.map((playerId) => {
     const bw = state.bowlers[playerId];
     return {
@@ -429,38 +382,79 @@ export async function syncComputedInningsToDb(params: {
     };
   });
 
-  if (bowlingRows.length > 0) {
-    const { error: bowlErr } = await client
-      .from('bowling_scorecards')
-      .upsert(bowlingRows, { onConflict: 'innings_id,player_id' });
-    if (bowlErr) throw bowlErr;
-  }
-
-  const { data: existingBowlRows } = await client
-    .from('bowling_scorecards')
-    .select('player_id')
-    .eq('innings_id', innings.id);
-  const staleBowlIds = (existingBowlRows ?? [])
-    .map((r: { player_id: string }) => r.player_id)
-    .filter((pid) => !state.bowlers[pid]);
-  if (staleBowlIds.length > 0) {
-    await client
-      .from('bowling_scorecards')
-      .delete()
-      .eq('innings_id', innings.id)
-      .in('player_id', staleBowlIds);
-  }
-
-  // 4. Update match status if innings completed (1st innings or 1st Super Over innings)
-  if (
+  const shouldSetBreak =
     state.isCompleted &&
     (match.current_innings_number === 1 || match.current_innings_number === 3) &&
-    match.status === 'live'
-  ) {
-    await client
-      .from('matches')
-      .update({ status: 'innings_break' })
-      .eq('id', match.id);
+    match.status === 'live';
+
+  const [{ error: innErr }, { error: batErr }, { error: bowlErr }] = await Promise.all([
+    client
+      .from('match_innings')
+      .update({
+        total_runs: state.totalRuns,
+        wickets: state.wickets,
+        legal_balls: state.legalBalls,
+        extras_total: state.extrasTotal,
+        extras_wides: state.extrasWides,
+        extras_no_balls: state.extrasNoBalls,
+        extras_byes: state.extrasByes,
+        extras_leg_byes: state.extrasLegByes,
+        extras_penalty: state.extrasPenalty,
+        striker_id: state.strikerId,
+        non_striker_id: state.nonStrikerId,
+        current_bowler_id: state.currentBowlerId,
+        is_completed: state.isCompleted,
+        completion_reason: state.completionReason,
+      })
+      .eq('id', innings.id),
+    battingRows.length > 0
+      ? client
+          .from('batting_scorecards')
+          .upsert(battingRows, { onConflict: 'innings_id,player_id' })
+      : Promise.resolve({ error: null }),
+    bowlingRows.length > 0
+      ? client
+          .from('bowling_scorecards')
+          .upsert(bowlingRows, { onConflict: 'innings_id,player_id' })
+      : Promise.resolve({ error: null }),
+    shouldSetBreak
+      ? client.from('matches').update({ status: 'innings_break' }).eq('id', match.id)
+      : Promise.resolve({ error: null }),
+  ]);
+
+  if (innErr) throw innErr;
+  if (batErr) throw batErr;
+  if (bowlErr) throw bowlErr;
+
+  if (pruneStaleRows) {
+    const [{ data: existingBatRows }, { data: existingBowlRows }] = await Promise.all([
+      client.from('batting_scorecards').select('player_id').eq('innings_id', innings.id),
+      client.from('bowling_scorecards').select('player_id').eq('innings_id', innings.id),
+    ]);
+
+    const staleBatIds = (existingBatRows ?? [])
+      .map((r: { player_id: string }) => r.player_id)
+      .filter((pid) => !state.batters[pid]);
+    const staleBowlIds = (existingBowlRows ?? [])
+      .map((r: { player_id: string }) => r.player_id)
+      .filter((pid) => !state.bowlers[pid]);
+
+    await Promise.all([
+      staleBatIds.length > 0
+        ? client
+            .from('batting_scorecards')
+            .delete()
+            .eq('innings_id', innings.id)
+            .in('player_id', staleBatIds)
+        : Promise.resolve({ error: null }),
+      staleBowlIds.length > 0
+        ? client
+            .from('bowling_scorecards')
+            .delete()
+            .eq('innings_id', innings.id)
+            .in('player_id', staleBowlIds)
+        : Promise.resolve({ error: null }),
+    ]);
   }
 }
 
@@ -520,8 +514,6 @@ export async function recordDeliveryInDb(params: {
   );
 
   if (insertErr) throw insertErr;
-
-  await syncComputedInningsToDb({ match, innings, state, playersById });
 
   // Emit overlay/timeline match events for boundaries, wickets, milestones, and over completion
   const eventsToInsert: {
@@ -629,9 +621,12 @@ export async function recordDeliveryInDb(params: {
     });
   }
 
-  if (eventsToInsert.length > 0) {
-    await client.from('match_events').insert(eventsToInsert);
-  }
+  await Promise.all([
+    syncComputedInningsToDb({ match, innings, state, playersById }),
+    eventsToInsert.length > 0
+      ? client.from('match_events').insert(eventsToInsert)
+      : Promise.resolve({ error: null }),
+  ]);
 
   return { state, updatedDeliveries };
 }
@@ -671,11 +666,12 @@ export async function undoLastDeliveryInDb(params: {
   const state = replayInnings(rules, updatedDeliveries);
 
   // If match was in innings_break and innings is no longer completed after undo, return to live
-  if (!state.isCompleted && match.status === 'innings_break') {
-    await client.from('matches').update({ status: 'live' }).eq('id', match.id);
-  }
-
-  await syncComputedInningsToDb({ match, innings, state, playersById });
+  await Promise.all([
+    !state.isCompleted && match.status === 'innings_break'
+      ? client.from('matches').update({ status: 'live' }).eq('id', match.id)
+      : Promise.resolve({ error: null }),
+    syncComputedInningsToDb({ match, innings, state, playersById, pruneStaleRows: true }),
+  ]);
   return { state, updatedDeliveries };
 }
 
@@ -703,39 +699,43 @@ export async function editDeliveryInDb(params: {
     throw new Error(`Delivery seq ${sequenceNo} not found.`);
   }
 
-  // Update all replayed deliveries in DB in case strike or over metadata changed downstream
-  for (const cd of state.deliveries) {
-    const { error } = await client
-      .from('match_deliveries')
-      .update({
-        over_number: cd.overNumber,
-        ball_in_over: cd.ballInOver,
-        is_legal_delivery: cd.isLegalDelivery,
-        striker_id: cd.strikerId,
-        non_striker_id: cd.nonStrikerId,
-        bowler_id: cd.bowlerId,
-        runs_off_bat: cd.runsOffBat,
-        extra_type: cd.extraType,
-        extra_runs: cd.extraRuns,
-        overthrow_runs: cd.overthrowRuns,
-        total_runs: cd.totalRuns,
-        is_boundary_four: cd.isBoundaryFour,
-        is_boundary_six: cd.isBoundarySix,
-        is_wicket: cd.isWicket,
-        wicket_type: cd.wicketType,
-        dismissed_player_id: cd.dismissedPlayerId,
-        fielder_id: cd.fielderId,
-        new_batsman_id: cd.newBatsmanId,
-        strike_rotated: cd.strikeRotated,
-        is_edited: cd.sequenceNo === sequenceNo ? true : cd.isEdited,
-      })
-      .eq('innings_id', innings.id)
-      .eq('client_delivery_id', cd.clientDeliveryId);
+  // Update all replayed deliveries in parallel alongside syncing innings scorecards
+  const deliveryUpdateResults = await Promise.all([
+    ...state.deliveries.map((cd) =>
+      client
+        .from('match_deliveries')
+        .update({
+          over_number: cd.overNumber,
+          ball_in_over: cd.ballInOver,
+          is_legal_delivery: cd.isLegalDelivery,
+          striker_id: cd.strikerId,
+          non_striker_id: cd.nonStrikerId,
+          bowler_id: cd.bowlerId,
+          runs_off_bat: cd.runsOffBat,
+          extra_type: cd.extraType,
+          extra_runs: cd.extraRuns,
+          overthrow_runs: cd.overthrowRuns,
+          total_runs: cd.totalRuns,
+          is_boundary_four: cd.isBoundaryFour,
+          is_boundary_six: cd.isBoundarySix,
+          is_wicket: cd.isWicket,
+          wicket_type: cd.wicketType,
+          dismissed_player_id: cd.dismissedPlayerId,
+          fielder_id: cd.fielderId,
+          new_batsman_id: cd.newBatsmanId,
+          strike_rotated: cd.strikeRotated,
+          is_edited: cd.sequenceNo === sequenceNo ? true : cd.isEdited,
+        })
+        .eq('innings_id', innings.id)
+        .eq('client_delivery_id', cd.clientDeliveryId)
+    ),
+    syncComputedInningsToDb({ match, innings, state, playersById, pruneStaleRows: true }),
+  ]);
 
-    if (error) throw error;
+  for (const res of deliveryUpdateResults) {
+    if (res && 'error' in res && res.error) throw res.error;
   }
 
-  await syncComputedInningsToDb({ match, innings, state, playersById });
   return { state, updatedDeliveries };
 }
 

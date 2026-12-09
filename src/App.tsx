@@ -191,15 +191,15 @@ export default function App() {
     }
     const task = (async () => {
       try {
-        const readiness = await verifySchemaReadiness();
+        const [readiness, currentProf, adminExists, tList] = await Promise.all([
+          verifySchemaReadiness(),
+          fetchCurrentProfile().catch(() => null),
+          checkHasAnyAdmin().catch(() => null),
+          listTournaments().catch(() => [] as Tournament[]),
+        ]);
         setSchemaStatus(readiness);
 
         if (readiness.configured && readiness.connected && readiness.missingTables.length === 0) {
-          const [currentProf, adminExists, tList] = await Promise.all([
-            fetchCurrentProfile().catch(() => null),
-            checkHasAnyAdmin().catch(() => null),
-            listTournaments().catch(() => [] as Tournament[]),
-          ]);
           setProfile(currentProf);
           setHasAdmin(adminExists);
           setTournaments(tList);
@@ -232,6 +232,18 @@ export default function App() {
     return task;
   }, []);
 
+  const refreshTournamentsList = useCallback(async () => {
+    const tList = await listTournaments(true).catch(() => null);
+    if (!tList) return;
+    setTournaments(tList);
+    const currentSel = selectedTournamentIdRef.current;
+    if (tList.length === 0) {
+      setSelectedTournamentId(null);
+    } else if (!currentSel || !tList.some((t) => t.id === currentSel)) {
+      setSelectedTournamentId(tList[0].id);
+    }
+  }, []);
+
   useEffect(() => {
     // Public P4 LED & Permanent Cast screen views load directly without waiting for auth bootstrap
     if (ledMatchId || ledWheelTournamentId || castTournamentId) {
@@ -253,11 +265,18 @@ export default function App() {
     };
   }, [ledMatchId, ledWheelTournamentId, castTournamentId, loadSessionAndSchema]);
 
+  const loadedMatchesTournamentRef = useRef<string | null>(null);
   useEffect(() => {
     if (!schemaReady || !selectedTournamentId || !profile) {
+      loadedMatchesTournamentRef.current = null;
       setOverviewMatches([]);
       return;
     }
+    const tournamentChanged = loadedMatchesTournamentRef.current !== selectedTournamentId;
+    if (!tournamentChanged && (route !== 'matches' || setupMatch || scoringMatchId)) {
+      return;
+    }
+    loadedMatchesTournamentRef.current = selectedTournamentId;
     listMatchesByTournament(selectedTournamentId)
       .then(setOverviewMatches)
       .catch(() => setOverviewMatches([]));
@@ -272,16 +291,18 @@ export default function App() {
       return;
     }
     let cancelled = false;
-    const saved = parseTournamentLedConfig(activeAdTournament?.rules_json);
-    setGlobalActiveAd(saved.activeAd);
-
-    void resolveTournamentCastMatchId(activeAdTournamentId)
-      .then((res) => {
-        if (!cancelled) {
-          setGlobalActiveAd(res.savedConfig.activeAd);
-        }
-      })
-      .catch(() => {});
+    if (activeAdTournament) {
+      const saved = parseTournamentLedConfig(activeAdTournament.rules_json);
+      setGlobalActiveAd(saved.activeAd);
+    } else {
+      void resolveTournamentCastMatchId(activeAdTournamentId)
+        .then((res) => {
+          if (!cancelled) {
+            setGlobalActiveAd(res.savedConfig.activeAd);
+          }
+        })
+        .catch(() => {});
+    }
 
     const unsub = subscribeLedConfig(activeAdTournamentId, (cfg) => {
       if ('activeAd' in cfg) {
@@ -293,7 +314,7 @@ export default function App() {
       cancelled = true;
       unsub();
     };
-  }, [schemaReady, activeAdTournamentId, activeAdTournament?.rules_json, profile]);
+  }, [schemaReady, activeAdTournamentId, activeAdTournament, profile]);
 
   // 1a. Unauthenticated Permanent Cast LED Route (?cast=TOURNAMENT_ID)
   if (castTournamentId) {
@@ -465,11 +486,12 @@ export default function App() {
           <AdminDashboardView
             profile={profile}
             schemaReady={schemaReady}
+            initialTournaments={tournaments}
             selectedTournamentId={selectedTournamentId}
             onSelectTournament={setSelectedTournamentId}
             onOpenMatchSetup={(m) => setSetupMatch(m)}
             onScoreMatch={(id) => setScoringMatchId(id)}
-            onTournamentListChanged={loadSessionAndSchema}
+            onTournamentListChanged={refreshTournamentsList}
             focusWheelSignal={focusWheelSignal}
             activeAd={globalActiveAd}
             cancellingAd={cancellingGlobalAd}

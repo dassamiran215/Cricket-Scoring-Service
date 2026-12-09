@@ -61,16 +61,68 @@ function requireClient() {
 }
 
 // ----------------------------------------------------------------------------
+// IN-MEMORY STALE-WHILE-REVALIDATE CACHES & IN-FLIGHT DEDUP
+// ----------------------------------------------------------------------------
+const CACHE_TTL_MS = 25_000;
+
+let cachedTournaments: { data: Tournament[]; ts: number } | null = null;
+let inFlightTournaments: Promise<Tournament[]> | null = null;
+
+let cachedTeams: { data: Team[]; ts: number } | null = null;
+let inFlightTeams: Promise<Team[]> | null = null;
+
+let cachedLogoMap: { data: Record<string, string>; ts: number } | null = null;
+let inFlightLogoMap: Promise<Record<string, string>> | null = null;
+
+const attemptedBackfillKeys = new Set<string>();
+
+export function invalidateTournamentCache(): void {
+  cachedTournaments = null;
+}
+
+export function invalidateTeamCache(): void {
+  cachedTeams = null;
+  cachedLogoMap = null;
+}
+
+async function getCurrentSessionUserId(client: ReturnType<typeof requireClient>): Promise<string | null> {
+  const {
+    data: { session },
+  } = await client.auth.getSession();
+  if (session?.user?.id) return session.user.id;
+  const {
+    data: { user },
+  } = await client.auth.getUser().catch(() => ({ data: { user: null } }));
+  return user?.id ?? null;
+}
+
+// ----------------------------------------------------------------------------
 // TOURNAMENTS
 // ----------------------------------------------------------------------------
-export async function listTournaments(): Promise<Tournament[]> {
+export async function listTournaments(forceRefresh = false): Promise<Tournament[]> {
+  if (!forceRefresh && cachedTournaments && Date.now() - cachedTournaments.ts < CACHE_TTL_MS) {
+    return cachedTournaments.data;
+  }
+  if (!forceRefresh && inFlightTournaments) {
+    return inFlightTournaments;
+  }
+
   const client = requireClient();
-  const { data, error } = await client
-    .from('tournaments')
-    .select('*')
-    .order('created_at', { ascending: false });
-  if (error) throw error;
-  return (data ?? []) as Tournament[];
+  const req = (async () => {
+    const { data, error } = await client
+      .from('tournaments')
+      .select('*')
+      .order('created_at', { ascending: false });
+    if (error) throw error;
+    const rows = (data ?? []) as Tournament[];
+    cachedTournaments = { data: rows, ts: Date.now() };
+    return rows;
+  })().finally(() => {
+    inFlightTournaments = null;
+  });
+
+  inFlightTournaments = req;
+  return req;
 }
 
 export interface CreateTournamentInput {
@@ -94,9 +146,7 @@ export interface CreateTournamentInput {
 
 export async function createTournament(input: CreateTournamentInput): Promise<Tournament> {
   const client = requireClient();
-  const {
-    data: { user },
-  } = await client.auth.getUser();
+  const userId = await getCurrentSessionUserId(client);
 
   const formatMode = input.formatMode ?? 'league';
   const rulesJson: Record<string, unknown> = {
@@ -133,13 +183,15 @@ export async function createTournament(input: CreateTournamentInput): Promise<To
       points_no_result: input.pointsNoResult,
       rules_json: rulesJson,
       status: 'upcoming',
-      created_by: user?.id ?? null,
+      created_by: userId,
     })
     .select()
     .single();
 
   if (error) throw error;
-  return data as Tournament;
+  const created = data as Tournament;
+  invalidateTournamentCache();
+  return created;
 }
 
 export async function updateTournamentStatus(
@@ -154,6 +206,7 @@ export async function updateTournamentStatus(
     .select()
     .single();
   if (error) throw error;
+  invalidateTournamentCache();
   return data as Tournament;
 }
 
@@ -161,6 +214,7 @@ export async function deleteTournament(tournamentId: string): Promise<void> {
   const client = requireClient();
   const { error } = await client.from('tournaments').delete().eq('id', tournamentId);
   if (error) throw error;
+  invalidateTournamentCache();
 }
 
 // ----------------------------------------------------------------------------
@@ -169,11 +223,17 @@ export async function deleteTournament(tournamentId: string): Promise<void> {
 async function persistTeamLogoBackfills(
   updates: Array<{ id: string; logoUrl: string }>
 ): Promise<void> {
-  if (updates.length === 0) return;
+  const pending = updates.filter((u) => {
+    const key = `${u.id}:${u.logoUrl}`;
+    if (attemptedBackfillKeys.has(key)) return false;
+    attemptedBackfillKeys.add(key);
+    return true;
+  });
+  if (pending.length === 0) return;
   const client = getSupabaseClient();
   if (!client) return;
   await Promise.all(
-    updates.map(async (item) => {
+    pending.map(async (item) => {
       try {
         await client.from('teams').update({ logo_url: item.logoUrl }).eq('id', item.id);
       } catch {
@@ -183,27 +243,61 @@ async function persistTeamLogoBackfills(
   );
 }
 
-export async function resolveTeamLogosMap(): Promise<Record<string, string>> {
+export async function resolveTeamLogosMap(
+  forceRefresh = false
+): Promise<Record<string, string>> {
+  if (!forceRefresh && cachedLogoMap && Date.now() - cachedLogoMap.ts < CACHE_TTL_MS) {
+    return cachedLogoMap.data;
+  }
+  if (!forceRefresh && inFlightLogoMap) {
+    return inFlightLogoMap;
+  }
+
   const client = requireClient();
-  const { data, error } = await client
-    .from('teams')
-    .select('id, logo_url, created_at');
-  if (error) throw error;
-  const assigned = assignUniqueDefaultLogosToTeams((data ?? []) as TeamLogoAssignable[]);
-  void persistTeamLogoBackfills(assigned.backfillUpdates);
-  return assigned.logoById;
+  const req = (async () => {
+    const { data, error } = await client
+      .from('teams')
+      .select('id, logo_url, created_at');
+    if (error) throw error;
+    const assigned = assignUniqueDefaultLogosToTeams((data ?? []) as TeamLogoAssignable[]);
+    cachedLogoMap = { data: assigned.logoById, ts: Date.now() };
+    void persistTeamLogoBackfills(assigned.backfillUpdates);
+    return assigned.logoById;
+  })().finally(() => {
+    inFlightLogoMap = null;
+  });
+
+  inFlightLogoMap = req;
+  return req;
 }
 
-export async function listTeams(): Promise<Team[]> {
+export async function listTeams(forceRefresh = false): Promise<Team[]> {
+  if (!forceRefresh && cachedTeams && Date.now() - cachedTeams.ts < CACHE_TTL_MS) {
+    return cachedTeams.data;
+  }
+  if (!forceRefresh && inFlightTeams) {
+    return inFlightTeams;
+  }
+
   const client = requireClient();
-  const { data, error } = await client
-    .from('teams')
-    .select('*')
-    .order('name', { ascending: true });
-  if (error) throw error;
-  const assigned = assignUniqueDefaultLogosToTeams((data ?? []) as Team[]);
-  void persistTeamLogoBackfills(assigned.backfillUpdates);
-  return assigned.teams;
+  const req = (async () => {
+    const { data, error } = await client
+      .from('teams')
+      .select('*')
+      .order('name', { ascending: true });
+    if (error) throw error;
+    const assigned = assignUniqueDefaultLogosToTeams((data ?? []) as Team[]);
+    const now = Date.now();
+    cachedTeams = { data: assigned.teams, ts: now };
+    cachedLogoMap = { data: assigned.logoById, ts: now };
+    void persistTeamLogoBackfills(assigned.backfillUpdates);
+    return assigned.teams;
+  })().finally(() => {
+    inFlightTeams = null;
+  });
+
+  inFlightTeams = req;
+  return req;
 }
 
 export interface CreateTeamInput {
@@ -216,9 +310,7 @@ export interface CreateTeamInput {
 
 export async function createTeam(input: CreateTeamInput): Promise<Team> {
   const client = requireClient();
-  const {
-    data: { user },
-  } = await client.auth.getUser();
+  const userId = await getCurrentSessionUserId(client);
 
   const shortCode = input.shortCode.trim().toUpperCase();
   if (shortCode.length < 2 || shortCode.length > 6) {
@@ -234,7 +326,7 @@ export async function createTeam(input: CreateTeamInput): Promise<Team> {
     const existingList = (existingRows ?? []) as TeamLogoAssignable[];
     const assignedExisting = assignUniqueDefaultLogosToTeams(existingList);
     if (assignedExisting.backfillUpdates.length > 0) {
-      await persistTeamLogoBackfills(assignedExisting.backfillUpdates);
+      void persistTeamLogoBackfills(assignedExisting.backfillUpdates);
     }
     const nextDefault = pickNextAvailableDefaultLogo(assignedExisting.teams);
     if (!nextDefault) {
@@ -253,12 +345,13 @@ export async function createTeam(input: CreateTeamInput): Promise<Team> {
       logo_url: effectiveLogoUrl,
       home_village: (input.homeVillage ?? '').trim(),
       primary_color: input.primaryColor || '#fbbf24',
-      created_by: user?.id ?? null,
+      created_by: userId,
     })
     .select()
     .single();
 
   if (error) throw error;
+  invalidateTeamCache();
   return data as Team;
 }
 
@@ -271,6 +364,7 @@ export async function updateTeamLogo(teamId: string, logoUrl: string): Promise<T
     .select()
     .single();
   if (error) throw error;
+  invalidateTeamCache();
   return data as Team;
 }
 
@@ -278,6 +372,7 @@ export async function deleteTeam(teamId: string): Promise<void> {
   const client = requireClient();
   const { error } = await client.from('teams').delete().eq('id', teamId);
   if (error) throw error;
+  invalidateTeamCache();
 }
 
 export interface TournamentTeamWithDetails extends TournamentTeam {
@@ -309,28 +404,35 @@ export async function registerTeamInTournament(
   tournamentId: string,
   teamId: string,
   groupName = 'Group A'
-): Promise<void> {
+): Promise<TournamentTeam> {
   const client = requireClient();
-  const { error: ttError } = await client.from('tournament_teams').upsert(
-    {
-      tournament_id: tournamentId,
-      team_id: teamId,
-      group_name: groupName.trim() || 'Group A',
-      is_active: true,
-    },
-    { onConflict: 'tournament_id,team_id' }
-  );
+  const normalizedGroup = groupName.trim() || 'Group A';
+  const [{ data: ttData, error: ttError }, { error: ptError }] = await Promise.all([
+    client
+      .from('tournament_teams')
+      .upsert(
+        {
+          tournament_id: tournamentId,
+          team_id: teamId,
+          group_name: normalizedGroup,
+          is_active: true,
+        },
+        { onConflict: 'tournament_id,team_id' }
+      )
+      .select()
+      .single(),
+    client.from('tournament_points').upsert(
+      {
+        tournament_id: tournamentId,
+        team_id: teamId,
+        group_name: normalizedGroup,
+      },
+      { onConflict: 'tournament_id,team_id', ignoreDuplicates: true }
+    ),
+  ]);
   if (ttError) throw ttError;
-
-  const { error: ptError } = await client.from('tournament_points').upsert(
-    {
-      tournament_id: tournamentId,
-      team_id: teamId,
-      group_name: groupName.trim() || 'Group A',
-    },
-    { onConflict: 'tournament_id,team_id', ignoreDuplicates: true }
-  );
   if (ptError) throw ptError;
+  return ttData as TournamentTeam;
 }
 
 export async function removeTeamFromTournament(
@@ -338,18 +440,20 @@ export async function removeTeamFromTournament(
   teamId: string
 ): Promise<void> {
   const client = requireClient();
-  const { error } = await client
-    .from('tournament_teams')
-    .delete()
-    .eq('tournament_id', tournamentId)
-    .eq('team_id', teamId);
+  const [{ error }, { error: ptError }] = await Promise.all([
+    client
+      .from('tournament_teams')
+      .delete()
+      .eq('tournament_id', tournamentId)
+      .eq('team_id', teamId),
+    client
+      .from('tournament_points')
+      .delete()
+      .eq('tournament_id', tournamentId)
+      .eq('team_id', teamId),
+  ]);
   if (error) throw error;
-
-  await client
-    .from('tournament_points')
-    .delete()
-    .eq('tournament_id', tournamentId)
-    .eq('team_id', teamId);
+  if (ptError) throw ptError;
 }
 
 // ----------------------------------------------------------------------------

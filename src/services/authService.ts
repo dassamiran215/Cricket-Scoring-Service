@@ -24,7 +24,24 @@ const REQUIRED_TABLES = [
   'match_events',
 ] as const;
 
-export async function verifySchemaReadiness(): Promise<SchemaVerificationResult> {
+let cachedSchemaReady: SchemaVerificationResult | null = null;
+
+export function invalidateSchemaCache(): void {
+  cachedSchemaReady = null;
+}
+
+export async function verifySchemaReadiness(
+  forceRefresh = false
+): Promise<SchemaVerificationResult> {
+  if (
+    !forceRefresh &&
+    cachedSchemaReady?.configured &&
+    cachedSchemaReady.connected &&
+    cachedSchemaReady.missingTables.length === 0
+  ) {
+    return cachedSchemaReady;
+  }
+
   const client = getSupabaseClient();
   if (!isSupabaseConfigured || !client) {
     return {
@@ -41,7 +58,7 @@ export async function verifySchemaReadiness(): Promise<SchemaVerificationResult>
       REQUIRED_TABLES.map(async (table) => {
         const { error } = await client
           .from(table)
-          .select('id', { count: 'exact', head: true })
+          .select('id', { head: true })
           .limit(1);
         return { table, error };
       })
@@ -66,12 +83,16 @@ export async function verifySchemaReadiness(): Promise<SchemaVerificationResult>
       }
     }
 
-    return {
+    const result: SchemaVerificationResult = {
       configured: true,
       connected: true,
       missingTables,
       verifiedTables,
     };
+    if (missingTables.length === 0) {
+      cachedSchemaReady = result;
+    }
+    return result;
   };
 
   try {
@@ -162,8 +183,15 @@ export async function fetchCurrentProfile(): Promise<Profile | null> {
   if (!client) return null;
 
   const {
-    data: { user },
-  } = await client.auth.getUser();
+    data: { session },
+  } = await client.auth.getSession();
+  let user = session?.user ?? null;
+  if (!user) {
+    const {
+      data: { user: fetchedUser },
+    } = await client.auth.getUser().catch(() => ({ data: { user: null } }));
+    user = fetchedUser;
+  }
   if (!user) return null;
 
   const { data, error } = await client

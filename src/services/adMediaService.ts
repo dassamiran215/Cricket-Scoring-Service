@@ -83,20 +83,55 @@ export function formatAdFileSize(bytes: number): string {
   return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
 }
 
-export async function listAdMedia(tournamentId?: string | null): Promise<AdMediaItem[]> {
-  const client = requireClient();
-  let query = client
-    .from('ad_media')
-    .select('*')
-    .order('created_at', { ascending: false });
+const AD_CACHE_TTL_MS = 20_000;
+let cachedAllAds: { data: AdMediaItem[]; ts: number } | null = null;
+let inFlightAllAds: Promise<AdMediaItem[]> | null = null;
 
-  if (tournamentId) {
-    query = query.or(`tournament_id.eq.${tournamentId},tournament_id.is.null`);
+export function invalidateAdMediaCache(): void {
+  cachedAllAds = null;
+}
+
+export async function listAdMedia(
+  tournamentId?: string | null,
+  forceRefresh = false
+): Promise<AdMediaItem[]> {
+  if (!tournamentId) {
+    if (!forceRefresh && cachedAllAds && Date.now() - cachedAllAds.ts < AD_CACHE_TTL_MS) {
+      return cachedAllAds.data;
+    }
+    if (!forceRefresh && inFlightAllAds) {
+      return inFlightAllAds;
+    }
   }
 
-  const { data, error } = await query;
-  if (error) throw error;
-  return (data ?? []) as AdMediaItem[];
+  const client = requireClient();
+  const req = (async () => {
+    let query = client
+      .from('ad_media')
+      .select('*')
+      .order('created_at', { ascending: false });
+
+    if (tournamentId) {
+      query = query.or(`tournament_id.eq.${tournamentId},tournament_id.is.null`);
+    }
+
+    const { data, error } = await query;
+    if (error) throw error;
+    const rows = (data ?? []) as AdMediaItem[];
+    if (!tournamentId) {
+      cachedAllAds = { data: rows, ts: Date.now() };
+    }
+    return rows;
+  })().finally(() => {
+    if (!tournamentId) {
+      inFlightAllAds = null;
+    }
+  });
+
+  if (!tournamentId) {
+    inFlightAllAds = req;
+  }
+  return req;
 }
 
 export async function uploadAdMedia(params: {
@@ -206,6 +241,7 @@ export async function uploadAdMedia(params: {
   }
 
   onProgress?.(100);
+  invalidateAdMediaCache();
   return inserted as AdMediaItem;
 }
 
@@ -222,6 +258,7 @@ export async function renameAdMedia(adId: string, newTitle: string): Promise<AdM
     .select('*')
     .single();
   if (error) throw error;
+  invalidateAdMediaCache();
   return data as AdMediaItem;
 }
 
@@ -229,6 +266,7 @@ export async function deleteAdMedia(item: AdMediaItem): Promise<void> {
   const client = requireClient();
   const { error: dbErr } = await client.from('ad_media').delete().eq('id', item.id);
   if (dbErr) throw dbErr;
+  invalidateAdMediaCache();
   await client.storage.from(AD_MEDIA_BUCKET).remove([item.storage_path]).catch(() => {});
 }
 

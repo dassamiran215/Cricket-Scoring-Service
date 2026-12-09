@@ -108,6 +108,7 @@ import { TeamCrest } from './TeamCrest';
 interface AdminDashboardViewProps {
   profile: Profile | null;
   schemaReady: boolean;
+  initialTournaments?: Tournament[];
   selectedTournamentId: string | null;
   onSelectTournament: (id: string | null) => void;
   onOpenMatchSetup: (match: MatchWithTeams) => void;
@@ -123,6 +124,7 @@ interface AdminDashboardViewProps {
 export function AdminDashboardView({
   profile,
   schemaReady,
+  initialTournaments = [],
   selectedTournamentId,
   onSelectTournament,
   onOpenMatchSetup,
@@ -137,7 +139,7 @@ export function AdminDashboardView({
   const isAdmin = profile?.role === 'admin';
   const canCreateMatch = profile?.role === 'admin' || profile?.role === 'scorer';
 
-  const [tournaments, setTournaments] = useState<Tournament[]>([]);
+  const [tournaments, setTournaments] = useState<Tournament[]>(initialTournaments);
   const [allTeams, setAllTeams] = useState<Team[]>([]);
   const [enrolledTeams, setEnrolledTeams] = useState<TournamentTeamWithDetails[]>([]);
   const [matches, setMatches] = useState<MatchWithTeams[]>([]);
@@ -207,16 +209,27 @@ export function AdminDashboardView({
   const [mOvers, setMOvers] = useState(10);
   const [mMaxBowler, setMMaxBowler] = useState(2);
 
-  const loadTournamentsAndTeams = useCallback(async () => {
+  const selectedTournamentIdRef = useRef(selectedTournamentId);
+  selectedTournamentIdRef.current = selectedTournamentId;
+  const hasTournamentsRef = useRef(tournaments.length > 0);
+  hasTournamentsRef.current = tournaments.length > 0;
+
+  const loadTournamentsAndTeams = useCallback(async (forceRefresh = false) => {
     if (!schemaReady) return;
-    setLoading(true);
+    if (!hasTournamentsRef.current) {
+      setLoading(true);
+    }
     setError(null);
     try {
-      const [tList, teamList] = await Promise.all([listTournaments(), listTeams()]);
+      const [tList, teamList] = await Promise.all([
+        listTournaments(forceRefresh),
+        listTeams(forceRefresh),
+      ]);
       setTournaments(tList);
       setAllTeams(teamList);
 
-      if (tList.length > 0 && (!selectedTournamentId || !tList.some((t) => t.id === selectedTournamentId))) {
+      const currentSel = selectedTournamentIdRef.current;
+      if (tList.length > 0 && (!currentSel || !tList.some((t) => t.id === currentSel))) {
         onSelectTournament(tList[0].id);
       }
     } catch (err) {
@@ -224,7 +237,7 @@ export function AdminDashboardView({
     } finally {
       setLoading(false);
     }
-  }, [schemaReady, selectedTournamentId, onSelectTournament]);
+  }, [schemaReady, onSelectTournament]);
 
   const loadTournamentDetails = useCallback(async () => {
     if (!schemaReady || !selectedTournamentId) {
@@ -234,15 +247,15 @@ export function AdminDashboardView({
       return;
     }
     try {
-      const [tt, mList] = await Promise.all([
+      const [tt, mList, ads] = await Promise.all([
         listTournamentTeams(selectedTournamentId),
         listMatchesByTournament(selectedTournamentId),
+        isAdmin ? listAdMedia().catch(() => [] as AdMediaItem[]) : Promise.resolve([] as AdMediaItem[]),
       ]);
       setEnrolledTeams(tt);
       setMatches(mList);
       setMNumber(mList.length + 1);
       if (isAdmin) {
-        const ads = await listAdMedia().catch(() => [] as AdMediaItem[]);
         setAdMediaList(ads);
       }
     } catch (err) {
@@ -530,13 +543,59 @@ export function AdminDashboardView({
   const handleEnrollTeam = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!selectedTournamentId || !teamToEnroll) return;
+
+    const tournamentId = selectedTournamentId;
+    const targetTeamId = teamToEnroll;
+    const targetGroup = enrollGroup.trim() || 'Group A';
+    const teamObj = allTeams.find((t) => t.id === targetTeamId);
+
     setError(null);
+    setTeamToEnroll('');
+
+    if (teamObj) {
+      const optimisticRow: TournamentTeamWithDetails = {
+        id: `optimistic-${targetTeamId}`,
+        tournament_id: tournamentId,
+        team_id: targetTeamId,
+        group_name: targetGroup,
+        squad_player_ids: [],
+        is_active: true,
+        created_at: new Date().toISOString(),
+        team: teamObj,
+      };
+      setEnrolledTeams((prev) =>
+        prev.some((et) => et.team_id === targetTeamId) ? prev : [...prev, optimisticRow]
+      );
+    }
+
     try {
-      await registerTeamInTournament(selectedTournamentId, teamToEnroll, enrollGroup);
-      setTeamToEnroll('');
-      await loadTournamentDetails();
+      const saved = await registerTeamInTournament(tournamentId, targetTeamId, targetGroup);
+      if (teamObj) {
+        setEnrolledTeams((prev) =>
+          prev.map((et) =>
+            et.team_id === targetTeamId ? { ...saved, team: teamObj } : et
+          )
+        );
+      } else {
+        const freshTeams = await listTournamentTeams(tournamentId);
+        setEnrolledTeams(freshTeams);
+      }
     } catch (err) {
+      setEnrolledTeams((prev) => prev.filter((et) => et.team_id !== targetTeamId));
+      setTeamToEnroll(targetTeamId);
       setError(err instanceof Error ? err.message : 'Failed to enroll team.');
+    }
+  };
+
+  const handleRemoveEnrolledTeam = async (tournamentId: string, teamId: string) => {
+    const prevEnrolled = enrolledTeams;
+    setError(null);
+    setEnrolledTeams((prev) => prev.filter((et) => et.team_id !== teamId));
+    try {
+      await removeTeamFromTournament(tournamentId, teamId);
+    } catch (err) {
+      setEnrolledTeams(prevEnrolled);
+      setError(err instanceof Error ? err.message : 'Failed to remove team.');
     }
   };
 
@@ -1001,7 +1060,12 @@ export function AdminDashboardView({
                     void updateTournamentStatus(
                       activeTournament.id,
                       e.target.value as TournamentStatus
-                    ).then(loadTournamentsAndTeams)
+                    ).then((updated) => {
+                      setTournaments((prev) =>
+                        prev.map((t) => (t.id === updated.id ? updated : t))
+                      );
+                      void onTournamentListChanged?.();
+                    })
                   }
                   className="rounded-md border border-slate-700 bg-slate-950 px-2 py-1 text-xs font-semibold text-amber-400 focus:outline-none"
                 >
@@ -1390,11 +1454,7 @@ export function AdminDashboardView({
                       {canRemove && (
                         <button
                           type="button"
-                          onClick={() =>
-                            void removeTeamFromTournament(activeTournament.id, et.team_id).then(
-                              loadTournamentDetails
-                            )
-                          }
+                          onClick={() => void handleRemoveEnrolledTeam(activeTournament.id, et.team_id)}
                           className="p-1.5 text-slate-500 hover:text-red-400"
                           aria-label={`Remove ${et.team.name}`}
                         >
