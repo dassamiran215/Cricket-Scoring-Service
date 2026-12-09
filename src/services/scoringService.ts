@@ -24,6 +24,7 @@ import {
   broadcastChampionCelebration,
   type ChampionCelebrationState,
 } from './publicDisplayService';
+import { resolveTeamLogosMap } from './tournamentService';
 
 function requireClient() {
   const client = getSupabaseClient();
@@ -159,22 +160,39 @@ export async function loadLiveMatchBundle(matchId: string): Promise<LiveMatchBun
     tournament: Tournament;
   };
 
-  const [{ data: playersData, error: playersErr }, { data: inningsData, error: innErr }] =
-    await Promise.all([
-      client
-        .from('players')
-        .select('*')
-        .in('team_id', [matchRow.team_a_id, matchRow.team_b_id])
-        .order('full_name', { ascending: true }),
-      client
-        .from('match_innings')
-        .select('*')
-        .eq('match_id', matchId)
-        .order('innings_number', { ascending: true }),
-    ]);
+  const [
+    { data: playersData, error: playersErr },
+    { data: inningsData, error: innErr },
+    logoById,
+  ] = await Promise.all([
+    client
+      .from('players')
+      .select('*')
+      .in('team_id', [matchRow.team_a_id, matchRow.team_b_id])
+      .order('full_name', { ascending: true }),
+    client
+      .from('match_innings')
+      .select('*')
+      .eq('match_id', matchId)
+      .order('innings_number', { ascending: true }),
+    resolveTeamLogosMap().catch(() => ({} as Record<string, string>)),
+  ]);
 
   if (playersErr) throw playersErr;
   if (innErr) throw innErr;
+
+  if (matchRow.team_a) {
+    matchRow.team_a = {
+      ...matchRow.team_a,
+      logo_url: logoById[matchRow.team_a.id] ?? matchRow.team_a.logo_url ?? '',
+    };
+  }
+  if (matchRow.team_b) {
+    matchRow.team_b = {
+      ...matchRow.team_b,
+      logo_url: logoById[matchRow.team_b.id] ?? matchRow.team_b.logo_url ?? '',
+    };
+  }
 
   const players = (playersData ?? []) as Player[];
   const playersById: Record<string, Player> = {};
@@ -1193,12 +1211,15 @@ export async function finalizeMatchAndStandings(params: {
           .maybeSingle();
         potmName = (pRow as { full_name?: string } | null)?.full_name ?? null;
       }
+      const logoById = await resolveTeamLogosMap().catch(() => ({} as Record<string, string>));
+      const resolvedChampionLogo =
+        logoById[winningTeam.id] ?? winningTeam.logo_url ?? '';
       const celebration: ChampionCelebrationState = {
         matchId: match.id,
         teamId: winningTeam.id,
         teamName: winningTeam.name,
         teamShortCode: winningTeam.short_code,
-        teamLogoUrl: winningTeam.logo_url ?? '',
+        teamLogoUrl: resolvedChampionLogo,
         teamColor: winningTeam.primary_color,
         resultSummary: summary.summaryText,
         playerOfMatchName: potmName,

@@ -1,4 +1,5 @@
 import { useEffect, useState } from 'react';
+import { resolveTeamLogoUrl } from '../lib/defaultTeamLogos';
 
 interface TeamCrestProps {
   name: string;
@@ -22,15 +23,16 @@ export function TeamCrest({
   size = 'md',
 }: TeamCrestProps) {
   const [imgFailed, setImgFailed] = useState(false);
+  const resolvedSrc = resolveTeamLogoUrl(logoUrl);
 
   useEffect(() => {
     setImgFailed(false);
-  }, [logoUrl]);
+  }, [resolvedSrc]);
 
-  if (logoUrl && !imgFailed) {
+  if (resolvedSrc && !imgFailed) {
     return (
       <img
-        src={logoUrl}
+        src={resolvedSrc}
         alt={`${name} crest`}
         referrerPolicy="no-referrer"
         onError={() => setImgFailed(true)}

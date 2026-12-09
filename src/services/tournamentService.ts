@@ -1,3 +1,9 @@
+import {
+  assignUniqueDefaultLogosToTeams,
+  isDefaultTeamLogoToken,
+  pickNextAvailableDefaultLogo,
+  type TeamLogoAssignable,
+} from '../lib/defaultTeamLogos';
 import { getSupabaseClient } from '../lib/supabase';
 import type {
   BattingStyle,
@@ -16,6 +22,9 @@ const SAFE_RASTER_DATA_URL_RE =
 export function sanitizeHttpUrl(raw: string | undefined | null): string {
   const trimmed = (raw ?? '').trim();
   if (!trimmed) return '';
+  if (isDefaultTeamLogoToken(trimmed)) {
+    return trimmed;
+  }
   if (SAFE_RASTER_DATA_URL_RE.test(trimmed)) {
     if (trimmed.length > 750_000) {
       throw new Error('Uploaded logo image is too large. Please choose a smaller PNG or JPG.');
@@ -157,6 +166,34 @@ export async function deleteTournament(tournamentId: string): Promise<void> {
 // ----------------------------------------------------------------------------
 // TEAMS & TOURNAMENT REGISTRATION
 // ----------------------------------------------------------------------------
+async function persistTeamLogoBackfills(
+  updates: Array<{ id: string; logoUrl: string }>
+): Promise<void> {
+  if (updates.length === 0) return;
+  const client = getSupabaseClient();
+  if (!client) return;
+  await Promise.all(
+    updates.map(async (item) => {
+      try {
+        await client.from('teams').update({ logo_url: item.logoUrl }).eq('id', item.id);
+      } catch {
+        // Non-fatal: viewers/scorers without UPDATE RLS still receive resolved logos in memory
+      }
+    })
+  );
+}
+
+export async function resolveTeamLogosMap(): Promise<Record<string, string>> {
+  const client = requireClient();
+  const { data, error } = await client
+    .from('teams')
+    .select('id, logo_url, created_at');
+  if (error) throw error;
+  const assigned = assignUniqueDefaultLogosToTeams((data ?? []) as TeamLogoAssignable[]);
+  void persistTeamLogoBackfills(assigned.backfillUpdates);
+  return assigned.logoById;
+}
+
 export async function listTeams(): Promise<Team[]> {
   const client = requireClient();
   const { data, error } = await client
@@ -164,7 +201,9 @@ export async function listTeams(): Promise<Team[]> {
     .select('*')
     .order('name', { ascending: true });
   if (error) throw error;
-  return (data ?? []) as Team[];
+  const assigned = assignUniqueDefaultLogosToTeams((data ?? []) as Team[]);
+  void persistTeamLogoBackfills(assigned.backfillUpdates);
+  return assigned.teams;
 }
 
 export interface CreateTeamInput {
@@ -186,12 +225,32 @@ export async function createTeam(input: CreateTeamInput): Promise<Team> {
     throw new Error('Team short code must be 2 to 6 characters.');
   }
 
+  let effectiveLogoUrl = sanitizeHttpUrl(input.logoUrl);
+  if (!effectiveLogoUrl) {
+    const { data: existingRows, error: existingErr } = await client
+      .from('teams')
+      .select('id, logo_url, created_at');
+    if (existingErr) throw existingErr;
+    const existingList = (existingRows ?? []) as TeamLogoAssignable[];
+    const assignedExisting = assignUniqueDefaultLogosToTeams(existingList);
+    if (assignedExisting.backfillUpdates.length > 0) {
+      await persistTeamLogoBackfills(assignedExisting.backfillUpdates);
+    }
+    const nextDefault = pickNextAvailableDefaultLogo(assignedExisting.teams);
+    if (!nextDefault) {
+      throw new Error(
+        'All 16 default team logos are already in use by other teams. Please upload a custom PNG or JPG logo.'
+      );
+    }
+    effectiveLogoUrl = nextDefault;
+  }
+
   const { data, error } = await client
     .from('teams')
     .insert({
       name: input.name.trim(),
       short_code: shortCode,
-      logo_url: sanitizeHttpUrl(input.logoUrl),
+      logo_url: effectiveLogoUrl,
       home_village: (input.homeVillage ?? '').trim(),
       primary_color: input.primaryColor || '#fbbf24',
       created_by: user?.id ?? null,
@@ -229,13 +288,21 @@ export async function listTournamentTeams(
   tournamentId: string
 ): Promise<TournamentTeamWithDetails[]> {
   const client = requireClient();
-  const { data, error } = await client
-    .from('tournament_teams')
-    .select('*, team:teams(*)')
-    .eq('tournament_id', tournamentId)
-    .order('created_at', { ascending: true });
+  const [{ data, error }, logoById] = await Promise.all([
+    client
+      .from('tournament_teams')
+      .select('*, team:teams(*)')
+      .eq('tournament_id', tournamentId)
+      .order('created_at', { ascending: true }),
+    resolveTeamLogosMap(),
+  ]);
   if (error) throw error;
-  return (data ?? []) as TournamentTeamWithDetails[];
+  return ((data ?? []) as TournamentTeamWithDetails[]).map((row) => ({
+    ...row,
+    team: row.team
+      ? { ...row.team, logo_url: logoById[row.team.id] ?? row.team.logo_url ?? '' }
+      : row.team,
+  }));
 }
 
 export async function registerTeamInTournament(

@@ -1,3 +1,4 @@
+import { assignUniqueDefaultLogosToTeams } from '../lib/defaultTeamLogos';
 import { getSupabaseClient } from '../lib/supabase';
 import type {
   AdMediaType,
@@ -13,6 +14,7 @@ import type {
   Tournament,
   TournamentPointRow,
 } from '../types/database';
+import { resolveTeamLogosMap } from './tournamentService';
 
 function requireClient() {
   const client = getSupabaseClient();
@@ -1208,27 +1210,36 @@ export function buildWheelLedScreenUrl(
 
 export async function loadLedWheelBundle(tournamentId: string): Promise<LedWheelBundle> {
   const client = requireClient();
-  const [{ data: tData, error: tErr }, { data: ttData, error: ttErr }, { data: mData, error: mErr }] =
-    await Promise.all([
-      client.from('tournaments').select('*').eq('id', tournamentId).single(),
-      client
-        .from('tournament_teams')
-        .select('team:teams(*)')
-        .eq('tournament_id', tournamentId)
-        .order('created_at', { ascending: true }),
-      client
-        .from('matches')
-        .select('*')
-        .eq('tournament_id', tournamentId)
-        .order('match_number', { ascending: true }),
-    ]);
+  const [
+    { data: tData, error: tErr },
+    { data: ttData, error: ttErr },
+    { data: mData, error: mErr },
+    logoById,
+  ] = await Promise.all([
+    client.from('tournaments').select('*').eq('id', tournamentId).single(),
+    client
+      .from('tournament_teams')
+      .select('team:teams(*)')
+      .eq('tournament_id', tournamentId)
+      .order('created_at', { ascending: true }),
+    client
+      .from('matches')
+      .select('*')
+      .eq('tournament_id', tournamentId)
+      .order('match_number', { ascending: true }),
+    resolveTeamLogosMap().catch(() => ({} as Record<string, string>)),
+  ]);
   if (tErr) throw tErr;
   if (ttErr) throw ttErr;
   if (mErr) throw mErr;
 
   const teams = ((ttData ?? []) as unknown as { team: Team | null }[])
     .map((r) => r.team)
-    .filter((t): t is Team => Boolean(t));
+    .filter((t): t is Team => Boolean(t))
+    .map((t) => ({
+      ...t,
+      logo_url: logoById[t.id] ?? t.logo_url ?? '',
+    }));
 
   return {
     tournament: tData as Tournament,
@@ -1289,6 +1300,7 @@ export async function loadLedMatchBundle(matchId: string): Promise<LedMatchBundl
     { data: ptsData, error: ptsErr },
     { data: ttData, error: ttErr },
     { data: allMData, error: allMErr },
+    logoById,
   ] = await Promise.all([
     client
       .from('players')
@@ -1337,6 +1349,7 @@ export async function loadLedMatchBundle(matchId: string): Promise<LedMatchBundl
       .select('*')
       .eq('tournament_id', matchRow.tournament_id)
       .order('match_number', { ascending: true }),
+    resolveTeamLogosMap().catch(() => ({} as Record<string, string>)),
   ]);
 
   if (playersErr) throw playersErr;
@@ -1348,6 +1361,19 @@ export async function loadLedMatchBundle(matchId: string): Promise<LedMatchBundl
   if (ptsErr) throw ptsErr;
   if (ttErr) throw ttErr;
   if (allMErr) throw allMErr;
+
+  if (matchRow.team_a) {
+    matchRow.team_a = {
+      ...matchRow.team_a,
+      logo_url: logoById[matchRow.team_a.id] ?? matchRow.team_a.logo_url ?? '',
+    };
+  }
+  if (matchRow.team_b) {
+    matchRow.team_b = {
+      ...matchRow.team_b,
+      logo_url: logoById[matchRow.team_b.id] ?? matchRow.team_b.logo_url ?? '',
+    };
+  }
 
   const playersById: Record<string, Player> = {};
   for (const p of (playersData ?? []) as Player[]) {
@@ -1397,7 +1423,18 @@ export async function loadLedMatchBundle(matchId: string): Promise<LedMatchBundl
 
   const tournamentTeams = ((ttData ?? []) as unknown as { team: Team | null }[])
     .map((r) => r.team)
-    .filter((t): t is Team => Boolean(t));
+    .filter((t): t is Team => Boolean(t))
+    .map((t) => ({
+      ...t,
+      logo_url: logoById[t.id] ?? t.logo_url ?? '',
+    }));
+
+  const resolvedStandings = ((ptsData ?? []) as TournamentPointWithTeam[]).map((row) => ({
+    ...row,
+    team: row.team
+      ? { ...row.team, logo_url: logoById[row.team.id] ?? row.team.logo_url ?? '' }
+      : row.team,
+  }));
 
   return {
     match: matchRow,
@@ -1408,7 +1445,7 @@ export async function loadLedMatchBundle(matchId: string): Promise<LedMatchBundl
     inningsBundles,
     activeInningsBundle,
     recentEvents: (evtData ?? []) as MatchEvent[],
-    standings: (ptsData ?? []) as TournamentPointWithTeam[],
+    standings: resolvedStandings,
     tournamentTeams,
     tournamentMatches: (allMData ?? []) as Match[],
   };
@@ -1459,8 +1496,9 @@ export async function loadTournamentStats(tournamentId: string): Promise<Tournam
   if (ttErr) throw ttErr;
   if (playerErr) throw playerErr;
 
+  const assignedTeams = assignUniqueDefaultLogosToTeams((teamsData ?? []) as Team[]);
   const teamsById = new Map<string, Team>();
-  for (const t of (teamsData ?? []) as Team[]) {
+  for (const t of assignedTeams.teams) {
     teamsById.set(t.id, t);
   }
 
@@ -1632,9 +1670,14 @@ export async function loadTournamentStats(tournamentId: string): Promise<Tournam
     });
   }
 
+  const resolvedStandings = ((ptsData ?? []) as TournamentPointWithTeam[]).map((row) => ({
+    ...row,
+    team: row.team ? (teamsById.get(row.team.id) ?? row.team) : row.team,
+  }));
+
   return {
     tournament: tournamentData as Tournament,
-    standings: (ptsData ?? []) as TournamentPointWithTeam[],
+    standings: resolvedStandings,
     tournamentTeams,
     tournamentMatches: (matchesData ?? []) as Match[],
     battingLeaders,

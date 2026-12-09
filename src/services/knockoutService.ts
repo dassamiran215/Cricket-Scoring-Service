@@ -12,6 +12,7 @@ import { getSupabaseClient } from '../lib/supabase';
 import type { Match, Team, Tournament } from '../types/database';
 import { createMatchFixture } from './matchService';
 import { broadcastFinalistsReveal } from './publicDisplayService';
+import { resolveTeamLogosMap } from './tournamentService';
 
 function requireClient() {
   const client = getSupabaseClient();
@@ -148,8 +149,15 @@ export async function createFinalMatchFromSemiWinners(params: {
       });
       await broadcastWheelDrawState(tournament.id, null);
     }
-    const teamA = enrolledTeams.find((t) => t.id === existingFinal.team_a_id) ?? null;
-    const teamB = enrolledTeams.find((t) => t.id === existingFinal.team_b_id) ?? null;
+    const logoById = await resolveTeamLogosMap().catch(() => ({} as Record<string, string>));
+    const rawTeamA = enrolledTeams.find((t) => t.id === existingFinal.team_a_id) ?? null;
+    const rawTeamB = enrolledTeams.find((t) => t.id === existingFinal.team_b_id) ?? null;
+    const teamA = rawTeamA
+      ? { ...rawTeamA, logo_url: logoById[rawTeamA.id] ?? rawTeamA.logo_url ?? '' }
+      : null;
+    const teamB = rawTeamB
+      ? { ...rawTeamB, logo_url: logoById[rawTeamB.id] ?? rawTeamB.logo_url ?? '' }
+      : null;
     if (teamA && teamB && existingFinal.status === 'scheduled') {
       await broadcastFinalistsReveal({
         tournamentId: tournament.id,
@@ -257,8 +265,15 @@ export async function createFinalMatchFromSemiWinners(params: {
 
   await broadcastWheelDrawState(tournament.id, null);
 
-  const teamA = enrolledTeams.find((t) => t.id === teamAId) ?? null;
-  const teamB = enrolledTeams.find((t) => t.id === teamBId) ?? null;
+  const logoById = await resolveTeamLogosMap().catch(() => ({} as Record<string, string>));
+  const rawTeamA = enrolledTeams.find((t) => t.id === teamAId) ?? null;
+  const rawTeamB = enrolledTeams.find((t) => t.id === teamBId) ?? null;
+  const teamA = rawTeamA
+    ? { ...rawTeamA, logo_url: logoById[rawTeamA.id] ?? rawTeamA.logo_url ?? '' }
+    : null;
+  const teamB = rawTeamB
+    ? { ...rawTeamB, logo_url: logoById[rawTeamB.id] ?? rawTeamB.logo_url ?? '' }
+    : null;
   if (teamA && teamB) {
     await broadcastFinalistsReveal({
       tournamentId: tournament.id,

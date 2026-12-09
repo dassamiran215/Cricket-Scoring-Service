@@ -12,6 +12,7 @@ import {
   parseTournamentLedConfig,
   persistTournamentLedConfig,
 } from './publicDisplayService';
+import { resolveTeamLogosMap } from './tournamentService';
 
 function requireClient() {
   const client = getSupabaseClient();
@@ -29,17 +30,28 @@ export async function listMatchesByTournament(
   tournamentId: string
 ): Promise<MatchWithTeams[]> {
   const client = requireClient();
-  const { data, error } = await client
-    .from('matches')
-    .select(
-      '*, team_a:teams!matches_team_a_id_fkey(*), team_b:teams!matches_team_b_id_fkey(*), innings:match_innings(*)'
-    )
-    .eq('tournament_id', tournamentId)
-    .order('match_number', { ascending: true })
-    .order('created_at', { ascending: true });
+  const [{ data, error }, logoById] = await Promise.all([
+    client
+      .from('matches')
+      .select(
+        '*, team_a:teams!matches_team_a_id_fkey(*), team_b:teams!matches_team_b_id_fkey(*), innings:match_innings(*)'
+      )
+      .eq('tournament_id', tournamentId)
+      .order('match_number', { ascending: true })
+      .order('created_at', { ascending: true }),
+    resolveTeamLogosMap().catch(() => ({} as Record<string, string>)),
+  ]);
 
   if (error) throw error;
-  return (data ?? []) as MatchWithTeams[];
+  return ((data ?? []) as MatchWithTeams[]).map((match) => ({
+    ...match,
+    team_a: match.team_a
+      ? { ...match.team_a, logo_url: logoById[match.team_a.id] ?? match.team_a.logo_url ?? '' }
+      : match.team_a,
+    team_b: match.team_b
+      ? { ...match.team_b, logo_url: logoById[match.team_b.id] ?? match.team_b.logo_url ?? '' }
+      : match.team_b,
+  }));
 }
 
 export interface CreateMatchFixtureInput {

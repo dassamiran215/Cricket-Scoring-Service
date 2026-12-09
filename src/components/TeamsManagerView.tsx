@@ -336,7 +336,7 @@ export function TeamsManagerView({ profile, schemaReady }: TeamsManagerViewProps
               <label className="inline-flex min-w-0 flex-1 cursor-pointer items-center gap-2 text-xs font-semibold text-slate-200 hover:text-amber-300">
                 <ImagePlus className="h-4 w-4 shrink-0 text-amber-400" />
                 <span className="truncate">
-                  {logoFileName ? logoFileName : 'Upload PNG / JPG'}
+                  {logoFileName ? logoFileName : 'Upload PNG / JPG (auto logo if empty)'}
                 </span>
                 <input
                   type="file"
