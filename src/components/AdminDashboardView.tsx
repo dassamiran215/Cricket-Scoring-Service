@@ -1,17 +1,23 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
+  BarChart3,
   CalendarPlus,
   Cast,
   Check,
   Copy,
   Dices,
+  Film,
   Image as ImageIcon,
   Lock,
+  Megaphone,
   Monitor,
+  Pencil,
   Play,
   Plus,
   SlidersHorizontal,
+  Sparkles,
+  Square,
   Trash2,
   Trophy,
   Unlock,
@@ -29,8 +35,10 @@ import {
 import {
   closeActiveWheelDraw,
   commitWheelSpinStep,
+  createFinalMatchFromSemiWinners,
   lockRound1AndOpenWheel,
   openNextRoundWheel,
+  setTournamentFormatMode,
 } from '../services/knockoutService';
 import {
   createMatchFixture,
@@ -45,9 +53,19 @@ import {
   buildLedScreenUrl,
   buildTournamentCastUrl,
   buildWheelLedScreenUrl,
+  cancelStatusCast,
+  dismissChampionCelebration,
+  dismissFinalistsReveal,
+  parseChampionCelebration,
+  parseFinalistsReveal,
   parseTournamentLedConfig,
   persistTournamentBrandLogo,
   persistTournamentLedConfig,
+  subscribeLedConfig,
+  triggerStatusCast,
+  type ActiveAdTakeover,
+  type ChampionCelebrationState,
+  type FinalistsRevealState,
   type LedDisplayScale,
   type LedScreenType,
 } from '../services/publicDisplayService';
@@ -63,7 +81,17 @@ import {
   updateTournamentStatus,
   type TournamentTeamWithDetails,
 } from '../services/tournamentService';
+import {
+  ACCEPTED_AD_FILE_INPUT,
+  deleteAdMedia,
+  formatAdFileSize,
+  listAdMedia,
+  pushAdTakeover,
+  renameAdMedia,
+  uploadAdMedia,
+} from '../services/adMediaService';
 import type {
+  AdMediaItem,
   MatchFormat,
   MatchStage,
   Profile,
@@ -85,6 +113,11 @@ interface AdminDashboardViewProps {
   onOpenMatchSetup: (match: MatchWithTeams) => void;
   onScoreMatch: (matchId: string) => void;
   onTournamentListChanged?: () => Promise<void> | void;
+  focusWheelSignal?: number;
+  activeAd?: ActiveAdTakeover | null;
+  cancellingAd?: boolean;
+  onOpenPushAd?: () => void;
+  onCancelAd?: () => void;
 }
 
 export function AdminDashboardView({
@@ -95,6 +128,11 @@ export function AdminDashboardView({
   onOpenMatchSetup,
   onScoreMatch,
   onTournamentListChanged,
+  focusWheelSignal = 0,
+  activeAd = null,
+  cancellingAd = false,
+  onOpenPushAd,
+  onCancelAd,
 }: AdminDashboardViewProps) {
   const isAdmin = profile?.role === 'admin';
   const canCreateMatch = profile?.role === 'admin' || profile?.role === 'scorer';
@@ -117,6 +155,26 @@ export function AdminDashboardView({
   const [savingBrandLogo, setSavingBrandLogo] = useState(false);
   const [remoteMatch, setRemoteMatch] = useState<MatchWithTeams | null>(null);
   const [copiedCastLink, setCopiedCastLink] = useState(false);
+
+  // Admin-only Advertisement Media Library state
+  const [adMediaList, setAdMediaList] = useState<AdMediaItem[]>([]);
+  const [adTitleInput, setAdTitleInput] = useState('');
+  const [adUploadProgress, setAdUploadProgress] = useState<number | null>(null);
+  const [adUploadSuccess, setAdUploadSuccess] = useState<string | null>(null);
+  const [adError, setAdError] = useState<string | null>(null);
+  const [editingAdId, setEditingAdId] = useState<string | null>(null);
+  const [editingAdTitle, setEditingAdTitle] = useState('');
+  const [busyAdId, setBusyAdId] = useState<string | null>(null);
+  const [switchingMode, setSwitchingMode] = useState(false);
+  const [openingWheel, setOpeningWheel] = useState(false);
+  const [creatingFinalMatch, setCreatingFinalMatch] = useState(false);
+  const [ledStatusCast, setLedStatusCast] = useState(false);
+  const [finalistsReveal, setFinalistsReveal] = useState<FinalistsRevealState | null>(null);
+  const [championCelebration, setChampionCelebration] =
+    useState<ChampionCelebrationState | null>(null);
+  const [castingStatusBusy, setCastingStatusBusy] = useState(false);
+  const [dismissingOverlay, setDismissingOverlay] = useState<'finalists' | 'champion' | null>(null);
+  const wheelSectionRef = useRef<HTMLDivElement | null>(null);
 
   // Create tournament form
   const [showNewTournament, setShowNewTournament] = useState(false);
@@ -172,6 +230,7 @@ export function AdminDashboardView({
     if (!schemaReady || !selectedTournamentId) {
       setEnrolledTeams([]);
       setMatches([]);
+      setAdMediaList([]);
       return;
     }
     try {
@@ -182,10 +241,14 @@ export function AdminDashboardView({
       setEnrolledTeams(tt);
       setMatches(mList);
       setMNumber(mList.length + 1);
+      if (isAdmin) {
+        const ads = await listAdMedia().catch(() => [] as AdMediaItem[]);
+        setAdMediaList(ads);
+      }
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Failed to load tournament details.');
     }
-  }, [schemaReady, selectedTournamentId]);
+  }, [schemaReady, selectedTournamentId, isAdmin]);
 
   useEffect(() => {
     void loadTournamentsAndTeams();
@@ -210,7 +273,31 @@ export function AdminDashboardView({
       setLedSoundEnabled(savedLed.soundEnabled);
       setLedSoundVolume(savedLed.soundVolume);
       setBrandLogoInput(savedLed.brandLogoUrl);
+      setLedStatusCast(savedLed.statusCast);
+      setFinalistsReveal(savedLed.finalistsReveal);
+      setChampionCelebration(savedLed.championCelebration);
     }
+  }, [activeTournament]);
+
+  useEffect(() => {
+    if (!activeTournament) {
+      setLedStatusCast(false);
+      setFinalistsReveal(null);
+      setChampionCelebration(null);
+      return;
+    }
+    const unsub = subscribeLedConfig(activeTournament.id, (cfg) => {
+      if (typeof cfg.statusCast === 'boolean') {
+        setLedStatusCast(cfg.statusCast);
+      }
+      if ('finalistsReveal' in cfg) {
+        setFinalistsReveal(parseFinalistsReveal(cfg.finalistsReveal));
+      }
+      if ('championCelebration' in cfg) {
+        setChampionCelebration(parseChampionCelebration(cfg.championCelebration));
+      }
+    });
+    return () => unsub();
   }, [activeTournament]);
 
   const handleUpdateBackendLedConfig = (
@@ -236,7 +323,17 @@ export function AdminDashboardView({
       void broadcastLedConfig(m.id, cfg);
     }
     if (isAdmin) {
-      void persistTournamentLedConfig(activeTournament.id, activeTournament.rules_json, cfg);
+      void persistTournamentLedConfig(activeTournament.id, activeTournament.rules_json, cfg)
+        .then((nextRules) => {
+          if (nextRules) {
+            setTournaments((prev) =>
+              prev.map((t) =>
+                t.id === activeTournament.id ? { ...t, rules_json: nextRules } : t
+              )
+            );
+          }
+        })
+        .catch(() => {});
     }
   };
 
@@ -303,6 +400,67 @@ export function AdminDashboardView({
       img.src = dataUrl;
     };
     reader.readAsDataURL(file);
+  };
+
+  const handleUploadAdFile = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file || !activeTournament || !isAdmin) return;
+    setAdError(null);
+    setAdUploadSuccess(null);
+    setAdUploadProgress(1);
+    try {
+      const uploaded = await uploadAdMedia({
+        tournamentId: activeTournament.id,
+        file,
+        customTitle: adTitleInput,
+        onProgress: (pct) => setAdUploadProgress(pct),
+      });
+      setAdMediaList((prev) => [uploaded, ...prev]);
+      setAdTitleInput('');
+      setAdUploadSuccess(`Upload Complete: "${uploaded.title}"`);
+    } catch (err) {
+      setAdError(err instanceof Error ? err.message : 'Failed to upload advertisement.');
+    } finally {
+      setAdUploadProgress(null);
+    }
+  };
+
+  const handleSaveRenameAd = async (adId: string) => {
+    if (!isAdmin) return;
+    const trimmed = editingAdTitle.trim();
+    if (!trimmed) {
+      setAdError('Advertisement name cannot be empty.');
+      return;
+    }
+    setBusyAdId(adId);
+    setAdError(null);
+    try {
+      const updated = await renameAdMedia(adId, trimmed);
+      setAdMediaList((prev) => prev.map((item) => (item.id === adId ? updated : item)));
+      setEditingAdId(null);
+    } catch (err) {
+      setAdError(err instanceof Error ? err.message : 'Failed to rename advertisement.');
+    } finally {
+      setBusyAdId(null);
+    }
+  };
+
+  const handleDeleteAd = async (ad: AdMediaItem) => {
+    if (!isAdmin) return;
+    setBusyAdId(ad.id);
+    setAdError(null);
+    try {
+      await deleteAdMedia(ad);
+      setAdMediaList((prev) => prev.filter((item) => item.id !== ad.id));
+      if (editingAdId === ad.id) {
+        setEditingAdId(null);
+      }
+    } catch (err) {
+      setAdError(err instanceof Error ? err.message : 'Failed to delete advertisement.');
+    } finally {
+      setBusyAdId(null);
+    }
   };
 
   const handleFormatChange = (fmt: MatchFormat, target: 'tournament' | 'match') => {
@@ -459,8 +617,30 @@ export function AdminDashboardView({
     return map;
   }, [enrolledTeams]);
 
+  useEffect(() => {
+    if (focusWheelSignal > 0 && wheelSectionRef.current) {
+      wheelSectionRef.current.scrollIntoView({ behavior: 'smooth', block: 'center' });
+    }
+  }, [focusWheelSignal, activeTournament?.id]);
+
+  const handleSwitchFormatMode = async (nextMode: TournamentFormatMode) => {
+    if (!activeTournament || !canCreateMatch) return;
+    setSwitchingMode(true);
+    setError(null);
+    try {
+      const updated = await setTournamentFormatMode(activeTournament, nextMode);
+      setTournaments((prev) => prev.map((t) => (t.id === updated.id ? updated : t)));
+      await onTournamentListChanged?.();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to switch tournament mode.');
+    } finally {
+      setSwitchingMode(false);
+    }
+  };
+
   const handleOpenWheel = async () => {
-    if (!activeTournament || !knockoutProgress) return;
+    if (!activeTournament || !knockoutProgress || !canCreateMatch) return;
+    setOpeningWheel(true);
     setError(null);
     try {
       const updated = !knockoutProgress.state.round1Locked
@@ -476,13 +656,39 @@ export function AdminDashboardView({
           });
       setTournaments((prev) => prev.map((t) => (t.id === updated.id ? updated : t)));
       await loadTournamentDetails();
+      window.setTimeout(() => {
+        wheelSectionRef.current?.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+      }, 60);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Unable to start lottery wheel draw.');
+    } finally {
+      setOpeningWheel(false);
+    }
+  };
+
+  const handleCreateFinalMatch = async () => {
+    if (!activeTournament || !canCreateMatch) return;
+    setCreatingFinalMatch(true);
+    setError(null);
+    try {
+      const res = await createFinalMatchFromSemiWinners({
+        tournament: activeTournament,
+        enrolledTeams: enrolledTeams.map((et) => et.team),
+        matches,
+      });
+      setTournaments((prev) =>
+        prev.map((t) => (t.id === res.tournament.id ? res.tournament : t))
+      );
+      await loadTournamentDetails();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Unable to create Final match.');
+    } finally {
+      setCreatingFinalMatch(false);
     }
   };
 
   const handleSpinWheelPick = async (chosenIndex: number) => {
-    if (!activeTournament) return;
+    if (!activeTournament || !canCreateMatch) return;
     setError(null);
     try {
       const res = await commitWheelSpinStep({
@@ -498,7 +704,7 @@ export function AdminDashboardView({
   };
 
   const handleAutoCompleteWheel = async () => {
-    if (!activeTournament) return;
+    if (!activeTournament || !canCreateMatch) return;
     setError(null);
     try {
       let currentT = activeTournament;
@@ -531,7 +737,7 @@ export function AdminDashboardView({
   };
 
   const handleCloseWheel = async () => {
-    if (!activeTournament) return;
+    if (!activeTournament || !canCreateMatch) return;
     setError(null);
     try {
       const updated = await closeActiveWheelDraw(activeTournament);
@@ -862,6 +1068,231 @@ export function AdminDashboardView({
             )}
 
             {isAdmin && (
+              <div className="space-y-3 rounded-lg border border-slate-800 bg-slate-950/70 p-3">
+                <div className="flex items-center justify-between gap-2">
+                  <div>
+                    <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-slate-200">
+                      <Film className="h-3.5 w-3.5 text-rose-400" />
+                      Stadium Ads &amp; Media (Admin Only)
+                    </span>
+                    <p className="text-[10px] text-slate-400">
+                      MP4, M4V, MOV, WebM, GIF, Lottie JSON, PNG, JPG, WebP
+                    </p>
+                  </div>
+                  <label
+                    className={`inline-flex min-h-[30px] cursor-pointer items-center gap-1 rounded-md bg-rose-500 px-2.5 text-[11px] font-bold text-white transition hover:bg-rose-400 ${
+                      adUploadProgress !== null ? 'pointer-events-none opacity-60' : ''
+                    }`}
+                  >
+                    <Upload className="h-3 w-3" />
+                    {adUploadProgress !== null ? `Uploading ${adUploadProgress}%` : 'Upload Ad'}
+                    <input
+                      type="file"
+                      accept={ACCEPTED_AD_FILE_INPUT}
+                      disabled={adUploadProgress !== null}
+                      onChange={(ev) => void handleUploadAdFile(ev)}
+                      className="sr-only"
+                    />
+                  </label>
+                </div>
+
+                <input
+                  type="text"
+                  value={adTitleInput}
+                  onChange={(e) => setAdTitleInput(e.target.value)}
+                  placeholder="Optional ad name before selecting file..."
+                  className="min-h-[34px] w-full rounded-md border border-slate-700 bg-slate-950 px-2.5 text-[11px] text-white placeholder-slate-500 focus:border-rose-400 focus:outline-none"
+                />
+
+                {adUploadProgress !== null && (
+                  <div className="space-y-1">
+                    <div className="flex items-center justify-between text-[10px] font-bold text-slate-300">
+                      <span>Uploading to Backend Storage...</span>
+                      <span className="font-mono-num text-amber-300">{adUploadProgress}%</span>
+                    </div>
+                    <div className="h-2 w-full overflow-hidden rounded-full bg-slate-800">
+                      <div
+                        className="h-full rounded-full bg-gradient-to-r from-rose-500 to-amber-400 transition-all duration-150"
+                        style={{ width: `${adUploadProgress}%` }}
+                      />
+                    </div>
+                  </div>
+                )}
+
+                {adUploadSuccess && (
+                  <div className="flex items-center gap-1.5 rounded-md border border-emerald-500/40 bg-emerald-950/30 px-2.5 py-1.5 text-[11px] font-semibold text-emerald-200">
+                    <Check className="h-3.5 w-3.5 shrink-0 text-emerald-400" />
+                    <span>{adUploadSuccess}</span>
+                  </div>
+                )}
+
+                {adError && (
+                  <div className="rounded-md border border-red-500/40 bg-red-950/30 px-2.5 py-1.5 text-[11px] text-red-200">
+                    {adError}
+                  </div>
+                )}
+
+                {adMediaList.length === 0 ? (
+                  <p className="text-[11px] text-slate-500">
+                    No ads uploaded yet. Uploaded files appear in Push Ad on every LED controller.
+                  </p>
+                ) : (
+                  <div className="max-h-56 space-y-1.5 overflow-y-auto pr-0.5">
+                    {adMediaList.map((ad) => {
+                      const isEditing = editingAdId === ad.id;
+                      const isBusy = busyAdId === ad.id;
+                      return (
+                        <div
+                          key={ad.id}
+                          className="flex items-center justify-between gap-2 rounded-md border border-slate-800 bg-slate-900/70 px-2 py-1.5"
+                        >
+                          <div className="flex min-w-0 flex-1 items-center gap-2">
+                            {ad.media_type === 'video' ? (
+                              <Film className="h-3.5 w-3.5 shrink-0 text-sky-400" />
+                            ) : ad.media_type === 'animation' ? (
+                              <Sparkles className="h-3.5 w-3.5 shrink-0 text-amber-400" />
+                            ) : (
+                              <ImageIcon className="h-3.5 w-3.5 shrink-0 text-emerald-400" />
+                            )}
+
+                            {isEditing ? (
+                              <div className="flex min-w-0 flex-1 items-center gap-1">
+                                <input
+                                  type="text"
+                                  value={editingAdTitle}
+                                  onChange={(e) => setEditingAdTitle(e.target.value)}
+                                  onKeyDown={(e) => {
+                                    if (e.key === 'Enter') {
+                                      e.preventDefault();
+                                      void handleSaveRenameAd(ad.id);
+                                    } else if (e.key === 'Escape') {
+                                      setEditingAdId(null);
+                                    }
+                                  }}
+                                  className="min-h-[26px] min-w-0 flex-1 rounded border border-amber-400 bg-slate-950 px-1.5 text-[11px] text-white focus:outline-none"
+                                  autoFocus
+                                />
+                                <button
+                                  type="button"
+                                  disabled={isBusy}
+                                  onClick={() => void handleSaveRenameAd(ad.id)}
+                                  className="inline-flex h-6 items-center rounded bg-amber-400 px-1.5 text-[10px] font-bold text-slate-950"
+                                >
+                                  Save
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => setEditingAdId(null)}
+                                  className="inline-flex h-6 items-center rounded border border-slate-700 px-1.5 text-[10px] text-slate-300"
+                                >
+                                  Esc
+                                </button>
+                              </div>
+                            ) : (
+                              <div className="min-w-0">
+                                <p className="truncate text-[11px] font-semibold text-white">
+                                  {ad.title}
+                                </p>
+                                <p className="text-[10px] text-slate-400">
+                                  {ad.media_type.toUpperCase()} · {formatAdFileSize(ad.file_size_bytes)}
+                                </p>
+                              </div>
+                            )}
+                          </div>
+
+                          {!isEditing && (
+                            <div className="flex shrink-0 items-center gap-1">
+                              {activeAd?.id === ad.id && onCancelAd ? (
+                                <button
+                                  type="button"
+                                  disabled={cancellingAd}
+                                  onClick={onCancelAd}
+                                  title="Stop playing ad on LED screen"
+                                  className="inline-flex h-6 items-center gap-1 rounded bg-rose-500 px-2 text-[10px] font-extrabold text-white hover:bg-rose-400 disabled:opacity-60"
+                                >
+                                  <Square className="h-2.5 w-2.5 fill-current" />
+                                  Stop
+                                </button>
+                              ) : (
+                                activeTournament && (
+                                  <button
+                                    type="button"
+                                    disabled={isBusy}
+                                    onClick={async () => {
+                                      setBusyAdId(ad.id);
+                                      setAdError(null);
+                                      try {
+                                        const targetMatchId =
+                                          matches.find(
+                                            (m) => m.status === 'live' || m.status === 'innings_break'
+                                          )?.id ||
+                                          matches[0]?.id ||
+                                          null;
+                                        const { nextRules } = await pushAdTakeover({
+                                          tournamentId: activeTournament.id,
+                                          matchId: targetMatchId,
+                                          ad,
+                                          rulesJson: activeTournament.rules_json,
+                                        });
+                                        if (nextRules) {
+                                          setTournaments((prev) =>
+                                            prev.map((t) =>
+                                              t.id === activeTournament.id
+                                                ? { ...t, rules_json: nextRules }
+                                                : t
+                                            )
+                                          );
+                                        }
+                                      } catch (err) {
+                                        setAdError(
+                                          err instanceof Error
+                                            ? err.message
+                                            : 'Failed to push advertisement.'
+                                        );
+                                      } finally {
+                                        setBusyAdId(null);
+                                      }
+                                    }}
+                                    title="Show advertisement on LED screen now"
+                                    className="inline-flex h-6 items-center gap-1 rounded bg-amber-400 px-2 text-[10px] font-extrabold text-slate-950 hover:bg-amber-300 disabled:opacity-60"
+                                  >
+                                    <Play className="h-2.5 w-2.5 fill-current" />
+                                    Show
+                                  </button>
+                                )
+                              )}
+                              <button
+                                type="button"
+                                disabled={isBusy}
+                                onClick={() => {
+                                  setEditingAdId(ad.id);
+                                  setEditingAdTitle(ad.title);
+                                }}
+                                title="Rename advertisement"
+                                className="inline-flex h-6 w-6 items-center justify-center rounded text-slate-400 hover:bg-slate-800 hover:text-amber-300"
+                              >
+                                <Pencil className="h-3 w-3" />
+                              </button>
+                              <button
+                                type="button"
+                                disabled={isBusy}
+                                onClick={() => void handleDeleteAd(ad)}
+                                title="Delete advertisement"
+                                className="inline-flex h-6 w-6 items-center justify-center rounded text-slate-400 hover:bg-slate-800 hover:text-red-400"
+                              >
+                                <Trash2 className="h-3 w-3" />
+                              </button>
+                            </div>
+                          )}
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
+              </div>
+            )}
+
+            {isAdmin && (
               knockoutProgress && !knockoutProgress.canAddOrRemoveTeams ? (
                 <div className="rounded-lg border border-amber-500/30 bg-amber-950/20 px-3 py-2.5 text-xs text-amber-200">
                   <p className="inline-flex items-center gap-1.5 font-bold">
@@ -1139,6 +1570,157 @@ export function AdminDashboardView({
                       <Cast className="h-3.5 w-3.5" />
                       Cast LED
                     </a>
+                    <button
+                      type="button"
+                      disabled={castingStatusBusy}
+                      onClick={async () => {
+                        const targetMatchId =
+                          matches.find((m) => m.status === 'live' || m.status === 'innings_break')?.id ||
+                          matches[0]?.id;
+                        setCastingStatusBusy(true);
+                        setError(null);
+                        try {
+                          if (ledStatusCast) {
+                            const { nextRules } = await cancelStatusCast({
+                              tournamentId: activeTournament.id,
+                              matchId: targetMatchId,
+                              rulesJson: activeTournament.rules_json,
+                            });
+                            setLedStatusCast(false);
+                            if (nextRules) {
+                              setTournaments((prev) =>
+                                prev.map((t) =>
+                                  t.id === activeTournament.id ? { ...t, rules_json: nextRules } : t
+                                )
+                              );
+                            }
+                          } else {
+                            const { nextRules } = await triggerStatusCast({
+                              tournamentId: activeTournament.id,
+                              matchId: targetMatchId,
+                              rulesJson: activeTournament.rules_json,
+                            });
+                            setLedStatusCast(true);
+                            if (nextRules) {
+                              setTournaments((prev) =>
+                                prev.map((t) =>
+                                  t.id === activeTournament.id ? { ...t, rules_json: nextRules } : t
+                                )
+                              );
+                            }
+                          }
+                        } catch (err) {
+                          setError(
+                            err instanceof Error ? err.message : 'Unable to toggle Status cast.'
+                          );
+                        } finally {
+                          setCastingStatusBusy(false);
+                        }
+                      }}
+                      className={`inline-flex min-h-[30px] items-center gap-1 rounded-lg px-2.5 text-[11px] font-extrabold transition disabled:opacity-60 whitespace-nowrap ${
+                        ledStatusCast
+                          ? 'bg-emerald-500 text-slate-950 hover:bg-emerald-400'
+                          : 'border border-sky-400/50 bg-sky-500/15 text-sky-200 hover:bg-sky-500/25'
+                      }`}
+                    >
+                      {ledStatusCast ? (
+                        <Square className="h-2.5 w-2.5 fill-current" />
+                      ) : (
+                        <BarChart3 className="h-3.5 w-3.5" />
+                      )}
+                      {castingStatusBusy
+                        ? 'Updating...'
+                        : ledStatusCast
+                          ? 'Cancel Status'
+                          : 'Cast Status'}
+                    </button>
+                    {finalistsReveal && (
+                      <button
+                        type="button"
+                        disabled={dismissingOverlay === 'finalists'}
+                        onClick={async () => {
+                          const targetMatchId =
+                            matches.find((m) => m.status === 'live' || m.status === 'innings_break')?.id ||
+                            matches[0]?.id;
+                          setDismissingOverlay('finalists');
+                          try {
+                            const { nextRules } = await dismissFinalistsReveal({
+                              tournamentId: activeTournament.id,
+                              matchId: targetMatchId,
+                              rulesJson: activeTournament.rules_json,
+                            });
+                            setFinalistsReveal(null);
+                            if (nextRules) {
+                              setTournaments((prev) =>
+                                prev.map((t) =>
+                                  t.id === activeTournament.id ? { ...t, rules_json: nextRules } : t
+                                )
+                              );
+                            }
+                          } finally {
+                            setDismissingOverlay(null);
+                          }
+                        }}
+                        className="inline-flex min-h-[30px] items-center gap-1 rounded-lg bg-amber-400 px-2.5 text-[11px] font-extrabold text-slate-950 hover:bg-amber-300 disabled:opacity-60 whitespace-nowrap"
+                      >
+                        <Square className="h-2.5 w-2.5 fill-current" />
+                        {dismissingOverlay === 'finalists' ? 'Hiding...' : 'Hide Finalists'}
+                      </button>
+                    )}
+                    {championCelebration && (
+                      <button
+                        type="button"
+                        disabled={dismissingOverlay === 'champion'}
+                        onClick={async () => {
+                          const targetMatchId =
+                            matches.find((m) => m.status === 'live' || m.status === 'innings_break')?.id ||
+                            matches[0]?.id;
+                          setDismissingOverlay('champion');
+                          try {
+                            const { nextRules } = await dismissChampionCelebration({
+                              tournamentId: activeTournament.id,
+                              matchId: targetMatchId,
+                              rulesJson: activeTournament.rules_json,
+                            });
+                            setChampionCelebration(null);
+                            if (nextRules) {
+                              setTournaments((prev) =>
+                                prev.map((t) =>
+                                  t.id === activeTournament.id ? { ...t, rules_json: nextRules } : t
+                                )
+                              );
+                            }
+                          } finally {
+                            setDismissingOverlay(null);
+                          }
+                        }}
+                        className="inline-flex min-h-[30px] items-center gap-1 rounded-lg bg-amber-500 px-2.5 text-[11px] font-extrabold text-slate-950 hover:bg-amber-400 disabled:opacity-60 whitespace-nowrap"
+                      >
+                        <Trophy className="h-3.5 w-3.5" />
+                        {dismissingOverlay === 'champion' ? 'Stopping...' : 'End Celebration'}
+                      </button>
+                    )}
+                    {onOpenPushAd && (
+                      <button
+                        type="button"
+                        onClick={onOpenPushAd}
+                        className="inline-flex min-h-[30px] items-center gap-1 rounded-lg border border-rose-400/50 bg-rose-500/15 px-2.5 text-[11px] font-extrabold text-rose-200 hover:bg-rose-500/25 whitespace-nowrap"
+                      >
+                        <Megaphone className="h-3.5 w-3.5" />
+                        Push Ad
+                      </button>
+                    )}
+                    {activeAd && onCancelAd && (
+                      <button
+                        type="button"
+                        disabled={cancellingAd}
+                        onClick={onCancelAd}
+                        className="inline-flex min-h-[30px] items-center gap-1 rounded-lg bg-rose-500 px-2.5 text-[11px] font-extrabold text-white hover:bg-rose-400 disabled:opacity-60 whitespace-nowrap"
+                      >
+                        <Square className="h-2.5 w-2.5 fill-current" />
+                        {cancellingAd ? 'Stopping...' : `Cancel Ad (${activeAd.title})`}
+                      </button>
+                    )}
                   </div>
                 )}
 
@@ -1277,8 +1859,36 @@ export function AdminDashboardView({
               </form>
             )}
 
+            {!isKnockout && activeTournament && canCreateMatch && (
+              <div
+                ref={wheelSectionRef}
+                className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-slate-800 bg-slate-950/75 p-4"
+              >
+                <div>
+                  <p className="font-display text-xs font-black uppercase tracking-wider text-slate-300">
+                    League Mode · Points Table Active
+                  </p>
+                  <p className="mt-0.5 text-xs text-slate-400">
+                    Want to pair advancing winners (like Semi-Finals &amp; Final) with the Knockout Lottery Wheel?
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  disabled={switchingMode}
+                  onClick={() => void handleSwitchFormatMode('knockout')}
+                  className="inline-flex min-h-[36px] items-center gap-1.5 rounded-lg bg-amber-400 px-3.5 text-xs font-extrabold text-slate-950 transition hover:bg-amber-300 disabled:opacity-50"
+                >
+                  <Dices className="h-3.5 w-3.5" />
+                  {switchingMode ? 'Enabling...' : 'Enable Knockout Lottery Wheel'}
+                </button>
+              </div>
+            )}
+
             {isKnockout && knockoutProgress && (
-              <div className="space-y-3 rounded-xl border border-amber-400/30 bg-slate-950/75 p-4">
+              <div
+                ref={wheelSectionRef}
+                className="space-y-3 rounded-xl border border-amber-400/30 bg-slate-950/75 p-4"
+              >
                 <div className="flex flex-wrap items-center justify-between gap-3">
                   <div>
                     <p className="font-display text-xs font-black uppercase tracking-wider text-amber-400">
@@ -1289,13 +1899,28 @@ export function AdminDashboardView({
                         ? `Round 1 Manual Pairing Open (${enrolledTeams.length} teams enrolled, ${knockoutProgress.unpairedRound1TeamIds.length} unpaired)`
                         : knockoutProgress.championTeamId
                           ? `Champion Crowned: ${enrolledTeamsById[knockoutProgress.championTeamId]?.name ?? 'Winner'}`
-                          : knockoutProgress.nextDrawPlan
-                            ? `Next: ${knockoutProgress.nextDrawPlan.roundName} — ${knockoutProgress.nextDrawPlan.teamCount} teams -> ${knockoutProgress.nextDrawPlan.matchesCount} match${knockoutProgress.nextDrawPlan.matchesCount === 1 ? '' : 'es'}${knockoutProgress.nextDrawPlan.byesCount > 0 ? ` + ${knockoutProgress.nextDrawPlan.byesCount} Lucky Bye${knockoutProgress.nextDrawPlan.byesCount === 1 ? '' : 's'}` : ''}`
-                            : 'Knockout bracket in progress'}
+                          : knockoutProgress.isFinalAutoPair
+                            ? 'Finalists Ready — 2 teams -> Auto Final Match (No Wheel)'
+                            : knockoutProgress.nextDrawPlan
+                              ? `Next: ${knockoutProgress.nextDrawPlan.roundName} — ${knockoutProgress.nextDrawPlan.teamCount} teams -> ${knockoutProgress.nextDrawPlan.matchesCount} match${knockoutProgress.nextDrawPlan.matchesCount === 1 ? '' : 'es'}${knockoutProgress.nextDrawPlan.byesCount > 0 ? ` + ${knockoutProgress.nextDrawPlan.byesCount} Lucky Bye${knockoutProgress.nextDrawPlan.byesCount === 1 ? '' : 's'}` : ''}`
+                              : 'Knockout bracket in progress'}
                     </p>
                   </div>
 
                   <div className="flex flex-wrap items-center gap-2">
+                    {canCreateMatch &&
+                      !knockoutProgress.state.round1Locked &&
+                      knockoutProgress.rounds.length <= 1 &&
+                      !knockoutProgress.state.activeWheelDraw && (
+                        <button
+                          type="button"
+                          disabled={switchingMode}
+                          onClick={() => void handleSwitchFormatMode('league')}
+                          className="inline-flex min-h-[36px] items-center rounded-lg border border-slate-700 bg-slate-900 px-2.5 text-[11px] font-semibold text-slate-300 hover:text-white disabled:opacity-50"
+                        >
+                          Switch to League
+                        </button>
+                      )}
                     <a
                       href={buildWheelLedScreenUrl(activeTournament.id, ledScreenType, ledScale)}
                       target="_blank"
@@ -1305,26 +1930,85 @@ export function AdminDashboardView({
                       <Monitor className="h-3.5 w-3.5" />
                       LED Wheel / Bracket
                     </a>
-                    {isAdmin && knockoutProgress.canStartNextDraw && (
-                      <button
-                        type="button"
-                        onClick={() => void handleOpenWheel()}
-                        className="inline-flex min-h-[36px] items-center gap-1.5 rounded-lg bg-amber-400 px-3.5 text-xs font-extrabold text-slate-950 hover:bg-amber-300"
-                      >
-                        <Dices className="h-3.5 w-3.5" />
-                        {knockoutProgress.state.activeWheelDraw &&
-                        knockoutProgress.state.activeWheelDraw.status !== 'completed'
-                          ? 'Resume Lottery Wheel'
-                          : !knockoutProgress.state.round1Locked
-                            ? 'Lock R1 & Spin Round 2 Wheel'
-                            : `Spin ${knockoutProgress.nextDrawPlan?.roundName ?? 'Next Round'} Wheel`}
-                      </button>
-                    )}
+                    {canCreateMatch &&
+                      !knockoutProgress.championTeamId &&
+                      (knockoutProgress.isFinalAutoPair ? (
+                        <button
+                          type="button"
+                          disabled={creatingFinalMatch}
+                          onClick={() => void handleCreateFinalMatch()}
+                          className="inline-flex min-h-[36px] items-center gap-1.5 rounded-lg bg-amber-400 px-3.5 text-xs font-extrabold text-slate-950 transition hover:bg-amber-300 disabled:opacity-60"
+                        >
+                          <Trophy className="h-3.5 w-3.5" />
+                          {creatingFinalMatch
+                            ? 'Scheduling Final...'
+                            : 'Create Final Match & Show Finalists'}
+                        </button>
+                      ) : (
+                        !matches.some((m) => m.stage === 'final') && (
+                          <button
+                            type="button"
+                            disabled={!knockoutProgress.canStartNextDraw || openingWheel}
+                            onClick={() => void handleOpenWheel()}
+                            title={
+                              knockoutProgress.canStartNextDraw
+                                ? 'Open and spin the live Knockout Lottery Wheel'
+                                : knockoutProgress.nextDrawReason || 'Complete current round matches first'
+                            }
+                            className={`inline-flex min-h-[36px] items-center gap-1.5 rounded-lg px-3.5 text-xs font-extrabold transition ${
+                              knockoutProgress.canStartNextDraw
+                                ? 'bg-amber-400 text-slate-950 hover:bg-amber-300'
+                                : 'cursor-not-allowed border border-slate-700 bg-slate-900 text-slate-400'
+                            }`}
+                          >
+                            <Dices className="h-3.5 w-3.5" />
+                            {openingWheel
+                              ? 'Opening Wheel...'
+                              : knockoutProgress.state.activeWheelDraw &&
+                                  knockoutProgress.state.activeWheelDraw.status !== 'completed' &&
+                                  knockoutProgress.state.activeWheelDraw.stage !== 'final'
+                                ? 'Resume Lottery Wheel'
+                                : !knockoutProgress.state.round1Locked
+                                  ? knockoutProgress.nextDrawPlan
+                                    ? `Lock R1 & Spin ${knockoutProgress.nextDrawPlan.roundName} Wheel`
+                                    : 'Lock R1 & Spin Round 2 Wheel'
+                                  : `Spin ${knockoutProgress.nextDrawPlan?.roundName ?? 'Next Round'} Wheel`}
+                          </button>
+                        )
+                      ))}
                   </div>
                 </div>
 
+                {(() => {
+                  const scheduledFinal = matches.find(
+                    (m) => m.stage === 'final' && (m.status === 'scheduled' || m.status === 'toss' || m.status === 'live')
+                  );
+                  if (!scheduledFinal) return null;
+                  return (
+                    <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-amber-400/40 bg-amber-400/10 px-3 py-2 text-xs">
+                      <span className="font-bold text-amber-200">
+                        Final Match Auto-Scheduled: {scheduledFinal.team_a.name} vs{' '}
+                        {scheduledFinal.team_b.name}
+                      </span>
+                      {canCreateMatch &&
+                        (scheduledFinal.status === 'scheduled' || scheduledFinal.status === 'toss') && (
+                          <button
+                            type="button"
+                            onClick={() => onOpenMatchSetup(scheduledFinal)}
+                            className="inline-flex min-h-[30px] items-center gap-1 rounded-md bg-amber-400 px-2.5 text-[11px] font-extrabold text-slate-950 hover:bg-amber-300"
+                          >
+                            <Play className="h-3 w-3" />
+                            Start Final Setup
+                          </button>
+                        )}
+                    </div>
+                  );
+                })()}
+
                 {!knockoutProgress.canStartNextDraw && knockoutProgress.nextDrawReason && (
-                  <p className="text-[11px] text-slate-400">{knockoutProgress.nextDrawReason}</p>
+                  <p className="text-[11px] font-medium text-amber-200/80">
+                    {knockoutProgress.nextDrawReason}
+                  </p>
                 )}
 
                 {canCreateMatch &&
@@ -1356,18 +2040,20 @@ export function AdminDashboardView({
               </div>
             )}
 
-            {isKnockout && knockoutProgress?.state.activeWheelDraw && (
-              <KnockoutLotteryWheel
-                tournamentId={activeTournament.id}
-                tournamentName={activeTournament.name}
-                draw={knockoutProgress.state.activeWheelDraw}
-                teamsById={enrolledTeamsById}
-                interactive={isAdmin}
-                onSpinPick={handleSpinWheelPick}
-                onAutoCompleteRound={handleAutoCompleteWheel}
-                onClose={handleCloseWheel}
-              />
-            )}
+            {isKnockout &&
+              knockoutProgress?.state.activeWheelDraw &&
+              knockoutProgress.state.activeWheelDraw.stage !== 'final' && (
+                <KnockoutLotteryWheel
+                  tournamentId={activeTournament.id}
+                  tournamentName={activeTournament.name}
+                  draw={knockoutProgress.state.activeWheelDraw}
+                  teamsById={enrolledTeamsById}
+                  interactive={canCreateMatch}
+                  onSpinPick={handleSpinWheelPick}
+                  onAutoCompleteRound={handleAutoCompleteWheel}
+                  onClose={handleCloseWheel}
+                />
+              )}
 
             {isAdmin && lockedMatchesCount > 0 && (
               <div className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-amber-500/40 bg-amber-950/25 px-3.5 py-2.5 text-xs text-amber-100">
@@ -1632,6 +2318,13 @@ export function AdminDashboardView({
             );
             setRemoteMatch((prev) =>
               prev ? { ...prev, active_overlay_layout: nextLayout } : null
+            );
+          }}
+          onTournamentRulesUpdated={(tId, nextRules) => {
+            setTournaments((prev) =>
+              prev.map((item) =>
+                item.id === tId ? { ...item, rules_json: nextRules } : item
+              )
             );
           }}
           onClose={() => setRemoteMatch(null)}

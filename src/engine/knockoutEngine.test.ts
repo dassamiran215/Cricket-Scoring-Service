@@ -154,3 +154,66 @@ test('rolling Round 1 allows starting with 2 teams and locks additions once Roun
   });
   assert.equal(lockedProgress.canAddOrRemoveTeams, false);
 });
+
+test('8 teams with 4 completed Round 1 winners unlocks Semi-Finals wheel draw cleanly', () => {
+  const teams = Array.from({ length: 8 }, (_, idx) => makeTeam(`t${idx + 1}`, `Team ${idx + 1}`));
+  const r1Matches = [
+    makeCompletedMatch('m1', 1, 't1', 't2', 't1'),
+    makeCompletedMatch('m2', 2, 't3', 't4', 't3'),
+    makeCompletedMatch('m3', 3, 't5', 't6', 't5'),
+    makeCompletedMatch('m4', 4, 't7', 't8', 't7'),
+  ];
+
+  const ready = computeKnockoutProgress({
+    tournament: makeTournament(),
+    enrolledTeams: teams,
+    matches: r1Matches,
+  });
+
+  assert.equal(ready.canLockRound1, true);
+  assert.equal(ready.canStartNextDraw, true);
+  assert.equal(ready.advancingTeamIds.length, 4);
+  assert.equal(ready.nextDrawPlan?.roundName, 'Semi-Finals');
+  assert.equal(ready.nextDrawPlan?.matchesCount, 2);
+  assert.equal(ready.nextDrawPlan?.byesCount, 0);
+
+  // If one match had no winner (tie without Super Over), reason explains cleanly
+  const tiedMatches = r1Matches.map((m, idx) =>
+    idx === 3 ? { ...m, winner_team_id: null, result_type: 'tie' as const } : m
+  );
+  const blocked = computeKnockoutProgress({
+    tournament: makeTournament(),
+    enrolledTeams: teams,
+    matches: tiedMatches,
+  });
+  assert.equal(blocked.canStartNextDraw, false);
+  assert.match(blocked.nextDrawReason || '', /no winner/i);
+});
+
+test('2 Semi-Final winners trigger direct Final auto-pairing without a wheel draw', () => {
+  const teams = Array.from({ length: 4 }, (_, idx) => makeTeam(`t${idx + 1}`, `Team ${idx + 1}`));
+  const r1Matches = [
+    makeCompletedMatch('m1', 1, 't1', 't2', 't1'),
+    makeCompletedMatch('m2', 2, 't3', 't4', 't3'),
+  ];
+  const progress = computeKnockoutProgress({
+    tournament: makeTournament({
+      knockout: {
+        formatMode: 'knockout',
+        round1Locked: true,
+        rounds: [
+          { roundNumber: 1, name: 'Semi-Finals', stage: 'semi_final', byeTeamIds: [], matchIds: ['m1', 'm2'], locked: true },
+        ],
+        activeWheelDraw: null,
+      },
+    }),
+    enrolledTeams: teams,
+    matches: r1Matches,
+  });
+
+  assert.equal(progress.nextDrawPlan?.stage, 'final');
+  assert.deepEqual(progress.advancingTeamIds, ['t1', 't3']);
+  assert.equal(progress.isFinalAutoPair, true);
+  assert.equal(progress.needsWheelDraw, false);
+});
+

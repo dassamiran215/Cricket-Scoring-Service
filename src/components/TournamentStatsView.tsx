@@ -1,8 +1,16 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
-import { Award, BarChart3, Trophy } from 'lucide-react';
+import { Award, BarChart3, Cast, Megaphone, Square, Trophy, Tv } from 'lucide-react';
 import { isKnockoutTournament } from '../engine/knockoutEngine';
 import {
+  buildTournamentCastUrl,
+  cancelStatusCast,
   loadTournamentStats,
+  resolveTournamentCastMatchId,
+  subscribeLedConfig,
+  triggerStatusCast,
+  type ActiveAdTakeover,
+  type LedDisplayScale,
+  type LedScreenType,
   type TournamentStatsBundle,
 } from '../services/publicDisplayService';
 import type { Tournament } from '../types/database';
@@ -14,6 +22,11 @@ interface TournamentStatsViewProps {
   tournaments: Tournament[];
   selectedTournamentId: string | null;
   onSelectTournament: (id: string | null) => void;
+  canManageAds?: boolean;
+  activeAd?: ActiveAdTakeover | null;
+  cancellingAd?: boolean;
+  onOpenPushAd?: () => void;
+  onCancelAd?: () => void;
 }
 
 type BatSortKey = 'runs' | 'highest' | 'sixes' | 'fours' | 'sr';
@@ -23,6 +36,11 @@ export function TournamentStatsView({
   tournaments,
   selectedTournamentId,
   onSelectTournament,
+  canManageAds = false,
+  activeAd = null,
+  cancellingAd = false,
+  onOpenPushAd,
+  onCancelAd,
 }: TournamentStatsViewProps) {
   const [stats, setStats] = useState<TournamentStatsBundle | null>(null);
   const [loading, setLoading] = useState(false);
@@ -31,6 +49,10 @@ export function TournamentStatsView({
   const [tab, setTab] = useState<'points' | 'batting' | 'bowling' | 'potm'>('points');
   const [batSort, setBatSort] = useState<BatSortKey>('runs');
   const [bowlSort, setBowlSort] = useState<BowlSortKey>('wickets');
+  const [statusCast, setStatusCast] = useState(false);
+  const [statusScreenType, setStatusScreenType] = useState<LedScreenType>('p4');
+  const [statusScale, setStatusScale] = useState<LedDisplayScale>('normal');
+  const [castingStatusBusy, setCastingStatusBusy] = useState(false);
 
   const activeTournamentId = selectedTournamentId || tournaments[0]?.id || null;
 
@@ -55,6 +77,38 @@ export function TournamentStatsView({
     void fetchStats();
   }, [fetchStats]);
 
+  useEffect(() => {
+    if (!activeTournamentId) {
+      setStatusCast(false);
+      return;
+    }
+    let cancelled = false;
+    void resolveTournamentCastMatchId(activeTournamentId)
+      .then((res) => {
+        if (cancelled) return;
+        setStatusCast(res.savedConfig.statusCast);
+        setStatusScreenType(res.savedConfig.screenType);
+        setStatusScale(res.savedConfig.scale);
+      })
+      .catch(() => {});
+
+    const unsub = subscribeLedConfig(activeTournamentId, (cfg) => {
+      if (typeof cfg.statusCast === 'boolean') {
+        setStatusCast(cfg.statusCast);
+      }
+      if (cfg.screenType === 'p4' || cfg.screenType === 'tv') {
+        setStatusScreenType(cfg.screenType);
+      }
+      if (cfg.scale === 'normal' || cfg.scale === 'xl') {
+        setStatusScale(cfg.scale);
+      }
+    });
+    return () => {
+      cancelled = true;
+      unsub();
+    };
+  }, [activeTournamentId]);
+
   const sortedBatters = useMemo(() => {
     if (!stats) return [];
     const list = [...stats.battingLeaders];
@@ -68,7 +122,7 @@ export function TournamentStatsView({
       case 'sr':
         return list.sort((a, b) => b.strikeRate - a.strikeRate || b.runs - a.runs);
       default:
-        return list.sort((a, b) => b.runs - a.runs || b.strikeRate - a.strikeRate);
+        return list.sort((a, b) => b.runs - a.runs || b.strikeRate - b.strikeRate);
     }
   }, [stats, batSort]);
 
@@ -85,7 +139,7 @@ export function TournamentStatsView({
           (a, b) => b.bestWickets - a.bestWickets || a.bestRuns - b.bestRuns || b.wickets - a.wickets
         );
       default:
-        return list.sort((a, b) => b.wickets - a.wickets || a.economy - b.economy);
+        return list.sort((a, b) => b.wickets - a.wickets || a.economy - a.economy);
     }
   }, [stats, bowlSort]);
 
@@ -104,6 +158,36 @@ export function TournamentStatsView({
   const activeTournamentObj = tournaments.find((t) => t.id === activeTournamentId) ?? stats?.tournament ?? null;
   const isKnockout = isKnockoutTournament(activeTournamentObj);
 
+  const handleToggleStatusCast = async () => {
+    if (!activeTournamentObj || castingStatusBusy) return;
+    const targetMatchId =
+      stats?.tournamentMatches.find((m) => m.status === 'live' || m.status === 'innings_break')?.id ||
+      stats?.tournamentMatches[0]?.id;
+    setCastingStatusBusy(true);
+    setError(null);
+    try {
+      if (statusCast) {
+        await cancelStatusCast({
+          tournamentId: activeTournamentObj.id,
+          matchId: targetMatchId,
+          rulesJson: activeTournamentObj.rules_json,
+        });
+        setStatusCast(false);
+      } else {
+        await triggerStatusCast({
+          tournamentId: activeTournamentObj.id,
+          matchId: targetMatchId,
+          rulesJson: activeTournamentObj.rules_json,
+        });
+        setStatusCast(true);
+      }
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Unable to update Status cast on LED screen.');
+    } finally {
+      setCastingStatusBusy(false);
+    }
+  };
+
   return (
     <div className="mx-auto max-w-7xl space-y-6">
       <div className="flex flex-wrap items-end justify-between gap-4 border-b border-slate-800/80 pb-4">
@@ -118,17 +202,74 @@ export function TournamentStatsView({
           </p>
         </div>
 
-        <select
-          value={activeTournamentId ?? ''}
-          onChange={(e) => onSelectTournament(e.target.value || null)}
-          className="min-h-[42px] rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-xs font-semibold text-white focus:border-amber-400 focus:outline-none"
-        >
-          {tournaments.map((t) => (
-            <option key={t.id} value={t.id}>
-              {t.name} ({t.match_format})
-            </option>
-          ))}
-        </select>
+        <div className="flex flex-wrap items-center gap-2">
+          {activeTournamentObj && (
+            <>
+              <button
+                type="button"
+                disabled={castingStatusBusy}
+                onClick={() => void handleToggleStatusCast()}
+                className={`inline-flex min-h-[42px] items-center gap-1.5 rounded-lg px-3.5 text-xs font-extrabold transition disabled:opacity-60 whitespace-nowrap ${
+                  statusCast
+                    ? 'bg-emerald-500 text-slate-950 hover:bg-emerald-400'
+                    : 'border border-sky-400/50 bg-sky-500/15 text-sky-200 hover:bg-sky-500/25'
+                }`}
+              >
+                {statusCast ? (
+                  <Square className="h-3 w-3 fill-current" />
+                ) : (
+                  <Cast className="h-3.5 w-3.5" />
+                )}
+                {castingStatusBusy
+                  ? 'Updating...'
+                  : statusCast
+                    ? 'Cancel Status Cast'
+                    : 'Cast Status to LED'}
+              </button>
+              <a
+                href={buildTournamentCastUrl(activeTournamentObj.id, statusScreenType, statusScale)}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="inline-flex min-h-[42px] items-center gap-1.5 rounded-lg border border-amber-400/50 bg-amber-400/15 px-3 text-xs font-bold text-amber-200 hover:bg-amber-400/25 whitespace-nowrap"
+              >
+                <Tv className="h-3.5 w-3.5" />
+                Open Cast Screen
+              </a>
+              {canManageAds && onOpenPushAd && (
+                <button
+                  type="button"
+                  onClick={onOpenPushAd}
+                  className="inline-flex min-h-[42px] items-center gap-1.5 rounded-lg border border-rose-400/50 bg-rose-500/15 px-3 text-xs font-extrabold text-rose-200 hover:bg-rose-500/25 whitespace-nowrap"
+                >
+                  <Megaphone className="h-3.5 w-3.5" />
+                  Push Ad
+                </button>
+              )}
+              {canManageAds && activeAd && onCancelAd && (
+                <button
+                  type="button"
+                  disabled={cancellingAd}
+                  onClick={onCancelAd}
+                  className="inline-flex min-h-[42px] items-center gap-1.5 rounded-lg bg-rose-500 px-3 text-xs font-extrabold text-white hover:bg-rose-400 disabled:opacity-60 whitespace-nowrap"
+                >
+                  <Square className="h-3 w-3 fill-current" />
+                  {cancellingAd ? 'Stopping...' : `Cancel Ad (${activeAd.title})`}
+                </button>
+              )}
+            </>
+          )}
+          <select
+            value={activeTournamentId ?? ''}
+            onChange={(e) => onSelectTournament(e.target.value || null)}
+            className="min-h-[42px] rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-xs font-semibold text-white focus:border-amber-400 focus:outline-none"
+          >
+            {tournaments.map((t) => (
+              <option key={t.id} value={t.id}>
+                {t.name} ({t.match_format})
+              </option>
+            ))}
+          </select>
+        </div>
       </div>
 
       {/* Section Tabs */}

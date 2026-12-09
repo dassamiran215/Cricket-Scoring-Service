@@ -92,6 +92,8 @@ export interface KnockoutProgressSummary {
   nextRoundNumber: number;
   advancingTeamIds: string[];
   championTeamId: string | null;
+  isFinalAutoPair: boolean;
+  needsWheelDraw: boolean;
 }
 
 export function isKnockoutTournament(tournament: Tournament | null | undefined): boolean {
@@ -575,6 +577,11 @@ export function computeKnockoutProgress(params: {
   const hasRound2Started = resolvedRounds.length > 1 || Boolean(state.activeWheelDraw);
   const canAddOrRemoveTeams = !state.round1Locked && !hasRound2Started;
 
+  const r1UnfinishedCount = r1Matches.filter((m) => m.status !== 'completed').length;
+  const r1MissingWinnerCount = r1Matches.filter(
+    (m) => m.status === 'completed' && !m.winner_team_id
+  ).length;
+
   let canLockRound1 = false;
   let lockRound1Reason: string | null = null;
   if (!state.round1Locked) {
@@ -582,8 +589,10 @@ export function computeKnockoutProgress(params: {
       lockRound1Reason = 'Enroll at least 2 teams first.';
     } else if (r1Matches.length === 0) {
       lockRound1Reason = 'Create at least 1 Round 1 match before locking Round 1.';
-    } else if (!r1AllDone) {
-      lockRound1Reason = 'Complete all Round 1 matches (with winners) before starting Round 2.';
+    } else if (r1UnfinishedCount > 0) {
+      lockRound1Reason = `Finish ${r1UnfinishedCount} remaining Round 1 match${r1UnfinishedCount === 1 ? '' : 'es'} before spinning the Wheel.`;
+    } else if (r1MissingWinnerCount > 0) {
+      lockRound1Reason = `${r1MissingWinnerCount} completed Round 1 match${r1MissingWinnerCount === 1 ? ' has' : 'es have'} no winner (tie/abandoned). Resolve winner to advance.`;
     } else if (unpairedRound1TeamIds.length > 1) {
       lockRound1Reason = `${unpairedRound1TeamIds.length} enrolled teams are still unpaired in Round 1. Pair them manually (max 1 odd team gets an automatic Bye).`;
     } else {
@@ -609,7 +618,14 @@ export function computeKnockoutProgress(params: {
     canStartNextDraw = canLockRound1;
     nextDrawReason = lockRound1Reason;
   } else if (!latestRound.isComplete) {
-    nextDrawReason = `Finish all ${latestRound.name} matches first.`;
+    const latestUnfinished = latestRound.matches.filter((m) => m.status !== 'completed').length;
+    const latestMissingWinner = latestRound.matches.filter(
+      (m) => m.status === 'completed' && !m.winner_team_id
+    ).length;
+    nextDrawReason =
+      latestMissingWinner > 0 && latestUnfinished === 0
+        ? `A completed ${latestRound.name} match has no winner yet. Resolve winner to spin the next round.`
+        : `Finish ${latestUnfinished > 0 ? `${latestUnfinished} remaining ` : 'all '}${latestRound.name} matches first.`;
   } else if (currentAdvancing.length < 2) {
     nextDrawReason = 'Need at least 2 qualified teams for the next round.';
   } else {
@@ -629,6 +645,18 @@ export function computeKnockoutProgress(params: {
       ? computeRoundDrawPlan(drawPool.length, drawRoundNum)
       : null;
 
+  const hasFinalMatchAlready = resolvedRounds.some(
+    (r) => r.stage === 'final' && r.matches.length > 0
+  );
+  const isFinalAutoPair = Boolean(
+    !championTeamId &&
+      !hasFinalMatchAlready &&
+      nextDrawPlan?.stage === 'final' &&
+      drawPool.length === 2 &&
+      (canStartNextDraw || state.activeWheelDraw?.stage === 'final')
+  );
+  const needsWheelDraw = Boolean(canStartNextDraw && !isFinalAutoPair);
+
   return {
     state,
     rounds: resolvedRounds,
@@ -643,5 +671,7 @@ export function computeKnockoutProgress(params: {
     nextRoundNumber,
     advancingTeamIds: currentAdvancing,
     championTeamId,
+    isFinalAutoPair,
+    needsWheelDraw,
   };
 }

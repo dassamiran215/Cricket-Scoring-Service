@@ -1,4 +1,11 @@
-export type BroadcastSoundEvent = 'four' | 'six' | 'wicket' | 'wide' | 'no_ball' | 'milestone';
+export type BroadcastSoundEvent =
+  | 'four'
+  | 'six'
+  | 'wicket'
+  | 'wide'
+  | 'no_ball'
+  | 'milestone'
+  | 'champion';
 
 function assetUrl(relativePath: string): string {
   const base = import.meta.env.BASE_URL || '/';
@@ -33,11 +40,46 @@ interface AmbienceNodes {
 }
 
 let ambienceNodes: AmbienceNodes | null = null;
+let fallbackBgAudio: HTMLAudioElement | null = null;
 let ambienceStarting = false;
 let ambienceEnabledState = true;
 let ambienceVolumeState = 40;
+let adAudioSilencedState = false;
 let surgeUntilMs = 0;
 let surgeRestoreTimer: number | null = null;
+
+type AudioBlockedListener = (blocked: boolean) => void;
+const audioBlockedListeners = new Set<AudioBlockedListener>();
+
+export function isBroadcastAudioBlocked(): boolean {
+  if (typeof window === 'undefined') return false;
+  if (!ambienceEnabledState || ambienceVolumeState <= 0 || adAudioSilencedState) {
+    return false;
+  }
+  if (fallbackBgAudio && !fallbackBgAudio.paused) {
+    return false;
+  }
+  return !sharedCtx || sharedCtx.state !== 'running';
+}
+
+function notifyAudioBlockedListeners(): void {
+  const blocked = isBroadcastAudioBlocked();
+  for (const cb of audioBlockedListeners) {
+    try {
+      cb(blocked);
+    } catch {
+      // ignore listener errors
+    }
+  }
+}
+
+export function subscribeBroadcastAudioState(listener: AudioBlockedListener): () => void {
+  audioBlockedListeners.add(listener);
+  listener(isBroadcastAudioBlocked());
+  return () => {
+    audioBlockedListeners.delete(listener);
+  };
+}
 
 function getAudioContext(): AudioContext | null {
   if (typeof window === 'undefined') return null;
@@ -47,6 +89,9 @@ function getAudioContext(): AudioContext | null {
   if (!Ctor) return null;
   if (!sharedCtx) {
     sharedCtx = new Ctor();
+    sharedCtx.addEventListener('statechange', () => {
+      notifyAudioBlockedListeners();
+    });
   }
   return sharedCtx;
 }
@@ -69,7 +114,7 @@ function computeBaselineCrowdGain(volume: number): number {
   const clamped = Math.max(0, Math.min(100, volume));
   if (clamped <= 0) return 0.0001;
   const norm = clamped / 100;
-  return 0.04 + Math.pow(norm, 1.2) * 0.42;
+  return 0.12 + Math.pow(norm, 1.05) * 0.78;
 }
 
 function buildSeamlessCrowdLoop(ctx: AudioContext, buf: AudioBuffer): AudioBuffer {
@@ -203,7 +248,38 @@ function preloadAllTracks(ctx: AudioContext): void {
   void fetchAndDecodeAudio(ctx, TRACK_URLS.outCall);
 }
 
+function stopFallbackBgAudio() {
+  if (!fallbackBgAudio) return;
+  try {
+    fallbackBgAudio.pause();
+    fallbackBgAudio.currentTime = 0;
+  } catch {
+    // ignore teardown errors
+  }
+  fallbackBgAudio = null;
+}
+
+function startFallbackBgAudio() {
+  if (typeof Audio === 'undefined') return;
+  if (!ambienceEnabledState || ambienceVolumeState <= 0 || adAudioSilencedState) return;
+  if (!fallbackBgAudio) {
+    const el = new Audio(TRACK_URLS.background);
+    el.loop = true;
+    fallbackBgAudio = el;
+  }
+  fallbackBgAudio.volume = Math.max(0.05, Math.min(1, ambienceVolumeState / 100));
+  void fallbackBgAudio
+    .play()
+    .then(() => {
+      notifyAudioBlockedListeners();
+    })
+    .catch(() => {
+      notifyAudioBlockedListeners();
+    });
+}
+
 function stopAmbienceNodes(ctx: AudioContext | null) {
+  stopFallbackBgAudio();
   if (!ambienceNodes) return;
   const nodes = ambienceNodes;
   ambienceNodes = null;
@@ -239,7 +315,17 @@ async function ensureAmbienceRunning(ctx: AudioContext): Promise<AmbienceNodes |
   ambienceStarting = true;
   try {
     const buffer = await fetchAndDecodeAudio(ctx, TRACK_URLS.background, true);
-    if (!buffer || !ambienceEnabledState || ambienceVolumeState <= 0 || ctx.state !== 'running') {
+    if (
+      !ambienceEnabledState ||
+      ambienceVolumeState <= 0 ||
+      adAudioSilencedState ||
+      ctx.state !== 'running'
+    ) {
+      return null;
+    }
+    if (!buffer) {
+      // Fallback to native HTMLAudioElement loop if WebAudio decoding failed
+      startFallbackBgAudio();
       return null;
     }
     if (ambienceNodes && ambienceNodes.masterGain.context === ctx) {
@@ -249,6 +335,7 @@ async function ensureAmbienceRunning(ctx: AudioContext): Promise<AmbienceNodes |
       stopAmbienceNodes(ctx);
     }
 
+    stopFallbackBgAudio();
     const out = getMasterOutput(ctx);
     const source = ctx.createBufferSource();
     source.buffer = buffer;
@@ -267,6 +354,7 @@ async function ensureAmbienceRunning(ctx: AudioContext): Promise<AmbienceNodes |
     source.start(ctx.currentTime);
 
     ambienceNodes = { source, masterGain };
+    notifyAudioBlockedListeners();
     return ambienceNodes;
   } finally {
     ambienceStarting = false;
@@ -280,15 +368,38 @@ export function setStadiumAmbience(params: { enabled: boolean; volume: number })
   const ctx = getAudioContext();
   if (!ctx) return;
 
-  if (!ambienceEnabledState || ambienceVolumeState <= 0) {
+  if (!ambienceEnabledState || ambienceVolumeState <= 0 || adAudioSilencedState) {
     stopAmbienceNodes(ctx);
+    notifyAudioBlockedListeners();
     return;
   }
 
   preloadAllTracks(ctx);
 
   if (ctx.state === 'suspended') {
+    notifyAudioBlockedListeners();
+    // Try resuming automatically if browser already permits sticky activation
+    void ctx
+      .resume()
+      .then(() => {
+        if (
+          ctx.state === 'running' &&
+          ambienceEnabledState &&
+          ambienceVolumeState > 0 &&
+          !adAudioSilencedState
+        ) {
+          void ensureAmbienceRunning(ctx);
+        }
+        notifyAudioBlockedListeners();
+      })
+      .catch(() => {
+        notifyAudioBlockedListeners();
+      });
     return;
+  }
+
+  if (fallbackBgAudio) {
+    fallbackBgAudio.volume = Math.max(0.05, Math.min(1, ambienceVolumeState / 100));
   }
 
   if (ambienceNodes && ambienceNodes.masterGain.context === ctx) {
@@ -299,8 +410,24 @@ export function setStadiumAmbience(params: { enabled: boolean; volume: number })
         0.2
       );
     }
+    notifyAudioBlockedListeners();
   } else {
     void ensureAmbienceRunning(ctx);
+  }
+}
+
+export function setAdAudioSilenced(silenced: boolean): void {
+  if (adAudioSilencedState === silenced) return;
+  adAudioSilencedState = silenced;
+  const ctx = getAudioContext();
+  if (!ctx) return;
+  if (silenced) {
+    stopAmbienceNodes(ctx);
+    notifyAudioBlockedListeners();
+  } else if (ambienceEnabledState && ambienceVolumeState > 0) {
+    setStadiumAmbience({ enabled: ambienceEnabledState, volume: ambienceVolumeState });
+  } else {
+    notifyAudioBlockedListeners();
   }
 }
 
@@ -313,11 +440,13 @@ export async function unlockBroadcastAudio(): Promise<boolean> {
       await ctx.resume();
     }
     const ok = ctx.state === 'running';
-    if (ok && ambienceEnabledState && ambienceVolumeState > 0) {
+    if (ok && ambienceEnabledState && ambienceVolumeState > 0 && !adAudioSilencedState) {
       setStadiumAmbience({ enabled: ambienceEnabledState, volume: ambienceVolumeState });
     }
+    notifyAudioBlockedListeners();
     return ok;
   } catch {
+    notifyAudioBlockedListeners();
     return false;
   }
 }
@@ -390,7 +519,7 @@ function playHtmlAudioFallback(urls: string[], volume01: number): void {
 
 export function playBroadcastSound(event: BroadcastSoundEvent, volume = ambienceVolumeState): void {
   const clampedVol = Math.max(0, Math.min(100, volume));
-  if (!ambienceEnabledState || clampedVol <= 0) return;
+  if (!ambienceEnabledState || clampedVol <= 0 || adAudioSilencedState) return;
 
   const ctx = getAudioContext();
   if (!ctx) return;
@@ -461,6 +590,30 @@ export function playBroadcastSound(event: BroadcastSoundEvent, volume = ambience
           playDecodedBuffer(ctx, nbBuf, Math.min(1.25, eventGain * 1.05));
         } else {
           playHtmlAudioFallback([TRACK_URLS.noBall], Math.min(1, eventGain));
+        }
+        break;
+      }
+      case 'champion': {
+        // Massive stadium crowd roar + staggered eruption tail for Championship win
+        const surgeTarget = 1.0;
+        scheduleCrowdGainModulation(ctx, surgeTarget, 6800);
+
+        const cheerBuf = await loadEventCheerBuffer(ctx);
+        const champGain = Math.min(1.35, Math.max(0.95, eventGain * 1.18));
+        if (cheerBuf) {
+          playDecodedBuffer(ctx, cheerBuf, champGain, 0);
+          playDecodedBuffer(ctx, cheerBuf, champGain * 0.9, 0.55);
+        } else {
+          playHtmlAudioFallback(
+            [TRACK_URLS.eventCheerOpus, TRACK_URLS.eventCheerFallbackMp3],
+            1
+          );
+          window.setTimeout(() => {
+            playHtmlAudioFallback(
+              [TRACK_URLS.eventCheerOpus, TRACK_URLS.eventCheerFallbackMp3],
+              0.92
+            );
+          }, 550);
         }
         break;
       }

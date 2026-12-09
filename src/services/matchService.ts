@@ -1,3 +1,4 @@
+import { parseKnockoutRules, serializeKnockoutRules } from '../engine/knockoutEngine';
 import { getSupabaseClient } from '../lib/supabase';
 import type {
   Match,
@@ -6,6 +7,11 @@ import type {
   MatchStage,
   Team,
 } from '../types/database';
+import {
+  broadcastLedConfig,
+  parseTournamentLedConfig,
+  persistTournamentLedConfig,
+} from './publicDisplayService';
 
 function requireClient() {
   const client = getSupabaseClient();
@@ -170,7 +176,9 @@ export async function saveMatchSetupAndStart(
     throw new Error('Opening bowler must belong to the bowling team Playing XI.');
   }
 
-  // 1. Update match metadata and start match
+  const startedAtIso = new Date().toISOString();
+
+  // 1. Update match metadata and start match (reset active_overlay_layout to live 'tv' HUD)
   const { data: updatedMatch, error: matchErr } = await client
     .from('matches')
     .update({
@@ -183,8 +191,9 @@ export async function saveMatchSetupAndStart(
       toss_decision: input.tossDecision,
       batting_first_team_id: battingFirstTeamId,
       current_innings_number: 1,
+      active_overlay_layout: 'tv',
       status: 'live',
-      started_at: new Date().toISOString(),
+      started_at: startedAtIso,
     })
     .eq('id', match.id)
     .select()
@@ -268,12 +277,96 @@ export async function saveMatchSetupAndStart(
   );
   if (bowlErr) throw bowlErr;
 
-  // 4. Mark tournament live if it was upcoming & record broadcast events
+  // 4. Mark tournament live if it was upcoming, auto-switch Cast/Wheel LED screens to this match, and record events
   await client
     .from('tournaments')
     .update({ status: 'live' })
     .eq('id', match.tournament_id)
     .eq('status', 'upcoming');
+
+  let savedCfg = parseTournamentLedConfig(null);
+  try {
+    const { data: tRow } = await client
+      .from('tournaments')
+      .select('rules_json')
+      .eq('id', match.tournament_id)
+      .single();
+    const tRules = (tRow?.rules_json ?? null) as Record<string, unknown> | null;
+    savedCfg = parseTournamentLedConfig(tRules);
+    const koState = parseKnockoutRules(tRules);
+
+    if (koState.activeWheelDraw && koState.activeWheelDraw.status === 'completed') {
+      const nextKo = { ...koState, activeWheelDraw: null };
+      const { error: rpcErr } = await client.rpc('update_tournament_knockout_rules', {
+        p_tournament_id: match.tournament_id,
+        p_knockout: nextKo as unknown as Record<string, unknown>,
+        p_format_mode: nextKo.formatMode,
+      });
+      if (rpcErr) {
+        const nextRules = serializeKnockoutRules(tRules, nextKo);
+        await client
+          .from('tournaments')
+          .update({ rules_json: nextRules })
+          .eq('id', match.tournament_id);
+      }
+      const wheelChannel = client.channel(`knockout-wheel-${match.tournament_id}`);
+      try {
+        await wheelChannel.subscribe();
+        await wheelChannel.send({
+          type: 'broadcast',
+          event: 'wheel_update',
+          payload: { draw: null, updatedAt: Date.now() },
+        });
+      } catch {
+        // Non-fatal broadcast
+      } finally {
+        await client.removeChannel(wheelChannel).catch(() => {});
+      }
+    }
+
+    void broadcastLedConfig(match.tournament_id, {
+      screenType: savedCfg.screenType,
+      scale: savedCfg.scale,
+      soundEnabled: savedCfg.soundEnabled,
+      soundVolume: savedCfg.soundVolume,
+      brandLogoUrl: savedCfg.brandLogoUrl,
+      layout: 'tv',
+      activeCastMatchId: match.id,
+      activeCastUpdatedAt: startedAtIso,
+      fromMatchStart: true,
+      statusCast: false,
+      statusCastUpdatedAt: startedAtIso,
+      finalistsReveal: null,
+      finalistsRevealUpdatedAt: startedAtIso,
+      championCelebration: null,
+      championCelebrationUpdatedAt: startedAtIso,
+    });
+
+    void persistTournamentLedConfig(match.tournament_id, tRules, {
+      activeCastMatchId: match.id,
+      activeCastUpdatedAt: startedAtIso,
+      statusCast: false,
+      statusCastUpdatedAt: startedAtIso,
+      finalistsReveal: null,
+      finalistsRevealUpdatedAt: startedAtIso,
+      championCelebration: null,
+      championCelebrationUpdatedAt: startedAtIso,
+    }).catch(() => null);
+  } catch {
+    // Non-fatal: still insert match_start + castPin events below
+    void broadcastLedConfig(match.tournament_id, {
+      layout: 'tv',
+      activeCastMatchId: match.id,
+      activeCastUpdatedAt: startedAtIso,
+      fromMatchStart: true,
+      statusCast: false,
+      statusCastUpdatedAt: startedAtIso,
+      finalistsReveal: null,
+      finalistsRevealUpdatedAt: startedAtIso,
+      championCelebration: null,
+      championCelebrationUpdatedAt: startedAtIso,
+    });
+  }
 
   await client.from('match_events').insert([
     {
@@ -283,6 +376,28 @@ export async function saveMatchSetupAndStart(
       event_type: 'match_start',
       title: 'Match Started',
       subtitle: '1st Innings Underway',
+    },
+    {
+      tournament_id: match.tournament_id,
+      match_id: match.id,
+      innings_id: typedInnings.id,
+      event_type: 'overlay_layout_change',
+      title: 'Cast to Big Screen',
+      subtitle: 'tv',
+      payload: {
+        castPin: true,
+        fromMatchStart: true,
+        layout: 'tv',
+        screenType: savedCfg.screenType,
+        scale: savedCfg.scale,
+        soundEnabled: savedCfg.soundEnabled,
+        soundVolume: savedCfg.soundVolume,
+        pinnedAt: startedAtIso,
+        statusCast: false,
+        finalistsReveal: null,
+        championCelebration: null,
+        updatedAt: startedAtIso,
+      },
     },
   ]);
 

@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { CalendarDays, Cast, Check, Copy, Monitor, Play, Radio, SlidersHorizontal } from 'lucide-react';
+import { CalendarDays, Cast, Check, Copy, Dices, Megaphone, Monitor, Play, Radio, SlidersHorizontal, Square } from 'lucide-react';
 import { AdminDashboardView } from './components/AdminDashboardView';
 import { BatBallLoader } from './components/BatBallLoader';
 import { ConnectionAndAuthView } from './components/ConnectionAndAuthView';
@@ -8,11 +8,13 @@ import { LedRemoteControl } from './components/LedRemoteControl';
 import { LiveScoringView } from './components/LiveScoringView';
 import { MatchSetupWizard } from './components/MatchSetupWizard';
 import { PublicMatchCentreView } from './components/PublicMatchCentreView';
+import { PushAdModal } from './components/PushAdModal';
 import { TeamCrest } from './components/TeamCrest';
 import { TeamsManagerView } from './components/TeamsManagerView';
 import { TopNav, type AppRoute } from './components/TopNav';
 import { TournamentStatsView } from './components/TournamentStatsView';
 import { getSupabaseClient } from './lib/supabase';
+import { cancelAdTakeover } from './services/adMediaService';
 import {
   checkHasAnyAdmin,
   fetchCurrentProfile,
@@ -24,7 +26,11 @@ import { listMatchesByTournament, type MatchWithTeams } from './services/matchSe
 import {
   buildLedScreenUrl,
   buildTournamentCastUrl,
+  parseActiveAdTakeover,
   parseTournamentLedConfig,
+  resolveTournamentCastMatchId,
+  subscribeLedConfig,
+  type ActiveAdTakeover,
   type LedDisplayScale,
   type LedScreenType,
 } from './services/publicDisplayService';
@@ -161,6 +167,10 @@ export default function App() {
   const [inspectMatchId, setInspectMatchId] = useState<string | null>(null);
   const [remoteMatch, setRemoteMatch] = useState<MatchWithTeams | null>(null);
   const [copiedCastUrl, setCopiedCastUrl] = useState(false);
+  const [focusWheelSignal, setFocusWheelSignal] = useState(0);
+  const [globalActiveAd, setGlobalActiveAd] = useState<ActiveAdTakeover | null>(null);
+  const [showGlobalPushAd, setShowGlobalPushAd] = useState(false);
+  const [cancellingGlobalAd, setCancellingGlobalAd] = useState(false);
 
   const [tournaments, setTournaments] = useState<Tournament[]>([]);
   const [overviewMatches, setOverviewMatches] = useState<MatchWithTeams[]>([]);
@@ -253,6 +263,38 @@ export default function App() {
       .catch(() => setOverviewMatches([]));
   }, [schemaReady, selectedTournamentId, profile, route, setupMatch, scoringMatchId]);
 
+  const activeAdTournamentId = selectedTournamentId || tournaments[0]?.id || null;
+  const activeAdTournament = tournaments.find((t) => t.id === activeAdTournamentId) ?? null;
+
+  useEffect(() => {
+    if (!schemaReady || !activeAdTournamentId || !profile) {
+      setGlobalActiveAd(null);
+      return;
+    }
+    let cancelled = false;
+    const saved = parseTournamentLedConfig(activeAdTournament?.rules_json);
+    setGlobalActiveAd(saved.activeAd);
+
+    void resolveTournamentCastMatchId(activeAdTournamentId)
+      .then((res) => {
+        if (!cancelled) {
+          setGlobalActiveAd(res.savedConfig.activeAd);
+        }
+      })
+      .catch(() => {});
+
+    const unsub = subscribeLedConfig(activeAdTournamentId, (cfg) => {
+      if ('activeAd' in cfg) {
+        setGlobalActiveAd(cfg.activeAd ? parseActiveAdTakeover(cfg.activeAd) : null);
+      }
+    });
+
+    return () => {
+      cancelled = true;
+      unsub();
+    };
+  }, [schemaReady, activeAdTournamentId, activeAdTournament?.rules_json, profile]);
+
   // 1a. Unauthenticated Permanent Cast LED Route (?cast=TOURNAMENT_ID)
   if (castTournamentId) {
     return (
@@ -325,6 +367,33 @@ export default function App() {
   }
 
   const canManageMatches = profile.role === 'admin' || profile.role === 'scorer';
+  const fallbackAdMatchId =
+    scoringMatchId ||
+    overviewMatches.find((m) => m.status === 'live' || m.status === 'innings_break')?.id ||
+    overviewMatches[0]?.id ||
+    null;
+
+  const handleCancelGlobalAd = async () => {
+    if (!activeAdTournamentId || cancellingGlobalAd) return;
+    setCancellingGlobalAd(true);
+    try {
+      const { nextRules } = await cancelAdTakeover({
+        tournamentId: activeAdTournamentId,
+        matchId: fallbackAdMatchId,
+        rulesJson: activeAdTournament?.rules_json,
+      });
+      setGlobalActiveAd(null);
+      if (nextRules) {
+        setTournaments((prev) =>
+          prev.map((item) =>
+            item.id === activeAdTournamentId ? { ...item, rules_json: nextRules } : item
+          )
+        );
+      }
+    } finally {
+      setCancellingGlobalAd(false);
+    }
+  };
 
   return (
     <div className="min-h-screen bg-[#070b12] pb-20 text-slate-100 md:pb-8">
@@ -343,6 +412,11 @@ export default function App() {
           setInspectMatchId(null);
           setRoute('account');
         }}
+        canPushAd={canManageMatches && Boolean(activeAdTournamentId)}
+        activeAdTitle={globalActiveAd?.title ?? null}
+        cancellingAd={cancellingGlobalAd}
+        onOpenPushAd={() => setShowGlobalPushAd(true)}
+        onCancelAd={() => void handleCancelGlobalAd()}
       />
 
       <main className="px-4 py-6 sm:px-6">
@@ -381,6 +455,11 @@ export default function App() {
             tournaments={tournaments}
             selectedTournamentId={selectedTournamentId}
             onSelectTournament={setSelectedTournamentId}
+            canManageAds={canManageMatches}
+            activeAd={globalActiveAd}
+            cancellingAd={cancellingGlobalAd}
+            onOpenPushAd={() => setShowGlobalPushAd(true)}
+            onCancelAd={() => void handleCancelGlobalAd()}
           />
         ) : route === 'tournaments' ? (
           <AdminDashboardView
@@ -391,6 +470,11 @@ export default function App() {
             onOpenMatchSetup={(m) => setSetupMatch(m)}
             onScoreMatch={(id) => setScoringMatchId(id)}
             onTournamentListChanged={loadSessionAndSchema}
+            focusWheelSignal={focusWheelSignal}
+            activeAd={globalActiveAd}
+            cancellingAd={cancellingGlobalAd}
+            onOpenPushAd={() => setShowGlobalPushAd(true)}
+            onCancelAd={() => void handleCancelGlobalAd()}
           />
         ) : route === 'teams' ? (
           <TeamsManagerView profile={profile} schemaReady={schemaReady} />
@@ -416,6 +500,17 @@ export default function App() {
                   );
                   return (
                     <>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setFocusWheelSignal((n) => n + 1);
+                          setRoute('tournaments');
+                        }}
+                        className="inline-flex min-h-[42px] items-center gap-1.5 rounded-lg bg-amber-400 px-3.5 text-xs font-extrabold text-slate-950 hover:bg-amber-300 whitespace-nowrap"
+                      >
+                        <Dices className="h-3.5 w-3.5" />
+                        Knockout Wheel
+                      </button>
                       <button
                         type="button"
                         onClick={() => {
@@ -465,6 +560,27 @@ export default function App() {
                         <Cast className="h-3.5 w-3.5" />
                         Cast LED
                       </a>
+                      <button
+                        type="button"
+                        onClick={() => setShowGlobalPushAd(true)}
+                        className="inline-flex min-h-[42px] items-center gap-1.5 rounded-lg border border-rose-400/50 bg-rose-500/15 px-3.5 text-xs font-extrabold text-rose-200 hover:bg-rose-500/25 whitespace-nowrap"
+                      >
+                        <Megaphone className="h-3.5 w-3.5" />
+                        Push Ad
+                      </button>
+                      {globalActiveAd && (
+                        <button
+                          type="button"
+                          disabled={cancellingGlobalAd}
+                          onClick={() => void handleCancelGlobalAd()}
+                          className="inline-flex min-h-[42px] items-center gap-1.5 rounded-lg bg-rose-500 px-3.5 text-xs font-extrabold text-white hover:bg-rose-400 disabled:opacity-60 whitespace-nowrap"
+                        >
+                          <Square className="h-3 w-3 fill-current" />
+                          {cancellingGlobalAd
+                            ? 'Stopping...'
+                            : `Cancel Ad (${globalActiveAd.title})`}
+                        </button>
+                      )}
                     </>
                   );
                 })()}
@@ -639,10 +755,38 @@ export default function App() {
                   prev ? { ...prev, active_overlay_layout: nextLayout } : null
                 );
               }}
+              onTournamentRulesUpdated={(tId, nextRules) => {
+                setTournaments((prev) =>
+                  prev.map((item) =>
+                    item.id === tId ? { ...item, rules_json: nextRules } : item
+                  )
+                );
+              }}
               onClose={() => setRemoteMatch(null)}
             />
           );
         })()}
+
+      {canManageMatches && activeAdTournamentId && (
+        <PushAdModal
+          open={showGlobalPushAd}
+          tournamentId={activeAdTournamentId}
+          matchId={fallbackAdMatchId}
+          rulesJson={activeAdTournament?.rules_json}
+          activeAd={globalActiveAd}
+          onActiveAdChanged={(nextAd, nextRules) => {
+            setGlobalActiveAd(nextAd);
+            if (nextRules) {
+              setTournaments((prev) =>
+                prev.map((item) =>
+                  item.id === activeAdTournamentId ? { ...item, rules_json: nextRules } : item
+                )
+              );
+            }
+          }}
+          onClose={() => setShowGlobalPushAd(false)}
+        />
+      )}
     </div>
   );
 }

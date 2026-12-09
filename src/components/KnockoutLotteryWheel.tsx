@@ -73,7 +73,7 @@ export function KnockoutLotteryWheel({
     if (!ledMode) return;
     if (draw.spinNonce > prevNonceRef.current) {
       prevNonceRef.current = draw.spinNonce;
-      setRotationDeg((prev) => prev + 1080 + Math.floor(Math.random() * 180));
+      setRotationDeg((prev) => prev + 3600 + Math.floor(Math.random() * 180));
     }
   }, [draw.spinNonce, ledMode]);
 
@@ -94,13 +94,13 @@ export function KnockoutLotteryWheel({
     setWheelTeamsSnapshot(activePool);
     setSpinning(true);
 
-    // Align center of chosen slice cleanly under top pointer (0 deg)
+    // Align center of chosen slice cleanly under top pointer (0 deg) after ~4.6s suspense spin
     const centerOfSlice = chosenIndex * (360 / activePool.length) + 180 / activePool.length;
     const targetMod = (360 - (centerOfSlice % 360)) % 360;
-    const baseTurns = rotationDeg - (rotationDeg % 360) + 1800;
+    const baseTurns = rotationDeg - (rotationDeg % 360) + 3600;
     setRotationDeg(baseTurns + targetMod);
 
-    await new Promise((resolve) => window.setTimeout(resolve, 1750));
+    await new Promise((resolve) => window.setTimeout(resolve, 4650));
 
     try {
       await onSpinPick(chosenIndex);
@@ -113,8 +113,8 @@ export function KnockoutLotteryWheel({
     if (!onAutoCompleteRound || spinning || autoRunning || draw.status === 'completed') return;
     setAutoRunning(true);
     setSpinning(true);
-    setRotationDeg((prev) => prev + 1800);
-    await new Promise((resolve) => window.setTimeout(resolve, 1400));
+    setRotationDeg((prev) => prev + 3600);
+    await new Promise((resolve) => window.setTimeout(resolve, 4500));
     try {
       await onAutoCompleteRound();
     } finally {
@@ -238,7 +238,7 @@ export function KnockoutLotteryWheel({
                 className="h-full w-full rounded-full"
                 style={{
                   transform: `rotate(${rotationDeg}deg)`,
-                  transition: 'transform 1.75s cubic-bezier(0.12, 0.86, 0.22, 1)',
+                  transition: 'transform 4.6s cubic-bezier(0.10, 0.88, 0.18, 1)',
                 }}
               >
                 {wheelIds.map((teamId, idx) => {
@@ -250,7 +250,36 @@ export function KnockoutLotteryWheel({
                     sliceCount === 1
                       ? '#1d2b45'
                       : SLICE_FILLS[idx % SLICE_FILLS.length];
-                  const labelPos = polarToCartesian(160, 160, 102, midAngle);
+                  const fullName = (team?.name || team?.short_code || 'TEAM').trim();
+                  const radius = sliceCount <= 4 ? 90 : sliceCount <= 8 ? 96 : 102;
+                  const labelPos = polarToCartesian(160, 160, radius, midAngle);
+                  // Keep spoke labels oriented so text reads cleanly and never upside-down
+                  const radialRot = midAngle > 180 ? midAngle + 90 : midAngle - 90;
+
+                  const baseFontSize =
+                    sliceCount <= 2
+                      ? 14
+                      : sliceCount <= 4
+                        ? 12
+                        : sliceCount <= 6
+                          ? 10.5
+                          : sliceCount <= 10
+                            ? 9
+                            : 7.8;
+                  const lenPenalty = fullName.length > 16 ? 2 : fullName.length > 12 ? 1 : 0;
+                  const fontSize = Math.max(7, baseFontSize - lenPenalty);
+
+                  const words = fullName.split(/\s+/);
+                  let line1 = fullName;
+                  let line2 = '';
+                  if (words.length >= 2 && fullName.length > 11 && sliceCount <= 8) {
+                    const midIdx = Math.ceil(words.length / 2);
+                    line1 = words.slice(0, midIdx).join(' ');
+                    line2 = words.slice(midIdx).join(' ');
+                  }
+                  const clipLine = (s: string, maxLen: number) =>
+                    s.length > maxLen ? `${s.slice(0, maxLen - 1)}…` : s;
+                  const maxChars = sliceCount <= 4 ? 17 : sliceCount <= 8 ? 15 : 12;
 
                   return (
                     <g key={`${teamId}-${idx}`}>
@@ -264,13 +293,24 @@ export function KnockoutLotteryWheel({
                         x={labelPos.x}
                         y={labelPos.y}
                         fill="#ffffff"
-                        fontSize={sliceCount > 10 ? 11 : sliceCount > 6 ? 13 : 15}
+                        fontSize={fontSize}
                         fontWeight="800"
                         textAnchor="middle"
                         dominantBaseline="middle"
-                        transform={`rotate(${midAngle - 90}, ${labelPos.x}, ${labelPos.y})`}
+                        transform={`rotate(${radialRot}, ${labelPos.x}, ${labelPos.y})`}
                       >
-                        {team?.short_code || team?.name.slice(0, 5) || 'TEAM'}
+                        {line2 ? (
+                          <>
+                            <tspan x={labelPos.x} dy="-0.45em">
+                              {clipLine(line1, maxChars)}
+                            </tspan>
+                            <tspan x={labelPos.x} dy="1.15em">
+                              {clipLine(line2, maxChars)}
+                            </tspan>
+                          </>
+                        ) : (
+                          clipLine(line1, maxChars)
+                        )}
                       </text>
                     </g>
                   );

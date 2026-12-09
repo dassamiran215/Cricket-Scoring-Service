@@ -1,4 +1,4 @@
-import { BarChart3, CalendarDays, Shield, Trophy, Users } from 'lucide-react';
+import { BarChart3, CalendarDays, Megaphone, Shield, Square, Trophy, Users } from 'lucide-react';
 import type { Profile } from '../types/database';
 import { ShopStewardLogo } from './ShopStewardLogo';
 
@@ -9,6 +9,11 @@ interface TopNavProps {
   onNavigate: (route: AppRoute) => void;
   profile: Profile | null;
   onPrimaryAction: () => void;
+  canPushAd?: boolean;
+  activeAdTitle?: string | null;
+  cancellingAd?: boolean;
+  onOpenPushAd?: () => void;
+  onCancelAd?: () => void;
 }
 
 const NAV_ITEMS: { id: AppRoute; label: string; icon: typeof Trophy }[] = [
@@ -19,20 +24,30 @@ const NAV_ITEMS: { id: AppRoute; label: string; icon: typeof Trophy }[] = [
   { id: 'account', label: 'Access', icon: Shield },
 ];
 
-export function TopNav({ activeRoute, onNavigate, profile, onPrimaryAction }: TopNavProps) {
+export function TopNav({
+  activeRoute,
+  onNavigate,
+  profile,
+  onPrimaryAction,
+  canPushAd = false,
+  activeAdTitle = null,
+  cancellingAd = false,
+  onOpenPushAd,
+  onCancelAd,
+}: TopNavProps) {
   return (
     <>
       {/* Desktop / Tablet 3-zone Top Bar Contract */}
       <header className="sticky top-0 z-30 border-b border-slate-800/80 bg-[#05080f]/95 backdrop-blur-md">
-        <div className="mx-auto flex h-14 max-w-7xl items-center justify-between gap-8 px-4 sm:px-6">
+        <div className="mx-auto flex h-14 max-w-7xl items-center justify-between gap-4 px-4 sm:px-6">
           {/* Zone 1: Single-element brand wordmark */}
           <button
             type="button"
             onClick={() => onNavigate('matches')}
-            className="inline-flex items-center gap-2.5 font-display text-base sm:text-lg font-extrabold tracking-tight text-white whitespace-nowrap shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-amber-400 rounded"
+            className="inline-flex min-w-0 items-center gap-2.5 font-display text-base sm:text-lg font-extrabold tracking-tight text-white whitespace-nowrap shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-amber-400 rounded"
           >
             <ShopStewardLogo size="sm" showWordmark={false} />
-            <span>Shop Steward Cricket</span>
+            <span className="truncate">Shop Steward Cricket</span>
           </button>
 
           {/* Zone 2: Concise single-line nav links */}
@@ -59,12 +74,34 @@ export function TopNav({ activeRoute, onNavigate, profile, onPrimaryAction }: To
             })}
           </nav>
 
-          {/* Zone 3: Single primary action */}
-          <div className="flex items-center gap-3 shrink-0">
+          {/* Zone 3: Universal Ad Controls + Primary Account Badge */}
+          <div className="flex items-center gap-2 shrink-0">
+            {canPushAd && activeAdTitle && onCancelAd && (
+              <button
+                type="button"
+                disabled={cancellingAd}
+                onClick={onCancelAd}
+                title={`Cancel active ad: ${activeAdTitle}`}
+                className="inline-flex min-h-[38px] items-center gap-1.5 rounded-lg bg-rose-500 px-3 py-1.5 text-xs font-extrabold text-white transition hover:bg-rose-400 disabled:opacity-60 whitespace-nowrap shrink-0"
+              >
+                <Square className="h-3 w-3 fill-current" />
+                {cancellingAd ? 'Stopping...' : 'Cancel Ad'}
+              </button>
+            )}
+            {canPushAd && onOpenPushAd && (
+              <button
+                type="button"
+                onClick={onOpenPushAd}
+                className="inline-flex min-h-[38px] items-center gap-1.5 rounded-lg border border-rose-400/50 bg-rose-500/15 px-3 py-1.5 text-xs font-extrabold text-rose-200 transition hover:bg-rose-500/25 whitespace-nowrap shrink-0"
+              >
+                <Megaphone className="h-3.5 w-3.5" />
+                Push Ad
+              </button>
+            )}
             <button
               type="button"
               onClick={onPrimaryAction}
-              className="min-h-[40px] rounded-lg bg-amber-400 px-4 py-2 text-xs font-bold text-slate-950 transition hover:bg-amber-300 whitespace-nowrap shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-amber-300"
+              className="min-h-[38px] rounded-lg bg-amber-400 px-3.5 py-2 text-xs font-bold text-slate-950 transition hover:bg-amber-300 whitespace-nowrap shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-amber-300"
             >
               {profile ? `${profile.role === 'admin' ? 'Admin' : profile.role === 'scorer' ? 'Scorer' : 'Account'}` : 'Sign In'}
             </button>

@@ -7,6 +7,7 @@ import {
   type DeliveryInput,
   type InningsRules,
 } from '../engine/cricketEngine';
+import { computeKnockoutProgress, isKnockoutTournament } from '../engine/knockoutEngine';
 import { getSupabaseClient } from '../lib/supabase';
 import type {
   Match,
@@ -18,6 +19,11 @@ import type {
   Tournament,
   WicketType,
 } from '../types/database';
+import { createFinalMatchFromSemiWinners } from './knockoutService';
+import {
+  broadcastChampionCelebration,
+  type ChampionCelebrationState,
+} from './publicDisplayService';
 
 function requireClient() {
   const client = getSupabaseClient();
@@ -1153,15 +1159,98 @@ export async function finalizeMatchAndStandings(params: {
   // Recompute tournament_points cleanly across all completed matches in this tournament
   await recomputeTournamentStandings(tournament);
 
+  const isFinalChampion = match.stage === 'final' && Boolean(summary.winnerTeamId);
+  const winningTeam =
+    summary.winnerTeamId === teamA.id
+      ? teamA
+      : summary.winnerTeamId === teamB.id
+        ? teamB
+        : null;
+
   await client.from('match_events').insert({
     tournament_id: match.tournament_id,
     match_id: match.id,
     innings_id: (inn4 ?? inn2).id,
     event_type: 'match_end',
-    title: 'Match Complete',
+    title: isFinalChampion && winningTeam ? `${winningTeam.name} — Champions!` : 'Match Complete',
     subtitle: summary.summaryText,
-    payload: { ...summary },
+    payload: {
+      ...summary,
+      isFinalChampion,
+      championTeamId: isFinalChampion && winningTeam ? winningTeam.id : null,
+      championTeamName: isFinalChampion && winningTeam ? winningTeam.name : null,
+    },
   });
+
+  if (isFinalChampion && winningTeam) {
+    try {
+      let potmName: string | null = null;
+      if (playerOfMatchId) {
+        const { data: pRow } = await client
+          .from('players')
+          .select('full_name')
+          .eq('id', playerOfMatchId)
+          .maybeSingle();
+        potmName = (pRow as { full_name?: string } | null)?.full_name ?? null;
+      }
+      const celebration: ChampionCelebrationState = {
+        matchId: match.id,
+        teamId: winningTeam.id,
+        teamName: winningTeam.name,
+        teamShortCode: winningTeam.short_code,
+        teamLogoUrl: winningTeam.logo_url ?? '',
+        teamColor: winningTeam.primary_color,
+        resultSummary: summary.summaryText,
+        playerOfMatchName: potmName,
+        celebratedAt: new Date().toISOString(),
+      };
+      await broadcastChampionCelebration({
+        tournamentId: tournament.id,
+        celebration,
+        rulesJson: tournament.rules_json,
+      });
+    } catch {
+      // Non-fatal: match result already saved
+    }
+  } else if (isKnockoutTournament(tournament) && match.stage !== 'final') {
+    try {
+      const [{ data: freshT }, { data: ttRows }, { data: allMatchesRows }] = await Promise.all([
+        client.from('tournaments').select('*').eq('id', tournament.id).single(),
+        client
+          .from('tournament_teams')
+          .select('team:teams(*)')
+          .eq('tournament_id', tournament.id),
+        client
+          .from('matches')
+          .select('*')
+          .eq('tournament_id', tournament.id)
+          .order('match_number', { ascending: true }),
+      ]);
+      const freshTournament = (freshT as Tournament | null) ?? tournament;
+      const enrolledTeams = ((ttRows ?? []) as unknown as { team: Team | null }[])
+        .map((r) => r.team)
+        .filter((t): t is Team => Boolean(t));
+      const allMatches = (allMatchesRows ?? []) as Match[];
+      const progress = computeKnockoutProgress({
+        tournament: freshTournament,
+        enrolledTeams,
+        matches: allMatches,
+      });
+      if (
+        (enrolledTeams.length > 2 || progress.rounds.some((r) => r.roundNumber > 1)) &&
+        progress.isFinalAutoPair &&
+        !allMatches.some((m) => m.stage === 'final')
+      ) {
+        await createFinalMatchFromSemiWinners({
+          tournament: freshTournament,
+          enrolledTeams,
+          matches: allMatches,
+        });
+      }
+    } catch {
+      // Non-fatal: admin/scorer can still trigger from fixture panel
+    }
+  }
 }
 
 export async function recomputeTournamentStandings(tournament: Tournament): Promise<void> {

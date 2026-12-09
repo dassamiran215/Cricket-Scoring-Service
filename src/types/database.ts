@@ -297,3 +297,19 @@ export interface MatchEvent {
   payload: Record<string, unknown>;
   created_at: string;
 }
+
+export type AdMediaType = 'video' | 'animation' | 'image';
+
+export interface AdMediaItem {
+  id: string;
+  tournament_id: string | null;
+  title: string;
+  media_type: AdMediaType;
+  mime_type: string;
+  file_size_bytes: number;
+  storage_path: string;
+  public_url: string;
+  created_by: string | null;
+  created_at: string;
+  updated_at: string;
+}

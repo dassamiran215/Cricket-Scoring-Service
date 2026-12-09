@@ -1,25 +1,42 @@
 import { useEffect, useRef, useState } from 'react';
 import {
+  BarChart3,
   Cast,
   Check,
   Copy,
+  Megaphone,
   Monitor,
+  Square,
+  Trophy,
   Tv,
   Volume2,
   VolumeX,
   X,
 } from 'lucide-react';
+import { cancelAdTakeover } from '../services/adMediaService';
 import {
   broadcastLedConfig,
   buildLedScreenUrl,
   buildTournamentCastUrl,
+  cancelStatusCast,
+  dismissChampionCelebration,
+  dismissFinalistsReveal,
+  parseChampionCelebration,
+  parseFinalistsReveal,
   parseTournamentLedConfig,
   persistTournamentLedConfig,
+  pinMatchToTournamentCast,
+  subscribeLedConfig,
+  triggerStatusCast,
   updateMatchLedLayout,
+  type ActiveAdTakeover,
+  type ChampionCelebrationState,
+  type FinalistsRevealState,
   type LedDisplayScale,
   type LedScreenType,
 } from '../services/publicDisplayService';
 import type { Match, OverlayLayout, Team, Tournament } from '../types/database';
+import { PushAdModal } from './PushAdModal';
 import { TeamCrest } from './TeamCrest';
 
 export interface LedRemoteControlProps {
@@ -31,6 +48,10 @@ export interface LedRemoteControlProps {
   title?: string;
   subtitle?: string;
   onLayoutChanged?: (nextLayout: OverlayLayout) => void;
+  onTournamentRulesUpdated?: (
+    tournamentId: string,
+    nextRules: Record<string, unknown>
+  ) => void;
   onClose?: () => void;
 }
 
@@ -72,6 +93,7 @@ export function LedRemoteControl({
   title,
   subtitle,
   onLayoutChanged,
+  onTournamentRulesUpdated,
   onClose,
 }: LedRemoteControlProps) {
   const saved = parseTournamentLedConfig(tournament.rules_json);
@@ -92,7 +114,20 @@ export function LedRemoteControl({
   const [copiedCast, setCopiedCast] = useState(false);
   const [copiedMatch, setCopiedMatch] = useState(false);
   const [statusError, setStatusError] = useState<string | null>(null);
+  const [statusNotice, setStatusNotice] = useState<string | null>(null);
+  const [busyCast, setBusyCast] = useState(false);
   const [busyMode, setBusyMode] = useState<OverlayLayout | null>(null);
+  const [activeAd, setActiveAd] = useState<ActiveAdTakeover | null>(saved.activeAd);
+  const [showPushAdModal, setShowPushAdModal] = useState(false);
+  const [cancellingAd, setCancellingAd] = useState(false);
+  const [statusCast, setStatusCast] = useState<boolean>(saved.statusCast);
+  const [finalistsReveal, setFinalistsReveal] = useState<FinalistsRevealState | null>(
+    saved.finalistsReveal
+  );
+  const [championCelebration, setChampionCelebration] =
+    useState<ChampionCelebrationState | null>(saved.championCelebration);
+  const [castingStatusBusy, setCastingStatusBusy] = useState(false);
+  const [dismissingOverlay, setDismissingOverlay] = useState<'finalists' | 'champion' | null>(null);
 
   useEffect(() => {
     const nextSaved = parseTournamentLedConfig(tournament.rules_json);
@@ -106,58 +141,96 @@ export function LedRemoteControl({
     setSoundEnabled(nextSaved.soundEnabled);
     setSoundVolume(nextSaved.soundVolume);
     setCastingNow(nextSaved.activeCastMatchId === match.id);
+    setActiveAd(nextSaved.activeAd);
+    setStatusCast(nextSaved.statusCast);
+    setFinalistsReveal(nextSaved.finalistsReveal);
+    setChampionCelebration(nextSaved.championCelebration);
   }, [match.id, match.status, match.active_overlay_layout, tournament.rules_json]);
+
+  useEffect(() => {
+    const unsub = subscribeLedConfig(tournament.id, (cfg) => {
+      if (cfg.activeAd !== undefined) {
+        setActiveAd(cfg.activeAd ?? null);
+      }
+      if (typeof cfg.statusCast === 'boolean') {
+        setStatusCast(cfg.statusCast);
+      }
+      if ('finalistsReveal' in cfg) {
+        setFinalistsReveal(parseFinalistsReveal(cfg.finalistsReveal));
+      }
+      if ('championCelebration' in cfg) {
+        setChampionCelebration(parseChampionCelebration(cfg.championCelebration));
+      }
+    });
+    return () => unsub();
+  }, [tournament.id]);
 
   useEffect(() => {
     if (variant !== 'modal' || !onClose) return;
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') onClose();
+      if (e.key === 'Escape' && !showPushAdModal) onClose();
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [variant, onClose]);
+  }, [variant, onClose, showPushAdModal]);
 
-  const pushConfigAndCast = (
+  const pushConfigOnly = (
     nextScreen: LedScreenType,
     nextScale: LedDisplayScale,
     nextSound: boolean,
     nextVolume: number,
-    pinMatch: boolean,
     debouncePersist = false
   ) => {
-    const nowIso = new Date().toISOString();
     const cfg = {
       screenType: nextScreen,
       scale: nextScale,
       soundEnabled: nextSound,
       soundVolume: nextVolume,
-      ...(pinMatch
-        ? { activeCastMatchId: match.id, activeCastUpdatedAt: nowIso }
-        : {}),
     };
-    if (pinMatch) setCastingNow(true);
     void broadcastLedConfig(match.id, cfg);
     void broadcastLedConfig(tournament.id, cfg);
+    const runPersist = () => {
+      void persistTournamentLedConfig(tournament.id, tournament.rules_json, cfg)
+        .then((nextRules) => {
+          if (nextRules) onTournamentRulesUpdated?.(tournament.id, nextRules);
+        })
+        .catch(() => {
+          // Scorers still apply updates via live broadcast
+        });
+    };
     if (debouncePersist) {
       if (persistTimerRef.current) window.clearTimeout(persistTimerRef.current);
-      persistTimerRef.current = window.setTimeout(() => {
-        void persistTournamentLedConfig(tournament.id, tournament.rules_json, cfg).catch(() => {});
-      }, 350);
+      persistTimerRef.current = window.setTimeout(runPersist, 350);
     } else {
-      void persistTournamentLedConfig(tournament.id, tournament.rules_json, cfg).catch(() => {
-        // Scorer logins update via live broadcast even when tournament row is admin-locked
-      });
+      runPersist();
     }
   };
 
   const handleSelectLayout = async (mode: OverlayLayout) => {
     setStatusError(null);
+    setStatusNotice(null);
     setBusyMode(mode);
     setLedLayout(mode);
+    setCastingNow(true);
     try {
       await updateMatchLedLayout(match.id, mode);
-      pushConfigAndCast(screenType, ledScale, soundEnabled, soundVolume, true);
+      const { nextRules } = await pinMatchToTournamentCast({
+        tournamentId: tournament.id,
+        matchId: match.id,
+        rulesJson: tournament.rules_json,
+        config: {
+          screenType,
+          scale: ledScale,
+          soundEnabled,
+          soundVolume,
+          layout: mode,
+        },
+      });
+      if (nextRules) {
+        onTournamentRulesUpdated?.(tournament.id, nextRules);
+      }
       onLayoutChanged?.(mode);
+      setStatusNotice(`Sent Match ${match.match_number} (${mode === 'tv' ? 'Live' : mode === 'full' ? 'Scorecard' : mode === 'compact' ? 'Qualified' : 'Result'}) to Big Screen.`);
     } catch (err) {
       setStatusError(
         err instanceof Error ? err.message : 'Unable to switch LED screen mode.'
@@ -169,13 +242,37 @@ export function LedRemoteControl({
 
   const handleCastThisMatch = async () => {
     setStatusError(null);
+    setStatusNotice(null);
+    setBusyCast(true);
+    setCastingNow(true);
     try {
       await updateMatchLedLayout(match.id, ledLayout);
-      pushConfigAndCast(screenType, ledScale, soundEnabled, soundVolume, true);
+      const { nextRules } = await pinMatchToTournamentCast({
+        tournamentId: tournament.id,
+        matchId: match.id,
+        rulesJson: tournament.rules_json,
+        config: {
+          screenType,
+          scale: ledScale,
+          soundEnabled,
+          soundVolume,
+          layout: ledLayout,
+        },
+      });
+      if (nextRules) {
+        onTournamentRulesUpdated?.(tournament.id, nextRules);
+      }
+      onLayoutChanged?.(ledLayout);
+      setStatusNotice(
+        `Now casting Match ${match.match_number} on Big Screen. Keep Permanent Cast Screen open or click Open Cast Screen below.`
+      );
     } catch (err) {
+      setCastingNow(false);
       setStatusError(
         err instanceof Error ? err.message : 'Unable to cast match to LED display.'
       );
+    } finally {
+      setBusyCast(false);
     }
   };
 
@@ -249,21 +346,31 @@ export function LedRemoteControl({
 
         <button
           type="button"
+          disabled={busyCast}
           onClick={() => void handleCastThisMatch()}
-          className={`inline-flex min-h-[38px] items-center gap-1.5 rounded-lg px-3.5 text-xs font-bold transition ${
+          className={`inline-flex min-h-[38px] items-center gap-1.5 rounded-lg px-3.5 text-xs font-bold transition disabled:opacity-60 ${
             castingNow
-              ? 'border border-emerald-400/50 bg-emerald-500/20 text-emerald-200'
+              ? 'border border-emerald-400/50 bg-emerald-500/20 text-emerald-200 hover:bg-emerald-500/30'
               : 'bg-sky-400 text-slate-950 hover:bg-sky-300'
           }`}
         >
           <Cast className="h-3.5 w-3.5" />
-          {castingNow ? 'Casting on Big Screen' : 'Cast Match on Big Screen'}
+          {busyCast
+            ? 'Casting...'
+            : castingNow
+              ? 'Casting on Big Screen'
+              : 'Cast Match on Big Screen'}
         </button>
       </div>
 
       {statusError && (
         <div className="rounded-lg border border-red-500/40 bg-red-950/30 px-3 py-2 text-xs text-red-200">
           {statusError}
+        </div>
+      )}
+      {statusNotice && !statusError && (
+        <div className="rounded-lg border border-emerald-500/35 bg-emerald-950/25 px-3 py-2 text-xs text-emerald-200">
+          {statusNotice}
         </div>
       )}
 
@@ -316,7 +423,7 @@ export function LedRemoteControl({
                 type="button"
                 onClick={() => {
                   setScreenType(opt.id);
-                  pushConfigAndCast(opt.id, ledScale, soundEnabled, soundVolume, false);
+                  pushConfigOnly(opt.id, ledScale, soundEnabled, soundVolume);
                 }}
                 className={`min-h-[32px] rounded-md px-2.5 text-[11px] font-bold transition ${
                   screenType === opt.id
@@ -341,7 +448,7 @@ export function LedRemoteControl({
                 type="button"
                 onClick={() => {
                   setLedScale(opt.id);
-                  pushConfigAndCast(screenType, opt.id, soundEnabled, soundVolume, false);
+                  pushConfigOnly(screenType, opt.id, soundEnabled, soundVolume);
                 }}
                 className={`min-h-[32px] rounded-md px-2.5 text-[11px] font-bold transition ${
                   ledScale === opt.id
@@ -362,7 +469,7 @@ export function LedRemoteControl({
                 const nextVol = nextSound && soundVolume === 0 ? 40 : soundVolume;
                 setSoundEnabled(nextSound);
                 setSoundVolume(nextVol);
-                pushConfigAndCast(screenType, ledScale, nextSound, nextVol, false);
+                pushConfigOnly(screenType, ledScale, nextSound, nextVol);
               }}
               className={`inline-flex items-center gap-1 text-xs font-bold transition ${
                 soundEnabled && soundVolume > 0 ? 'text-amber-300' : 'text-slate-400'
@@ -388,7 +495,7 @@ export function LedRemoteControl({
                 const nextSound = nextVol > 0;
                 setSoundVolume(nextVol);
                 setSoundEnabled(nextSound);
-                pushConfigAndCast(screenType, ledScale, nextSound, nextVol, false, true);
+                pushConfigOnly(screenType, ledScale, nextSound, nextVol, true);
               }}
               className="h-1.5 w-24 cursor-pointer accent-amber-400"
             />
@@ -396,6 +503,140 @@ export function LedRemoteControl({
               {soundEnabled ? `${soundVolume}%` : '0%'}
             </span>
           </div>
+
+          <button
+            type="button"
+            disabled={castingStatusBusy}
+            onClick={async () => {
+              setCastingStatusBusy(true);
+              setStatusError(null);
+              try {
+                if (statusCast) {
+                  const { nextRules } = await cancelStatusCast({
+                    tournamentId: tournament.id,
+                    matchId: match.id,
+                    rulesJson: tournament.rules_json,
+                  });
+                  setStatusCast(false);
+                  if (nextRules) onTournamentRulesUpdated?.(tournament.id, nextRules);
+                } else {
+                  const { nextRules } = await triggerStatusCast({
+                    tournamentId: tournament.id,
+                    matchId: match.id,
+                    rulesJson: tournament.rules_json,
+                  });
+                  setStatusCast(true);
+                  if (nextRules) onTournamentRulesUpdated?.(tournament.id, nextRules);
+                }
+              } catch (err) {
+                setStatusError(
+                  err instanceof Error ? err.message : 'Unable to toggle Status cast.'
+                );
+              } finally {
+                setCastingStatusBusy(false);
+              }
+            }}
+            className={`inline-flex min-h-[34px] items-center gap-1.5 rounded-lg px-3 text-xs font-extrabold transition disabled:opacity-60 whitespace-nowrap ${
+              statusCast
+                ? 'bg-emerald-500 text-slate-950 hover:bg-emerald-400'
+                : 'border border-sky-400/50 bg-sky-500/15 text-sky-200 hover:bg-sky-500/25'
+            }`}
+          >
+            {statusCast ? (
+              <Square className="h-3 w-3 fill-current" />
+            ) : (
+              <BarChart3 className="h-3.5 w-3.5" />
+            )}
+            {castingStatusBusy
+              ? 'Updating...'
+              : statusCast
+                ? 'Cancel Status'
+                : 'Cast Status'}
+          </button>
+
+          {finalistsReveal && (
+            <button
+              type="button"
+              disabled={dismissingOverlay === 'finalists'}
+              onClick={async () => {
+                setDismissingOverlay('finalists');
+                try {
+                  const { nextRules } = await dismissFinalistsReveal({
+                    tournamentId: tournament.id,
+                    matchId: match.id,
+                    rulesJson: tournament.rules_json,
+                  });
+                  setFinalistsReveal(null);
+                  if (nextRules) onTournamentRulesUpdated?.(tournament.id, nextRules);
+                } finally {
+                  setDismissingOverlay(null);
+                }
+              }}
+              className="inline-flex min-h-[34px] items-center gap-1.5 rounded-lg bg-amber-400 px-3 text-xs font-extrabold text-slate-950 transition hover:bg-amber-300 disabled:opacity-60 whitespace-nowrap"
+            >
+              <Square className="h-3 w-3 fill-current" />
+              {dismissingOverlay === 'finalists' ? 'Hiding...' : 'Hide Finalists'}
+            </button>
+          )}
+
+          {championCelebration && (
+            <button
+              type="button"
+              disabled={dismissingOverlay === 'champion'}
+              onClick={async () => {
+                setDismissingOverlay('champion');
+                try {
+                  const { nextRules } = await dismissChampionCelebration({
+                    tournamentId: tournament.id,
+                    matchId: match.id,
+                    rulesJson: tournament.rules_json,
+                  });
+                  setChampionCelebration(null);
+                  if (nextRules) onTournamentRulesUpdated?.(tournament.id, nextRules);
+                } finally {
+                  setDismissingOverlay(null);
+                }
+              }}
+              className="inline-flex min-h-[34px] items-center gap-1.5 rounded-lg bg-amber-500 px-3 text-xs font-extrabold text-slate-950 transition hover:bg-amber-400 disabled:opacity-60 whitespace-nowrap"
+            >
+              <Trophy className="h-3.5 w-3.5" />
+              {dismissingOverlay === 'champion' ? 'Stopping...' : 'End Celebration'}
+            </button>
+          )}
+
+          <button
+            type="button"
+            onClick={() => setShowPushAdModal(true)}
+            className="inline-flex min-h-[34px] items-center gap-1.5 rounded-lg border border-rose-400/50 bg-rose-500/15 px-3 text-xs font-bold text-rose-200 transition hover:bg-rose-500/25"
+          >
+            <Megaphone className="h-3.5 w-3.5" />
+            Push Ad
+          </button>
+
+          {activeAd && (
+            <button
+              type="button"
+              disabled={cancellingAd}
+              onClick={async () => {
+                setCancellingAd(true);
+                try {
+                  const { nextRules } = await cancelAdTakeover({
+                    tournamentId: tournament.id,
+                    matchId: match.id,
+                    rulesJson: tournament.rules_json,
+                  });
+                  setActiveAd(null);
+                  if (nextRules) onTournamentRulesUpdated?.(tournament.id, nextRules);
+                } finally {
+                  setCancellingAd(false);
+                }
+              }}
+              className="inline-flex min-h-[34px] items-center gap-1.5 rounded-lg bg-rose-500 px-3 text-xs font-extrabold text-white transition hover:bg-rose-400 disabled:opacity-60"
+            >
+              <Square className="h-3 w-3 fill-current" />
+              {cancellingAd ? 'Stopping...' : `Cancel Ad (${activeAd.title})`}
+            </button>
+          )}
         </div>
       </div>
 
@@ -473,8 +714,8 @@ export function LedRemoteControl({
     </div>
   );
 
-  if (variant === 'modal') {
-    return (
+  const modalOrInline =
+    variant === 'modal' ? (
       <div
         className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4 backdrop-blur-xs"
         onClick={(e) => {
@@ -483,8 +724,25 @@ export function LedRemoteControl({
       >
         <div className="w-full max-w-2xl">{card}</div>
       </div>
+    ) : (
+      card
     );
-  }
 
-  return card;
+  return (
+    <>
+      {modalOrInline}
+      <PushAdModal
+        open={showPushAdModal}
+        tournamentId={tournament.id}
+        matchId={match.id}
+        rulesJson={tournament.rules_json}
+        activeAd={activeAd}
+        onActiveAdChanged={(nextAd, nextRules) => {
+          setActiveAd(nextAd);
+          if (nextRules) onTournamentRulesUpdated?.(tournament.id, nextRules);
+        }}
+        onClose={() => setShowPushAdModal(false)}
+      />
+    </>
+  );
 }

@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { Award, CheckCircle2, Trophy, XCircle } from 'lucide-react';
+import { Award, CheckCircle2, Trophy, Volume2, VolumeX, XCircle } from 'lucide-react';
 import {
   computeKnockoutProgress,
   isKnockoutTournament,
@@ -7,16 +7,26 @@ import {
   type KnockoutWheelDrawState,
 } from '../engine/knockoutEngine';
 import { getSupabaseClient } from '../lib/supabase';
+import { cancelAdTakeover } from '../services/adMediaService';
 import {
   playBroadcastSound,
+  setAdAudioSilenced,
   setStadiumAmbience,
+  subscribeBroadcastAudioState,
   unlockBroadcastAudio,
 } from '../services/ledSoundEngine';
 import {
   loadLedMatchBundle,
   loadLedWheelBundle,
+  parseActiveAdTakeover,
+  parseChampionCelebration,
+  parseFinalistsReveal,
   parseTournamentLedConfig,
   resolveTournamentCastMatchId,
+  subscribeLedConfig,
+  type ActiveAdTakeover,
+  type ChampionCelebrationState,
+  type FinalistsRevealState,
   type LedDisplayConfig,
   type LedDisplayScale,
   type LedMatchBundle,
@@ -39,6 +49,9 @@ interface LedDisplayViewProps {
   initialScale?: LedDisplayScale;
   hasExplicitScreenParam?: boolean;
   hasExplicitSizeParam?: boolean;
+  managedByCast?: boolean;
+  externalConfig?: Partial<LedDisplayConfig> | null;
+  onAdAutoEnded?: () => void;
 }
 
 function normalizeTeamColor(hex: string | undefined | null, fallback = '#fbbf24'): string {
@@ -515,6 +528,7 @@ function buildQualificationBoard({
     const championTeam = progress.championTeamId
       ? enrolledTeams.find((t) => t.id === progress.championTeamId) ?? null
       : null;
+    const roundByNumber = new Map(progress.rounds.map((r) => [r.roundNumber, r]));
 
     const qualified: QualificationBoardItem[] = [];
     const eliminated: QualificationBoardItem[] = [];
@@ -523,12 +537,37 @@ function buildQualificationBoard({
     for (const rec of Object.values(progress.teamStatusById)) {
       const s = ensureTeam(rec.team);
       const recordText = `${s.won}W - ${s.lost}L`;
-      if (rec.status === 'champion' || rec.status === 'qualified' || rec.status === 'bye') {
+      const curRound = roundByNumber.get(rec.lastRoundNumber);
+      const hasAdvancedFromEarlierRound = rec.wins > 0 || rec.lastRoundNumber > 1;
+
+      if (
+        rec.status === 'champion' ||
+        rec.status === 'qualified' ||
+        rec.status === 'bye' ||
+        (rec.status === 'paired' && hasAdvancedFromEarlierRound)
+      ) {
+        let badge = 'Qualified';
+        if (rec.status === 'champion') {
+          badge = 'Champion';
+        } else if (rec.status === 'bye') {
+          badge = 'Bye · Qualified';
+        } else if (curRound?.stage === 'final') {
+          badge = 'Finalist';
+        } else if (curRound?.stage === 'semi_final') {
+          badge = rec.status === 'qualified' ? 'Finalist' : 'Semi-Finalist';
+        } else if (curRound?.stage === 'quarter_final') {
+          badge = rec.status === 'qualified' ? 'Semi-Finalist' : 'Quarter-Finalist';
+        } else if (rec.lastRoundNumber > 1) {
+          badge = `Round ${rec.lastRoundNumber}`;
+        }
+
         qualified.push({
           team: rec.team,
           status: 'qualified',
-          badge: rec.status === 'champion' ? 'Champion' : rec.status === 'bye' ? 'Bye · Qualified' : 'Qualified',
-          detail: rec.statusLabel || recordText,
+          badge,
+          detail: curRound?.name && rec.status === 'paired'
+            ? `${curRound.name} · ${recordText}`
+            : rec.statusLabel || recordText,
           won: s.won,
           lost: s.lost,
           nrr: s.nrr,
@@ -634,32 +673,690 @@ function buildQualificationBoard({
   return { qualified, eliminated, contenders, championTeam: null };
 }
 
+function AdTakeoverOverlay({
+  activeAd,
+  onAutoEnd,
+}: {
+  activeAd: ActiveAdTakeover;
+  onAutoEnd: () => void;
+}) {
+  const videoRef = useRef<HTMLVideoElement | null>(null);
+  const [lottieData, setLottieData] = useState<object | null>(null);
+  const [videoMutedByAutoplay, setVideoMutedByAutoplay] = useState(false);
+  const endedRef = useRef(false);
+  const onAutoEndRef = useRef(onAutoEnd);
+  onAutoEndRef.current = onAutoEnd;
+
+  const isLottieJson =
+    activeAd.mediaType === 'animation' &&
+    (activeAd.mimeType === 'application/json' ||
+      activeAd.mimeType === 'text/json' ||
+      activeAd.publicUrl.toLowerCase().includes('.json'));
+
+  useEffect(() => {
+    endedRef.current = false;
+  }, [activeAd.id, activeAd.startedAt]);
+
+  // Lower stadium crowd sound to 0 while video ad plays, and restore when ad ends or closes
+  useEffect(() => {
+    setAdAudioSilenced(activeAd.mediaType === 'video');
+    return () => {
+      setAdAudioSilenced(false);
+    };
+  }, [activeAd.id, activeAd.mediaType, activeAd.startedAt]);
+
+  useEffect(() => {
+    if (activeAd.mediaType !== 'video') {
+      setVideoMutedByAutoplay(false);
+      return;
+    }
+    const videoEl = videoRef.current;
+    if (!videoEl) return;
+    let cancelled = false;
+    setVideoMutedByAutoplay(false);
+    videoEl.muted = false;
+    videoEl.volume = 1;
+    void videoEl.play().catch(() => {
+      if (cancelled) return;
+      videoEl.muted = true;
+      setVideoMutedByAutoplay(true);
+      void videoEl.play().catch(() => {});
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [activeAd.id, activeAd.mediaType, activeAd.publicUrl, activeAd.startedAt]);
+
+  const unmuteVideoNow = useCallback(() => {
+    const videoEl = videoRef.current;
+    if (videoEl && activeAd.mediaType === 'video') {
+      videoEl.muted = false;
+      videoEl.volume = 1;
+      if (videoEl.paused) {
+        void videoEl.play().catch(() => {});
+      }
+      setVideoMutedByAutoplay(false);
+    }
+    void unlockBroadcastAudio();
+  }, [activeAd.mediaType]);
+
+  useEffect(() => {
+    if (!videoMutedByAutoplay) return;
+    const onGesture = () => {
+      unmuteVideoNow();
+    };
+    window.addEventListener('click', onGesture);
+    window.addEventListener('touchend', onGesture);
+    window.addEventListener('keydown', onGesture);
+    return () => {
+      window.removeEventListener('click', onGesture);
+      window.removeEventListener('touchend', onGesture);
+      window.removeEventListener('keydown', onGesture);
+    };
+  }, [videoMutedByAutoplay, unmuteVideoNow]);
+
+  useEffect(() => {
+    if (!isLottieJson) {
+      setLottieData(null);
+      return;
+    }
+    let cancelled = false;
+    setLottieData(null);
+    void fetch(activeAd.publicUrl)
+      .then((res) => (res.ok ? res.json() : null))
+      .then((json) => {
+        if (!cancelled && json && typeof json === 'object') {
+          setLottieData(json as object);
+        }
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [isLottieJson, activeAd.publicUrl]);
+
+  const triggerAutoEnd = useCallback(() => {
+    if (endedRef.current) return;
+    endedRef.current = true;
+    setAdAudioSilenced(false);
+    onAutoEndRef.current();
+  }, []);
+
+  return (
+    <div
+      onClick={unmuteVideoNow}
+      className="fixed inset-0 z-[80] flex items-center justify-center overflow-hidden bg-black"
+      aria-live="off"
+    >
+      {activeAd.mediaType === 'video' ? (
+        <>
+          <video
+            key={`${activeAd.id}-${activeAd.startedAt}`}
+            ref={videoRef}
+            src={activeAd.publicUrl}
+            preload="auto"
+            playsInline
+            onEnded={triggerAutoEnd}
+            onError={triggerAutoEnd}
+            className="h-full w-full object-contain"
+          />
+          {videoMutedByAutoplay && (
+            <button
+              type="button"
+              onClick={(e) => {
+                e.stopPropagation();
+                unmuteVideoNow();
+              }}
+              className="fixed right-6 bottom-6 z-[90] inline-flex items-center gap-2 rounded-full border border-amber-300/75 bg-black/85 px-4 py-2.5 text-xs font-extrabold uppercase tracking-wider text-amber-300 shadow-[0_8px_28px_rgba(0,0,0,0.65)] backdrop-blur-md transition hover:scale-105 hover:bg-amber-400 hover:text-black"
+            >
+              <VolumeX className="h-4 w-4 animate-pulse" />
+              Tap Anywhere to Unmute Video
+            </button>
+          )}
+        </>
+      ) : isLottieJson ? (
+        lottieData ? (
+          <LottieAnimation
+            animationData={lottieData}
+            loop
+            autoplay
+            className="h-full w-full"
+          />
+        ) : (
+          <BatBallLoader size="md" label="" />
+        )
+      ) : (
+        <img
+          src={activeAd.publicUrl}
+          alt={activeAd.title}
+          className="h-full w-full object-contain"
+        />
+      )}
+    </div>
+  );
+}
+
+function FinalistsRevealOverlay({
+  finalists,
+  tournamentName,
+  venue,
+  brandLogoUrl,
+  isP4,
+}: {
+  finalists: FinalistsRevealState;
+  tournamentName: string;
+  venue?: string;
+  brandLogoUrl?: string;
+  isP4: boolean;
+}) {
+  const colorA = normalizeTeamColor(finalists.teamAColor, '#fbbf24');
+  const colorB = normalizeTeamColor(finalists.teamBColor, '#38bdf8');
+  return (
+    <div
+      className={`animate-led-takeover fixed inset-0 z-[58] flex flex-col items-center justify-between overflow-hidden px-6 py-6 text-center text-white ${
+        isP4 ? 'bg-black' : 'bg-[#040812]'
+      }`}
+      style={{
+        backgroundImage: `radial-gradient(circle at 22% 50%, ${colorA}2c, transparent 48%), radial-gradient(circle at 78% 50%, ${colorB}2c, transparent 48%), radial-gradient(circle at 50% 15%, rgba(251,191,36,0.18), transparent 45%)`,
+      }}
+    >
+      <div className="flex flex-col items-center gap-2 pt-2">
+        <ShopStewardLogo customLogoUrl={brandLogoUrl} size="md" tone="light" />
+        <div className="hud-cut-both bg-gradient-to-r from-amber-300 via-amber-400 to-amber-500 px-8 py-1.5 font-broadcast text-lg font-black uppercase tracking-[0.26em] text-black sm:text-2xl">
+          Grand Final Matchup Set · Finalists
+        </div>
+        <p className="font-broadcast text-xl font-bold uppercase tracking-widest text-slate-300 sm:text-2xl">
+          {tournamentName}
+        </p>
+      </div>
+
+      <div className="my-auto flex w-full max-w-6xl flex-col items-center justify-center gap-6 sm:flex-row sm:gap-10">
+        <div
+          className="flex w-full flex-1 flex-col items-center gap-4 rounded-2xl border-2 px-6 py-8 shadow-[0_0_48px_rgba(0,0,0,0.65)]"
+          style={{
+            borderColor: `${colorA}aa`,
+            background: `linear-gradient(155deg, ${colorA}24, rgba(7,12,24,0.92))`,
+          }}
+        >
+          <TeamCrest
+            name={finalists.teamAName}
+            shortCode={finalists.teamAShortCode}
+            logoUrl={finalists.teamALogoUrl}
+            primaryColor={finalists.teamAColor}
+            size="lg"
+          />
+          <span className="rounded-md bg-white/10 px-3 py-0.5 font-broadcast text-xs font-extrabold uppercase tracking-[0.25em] text-amber-300">
+            Finalist 1
+          </span>
+          <h2
+            className="font-broadcast font-black uppercase leading-none tracking-tight text-white"
+            style={{ fontSize: 'clamp(2.2rem, 4.6vw, 4.4rem)' }}
+          >
+            {finalists.teamAName}
+          </h2>
+        </div>
+
+        <div className="hud-cut-both shrink-0 bg-gradient-to-r from-amber-300 to-amber-500 px-8 py-3 font-broadcast text-4xl font-black text-black shadow-[0_0_32px_rgba(251,191,36,0.45)] sm:text-5xl">
+          VS
+        </div>
+
+        <div
+          className="flex w-full flex-1 flex-col items-center gap-4 rounded-2xl border-2 px-6 py-8 shadow-[0_0_48px_rgba(0,0,0,0.65)]"
+          style={{
+            borderColor: `${colorB}aa`,
+            background: `linear-gradient(155deg, ${colorB}24, rgba(7,12,24,0.92))`,
+          }}
+        >
+          <TeamCrest
+            name={finalists.teamBName}
+            shortCode={finalists.teamBShortCode}
+            logoUrl={finalists.teamBLogoUrl}
+            primaryColor={finalists.teamBColor}
+            size="lg"
+          />
+          <span className="rounded-md bg-white/10 px-3 py-0.5 font-broadcast text-xs font-extrabold uppercase tracking-[0.25em] text-sky-300">
+            Finalist 2
+          </span>
+          <h2
+            className="font-broadcast font-black uppercase leading-none tracking-tight text-white"
+            style={{ fontSize: 'clamp(2.2rem, 4.6vw, 4.4rem)' }}
+          >
+            {finalists.teamBName}
+          </h2>
+        </div>
+      </div>
+
+      <div className="flex flex-wrap items-center justify-center gap-3 pb-2 font-broadcast text-lg font-extrabold uppercase tracking-[0.2em] text-amber-300 sm:text-2xl">
+        <span>Match {finalists.matchNumber} · Grand Final</span>
+        {venue && <span className="text-slate-500">· {venue}</span>}
+      </div>
+    </div>
+  );
+}
+
+function ChampionCelebrationOverlay({
+  celebration,
+  tournamentName,
+  brandLogoUrl,
+}: {
+  celebration: ChampionCelebrationState;
+  tournamentName: string;
+  brandLogoUrl?: string;
+}) {
+  const teamColor = normalizeTeamColor(celebration.teamColor, '#fbbf24');
+  return (
+    <div
+      className="animate-led-takeover fixed inset-0 z-[65] flex flex-col items-center justify-center overflow-hidden px-6 py-6 text-center text-white"
+      style={{
+        background: `radial-gradient(circle at 50% 42%, #fde047 0%, #d97706 32%, ${teamColor}44 58%, #04070f 100%)`,
+      }}
+    >
+      <div
+        aria-hidden="true"
+        className="animate-stinger-ring pointer-events-none absolute h-[52vw] w-[52vw] rounded-full border-4 border-amber-300/35"
+      />
+      <div
+        aria-hidden="true"
+        className="animate-stinger-ring pointer-events-none absolute h-[34vw] w-[34vw] rounded-full border-4 border-white/25"
+        style={{ animationDelay: '0.45s' }}
+      />
+
+      <div className="animate-logo-hero relative z-10 mb-3">
+        <ShopStewardLogo customLogoUrl={brandLogoUrl} size="md" tone="light" />
+      </div>
+
+      <div className="hud-cut-both relative z-10 mb-4 inline-flex items-center gap-2.5 bg-black px-8 py-1.5 font-broadcast text-xl font-black uppercase tracking-[0.26em] text-amber-300 shadow-[0_0_28px_rgba(0,0,0,0.5)] sm:text-3xl">
+        <Trophy className="h-7 w-7 text-amber-400" />
+        {tournamentName} · Champions!
+      </div>
+
+      <div className="animate-giant-digit relative z-10 my-2 flex flex-col items-center gap-4">
+        <div
+          className="rounded-3xl border-4 border-amber-300/80 bg-black/50 p-5 shadow-[0_0_64px_rgba(251,191,36,0.55)]"
+          style={{
+            boxShadow: `0 0 70px ${teamColor}66`,
+          }}
+        >
+          <TeamCrest
+            name={celebration.teamName}
+            shortCode={celebration.teamShortCode}
+            logoUrl={celebration.teamLogoUrl}
+            primaryColor={celebration.teamColor}
+            size="lg"
+          />
+        </div>
+        <h1
+          className="font-broadcast font-black uppercase leading-none tracking-tight text-white drop-shadow-[0_12px_36px_rgba(0,0,0,0.85)]"
+          style={{ fontSize: 'clamp(3.2rem, 8.8vw, 7.8rem)' }}
+        >
+          {celebration.teamName}
+        </h1>
+      </div>
+
+      <p
+        className="relative z-10 mt-2 max-w-5xl font-broadcast font-extrabold uppercase tracking-wide text-amber-100 drop-shadow-[0_4px_16px_rgba(0,0,0,0.8)]"
+        style={{ fontSize: 'clamp(1.4rem, 3.3vw, 2.75rem)' }}
+      >
+        {celebration.resultSummary}
+      </p>
+
+      {celebration.playerOfMatchName && (
+        <div className="hud-cut-both relative z-10 mt-5 inline-flex items-center gap-3 bg-gradient-to-r from-amber-300 to-amber-500 px-7 py-2.5 text-black shadow-[0_0_32px_rgba(251,191,36,0.45)]">
+          <Award className="h-7 w-7 shrink-0" />
+          <div className="text-left">
+            <p className="font-broadcast text-[11px] font-black uppercase tracking-[0.2em]">
+              Final Player of the Match
+            </p>
+            <p className="font-broadcast text-2xl font-black uppercase leading-none">
+              {celebration.playerOfMatchName}
+            </p>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}
+
+function StatusCastOverlay({
+  tournament,
+  enrolledTeams,
+  matches,
+  standings,
+  isP4,
+}: {
+  tournament: Tournament;
+  enrolledTeams: Team[];
+  matches: Match[];
+  standings: TournamentPointWithTeam[];
+  isP4: boolean;
+}) {
+  const isKnockout = isKnockoutTournament(tournament);
+  const qualBoard = useMemo(
+    () =>
+      buildQualificationBoard({
+        tournament,
+        enrolledTeams,
+        matches,
+        standings,
+        isKnockout,
+      }),
+    [tournament, enrolledTeams, matches, standings, isKnockout]
+  );
+
+  return (
+    <div
+      className={`fixed inset-0 z-[60] flex flex-col justify-between overflow-y-auto px-4 py-4 text-white sm:px-8 sm:py-5 ${
+        isP4 ? 'bg-black' : 'bg-[#040812]'
+      }`}
+    >
+      <header className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-800 pb-3">
+        <div className="flex items-center gap-3">
+          <div className="hud-cut-right bg-gradient-to-r from-amber-300 to-amber-500 px-4 py-1 font-broadcast text-sm font-black uppercase tracking-widest text-black sm:text-lg">
+            TOURNAMENT STATUS
+          </div>
+          <h2 className="flex items-center gap-2.5 font-broadcast text-2xl font-extrabold uppercase tracking-wide text-amber-400 sm:text-4xl">
+            <Trophy className="h-7 w-7" />
+            {tournament.name}
+          </h2>
+        </div>
+        <span className="font-broadcast text-lg font-bold uppercase tracking-wider text-slate-300 sm:text-xl">
+          {tournament.season || (isKnockout ? 'Knockout Bracket' : 'Points Table')}
+        </span>
+      </header>
+
+      <main className="my-auto flex flex-1 flex-col justify-center gap-4 py-4">
+        {qualBoard.championTeam && (
+          <div className="flex items-center justify-between gap-4 rounded-xl border-2 border-amber-400 bg-gradient-to-r from-amber-500/20 via-amber-400/10 to-transparent px-5 py-3">
+            <div className="flex items-center gap-3">
+              <TeamCrest
+                name={qualBoard.championTeam.name}
+                shortCode={qualBoard.championTeam.short_code}
+                logoUrl={qualBoard.championTeam.logo_url}
+                primaryColor={qualBoard.championTeam.primary_color}
+                size="md"
+              />
+              <div>
+                <p className="font-broadcast text-xs font-extrabold uppercase tracking-[0.2em] text-amber-300">
+                  Tournament Champion
+                </p>
+                <p className="font-broadcast text-3xl font-black uppercase leading-none text-white sm:text-4xl">
+                  {qualBoard.championTeam.name}
+                </p>
+              </div>
+            </div>
+            <span className="rounded-lg bg-amber-400 px-4 py-1 font-broadcast text-xl font-black uppercase text-black">
+              Champion
+            </span>
+          </div>
+        )}
+
+        {!isKnockout && standings.length > 0 && (
+          <section className="overflow-hidden rounded-xl border border-slate-800 bg-[#0b1220]">
+            <table className="w-full text-left">
+              <thead>
+                <tr className="border-b border-slate-800 bg-slate-950/80 font-broadcast text-sm font-black uppercase tracking-wider text-slate-400">
+                  <th className="px-4 py-2.5">#</th>
+                  <th className="px-4 py-2.5">Team</th>
+                  <th className="px-3 py-2.5 text-right">M</th>
+                  <th className="px-3 py-2.5 text-right">W</th>
+                  <th className="px-3 py-2.5 text-right">L</th>
+                  <th className="px-4 py-2.5 text-right text-amber-400">Pts</th>
+                  <th className="px-4 py-2.5 text-right">NRR</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-slate-800/80 font-broadcast text-xl">
+                {standings.slice(0, 8).map((row, idx) => (
+                  <tr key={row.id}>
+                    <td className="px-4 py-2 font-mono-num text-base text-slate-400">{idx + 1}</td>
+                    <td className="px-4 py-2">
+                      <div className="flex items-center gap-3">
+                        <TeamCrest
+                          name={row.team.name}
+                          shortCode={row.team.short_code}
+                          logoUrl={row.team.logo_url}
+                          primaryColor={row.team.primary_color}
+                          size="sm"
+                        />
+                        <span className="font-extrabold uppercase text-white">{row.team.name}</span>
+                      </div>
+                    </td>
+                    <td className="px-3 py-2 text-right font-mono-num">{row.matches_played}</td>
+                    <td className="px-3 py-2 text-right font-mono-num text-emerald-300">{row.won}</td>
+                    <td className="px-3 py-2 text-right font-mono-num text-red-300">{row.lost}</td>
+                    <td className="px-4 py-2 text-right font-mono-num font-black text-amber-400">
+                      {row.points}
+                    </td>
+                    <td className="px-4 py-2 text-right font-mono-num text-sky-300">
+                      {Number(row.net_run_rate) >= 0 ? '+' : ''}
+                      {Number(row.net_run_rate).toFixed(3)}
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </section>
+        )}
+
+        <div className="grid gap-4 lg:grid-cols-2">
+          <section className="flex flex-col overflow-hidden rounded-xl border-2 border-emerald-500/50 bg-[#071512]">
+            <div className="flex items-center justify-between border-b border-emerald-500/30 bg-emerald-500/15 px-5 py-3">
+              <div className="flex items-center gap-2.5">
+                <CheckCircle2 className="h-6 w-6 text-emerald-400" />
+                <h3 className="font-broadcast text-2xl font-black uppercase tracking-wider text-emerald-300 sm:text-3xl">
+                  Qualified Teams
+                </h3>
+              </div>
+              <span className="font-mono-num rounded-lg bg-emerald-500/25 px-3 py-0.5 text-lg font-black text-emerald-200">
+                {qualBoard.qualified.length}
+              </span>
+            </div>
+            <div className="divide-y divide-emerald-500/15 p-2">
+              {qualBoard.qualified.length === 0 ? (
+                <p className="py-8 text-center font-broadcast text-xl uppercase text-slate-400">
+                  No teams qualified yet
+                </p>
+              ) : (
+                qualBoard.qualified.map((item) => (
+                  <div
+                    key={item.team.id}
+                    className="flex items-center justify-between gap-3 rounded-lg px-3 py-2.5"
+                  >
+                    <div className="flex min-w-0 items-center gap-3">
+                      <TeamCrest
+                        name={item.team.name}
+                        shortCode={item.team.short_code}
+                        logoUrl={item.team.logo_url}
+                        primaryColor={item.team.primary_color}
+                        size="md"
+                      />
+                      <div className="min-w-0">
+                        <p className="truncate font-broadcast text-2xl font-extrabold uppercase text-white sm:text-3xl">
+                          {item.team.name}
+                        </p>
+                        <p className="font-mono-num text-xs font-bold text-emerald-200/80 sm:text-sm">
+                          {item.detail}
+                        </p>
+                      </div>
+                    </div>
+                    <span className="shrink-0 rounded-lg border border-emerald-400/50 bg-emerald-500/25 px-3.5 py-1 font-broadcast text-base font-black uppercase text-emerald-200 sm:text-lg">
+                      {item.badge}
+                    </span>
+                  </div>
+                ))
+              )}
+            </div>
+          </section>
+
+          <section className="flex flex-col overflow-hidden rounded-xl border-2 border-red-500/50 bg-[#17090c]">
+            <div className="flex items-center justify-between border-b border-red-500/30 bg-red-500/15 px-5 py-3">
+              <div className="flex items-center gap-2.5">
+                <XCircle className="h-6 w-6 text-red-400" />
+                <h3 className="font-broadcast text-2xl font-black uppercase tracking-wider text-red-300 sm:text-3xl">
+                  Eliminated Teams
+                </h3>
+              </div>
+              <span className="font-mono-num rounded-lg bg-red-500/25 px-3 py-0.5 text-lg font-black text-red-200">
+                {qualBoard.eliminated.length}
+              </span>
+            </div>
+            <div className="divide-y divide-red-500/15 p-2">
+              {qualBoard.eliminated.length === 0 ? (
+                <p className="py-8 text-center font-broadcast text-xl uppercase text-slate-400">
+                  No teams eliminated yet
+                </p>
+              ) : (
+                qualBoard.eliminated.map((item) => (
+                  <div
+                    key={item.team.id}
+                    className="flex items-center justify-between gap-3 rounded-lg px-3 py-2.5 opacity-90"
+                  >
+                    <div className="flex min-w-0 items-center gap-3">
+                      <TeamCrest
+                        name={item.team.name}
+                        shortCode={item.team.short_code}
+                        logoUrl={item.team.logo_url}
+                        primaryColor={item.team.primary_color}
+                        size="md"
+                      />
+                      <div className="min-w-0">
+                        <p className="truncate font-broadcast text-2xl font-extrabold uppercase text-slate-200 line-through sm:text-3xl">
+                          {item.team.name}
+                        </p>
+                        <p className="font-mono-num text-xs font-bold text-red-200/75 sm:text-sm">
+                          {item.detail}
+                        </p>
+                      </div>
+                    </div>
+                    <span className="shrink-0 rounded-lg border border-red-400/50 bg-red-500/25 px-3.5 py-1 font-broadcast text-base font-black uppercase text-red-200 sm:text-lg">
+                      {item.badge}
+                    </span>
+                  </div>
+                ))
+              )}
+            </div>
+          </section>
+        </div>
+
+        {qualBoard.contenders.length > 0 && (
+          <section className="rounded-xl border border-slate-800 bg-[#0b1220] px-4 py-3">
+            <p className="mb-2 font-broadcast text-sm font-extrabold uppercase tracking-widest text-sky-300">
+              Still Playing / Upcoming ({qualBoard.contenders.length})
+            </p>
+            <div className="grid gap-2.5 sm:grid-cols-2 lg:grid-cols-4">
+              {qualBoard.contenders.map((item) => (
+                <div
+                  key={item.team.id}
+                  className="flex items-center justify-between gap-2 rounded-lg border border-slate-800 bg-slate-950/70 px-3 py-2"
+                >
+                  <div className="flex min-w-0 items-center gap-2.5">
+                    <TeamCrest
+                      name={item.team.name}
+                      shortCode={item.team.short_code}
+                      logoUrl={item.team.logo_url}
+                      primaryColor={item.team.primary_color}
+                      size="sm"
+                    />
+                    <span className="truncate font-broadcast text-lg font-extrabold uppercase text-white">
+                      {item.team.name}
+                    </span>
+                  </div>
+                  <span className="shrink-0 rounded bg-sky-500/20 px-2 py-0.5 font-broadcast text-xs font-black uppercase text-sky-300">
+                    {item.badge}
+                  </span>
+                </div>
+              ))}
+            </div>
+          </section>
+        )}
+      </main>
+
+      <footer className="flex items-center justify-between border-t border-slate-800 pt-2 font-broadcast text-xs font-bold uppercase tracking-widest text-slate-400 sm:text-sm">
+        <span>{tournament.location || 'Live Tournament Status'}</span>
+        <span>{tournament.organizer_name || 'Shop Steward Cricket'}</span>
+      </footer>
+    </div>
+  );
+}
+
 export function LedDisplayView({
   matchId,
   initialScreenType = 'p4',
   initialScale = 'normal',
   hasExplicitScreenParam = false,
   hasExplicitSizeParam = false,
+  managedByCast = false,
+  externalConfig = null,
+  onAdAutoEnded,
 }: LedDisplayViewProps) {
   const containerRef = useRef<HTMLDivElement>(null);
   const [bundle, setBundle] = useState<LedMatchBundle | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
 
-  const [screenType, setScreenType] = useState<LedScreenType>(initialScreenType);
-  const [scale, setScale] = useState<LedDisplayScale>(initialScale);
-  const [soundEnabled, setSoundEnabled] = useState<boolean>(true);
-  const [soundVolume, setSoundVolume] = useState<number>(40);
-  const [brandLogoUrl, setBrandLogoUrl] = useState<string>('');
-  const soundEnabledRef = useRef<boolean>(true);
-  const soundVolumeRef = useRef<number>(40);
-  const hasBroadcastOverrideRef = useRef(false);
+  const [screenType, setScreenType] = useState<LedScreenType>(
+    externalConfig?.screenType ?? initialScreenType
+  );
+  const [scale, setScale] = useState<LedDisplayScale>(externalConfig?.scale ?? initialScale);
+  const [soundEnabled, setSoundEnabled] = useState<boolean>(
+    externalConfig?.soundEnabled ?? true
+  );
+  const [soundVolume, setSoundVolume] = useState<number>(externalConfig?.soundVolume ?? 40);
+  const [brandLogoUrl, setBrandLogoUrl] = useState<string>(externalConfig?.brandLogoUrl ?? '');
+  const [layoutOverride, setLayoutOverride] = useState<OverlayLayout | null>(
+    externalConfig?.layout ?? null
+  );
+  const [activeAd, setActiveAd] = useState<ActiveAdTakeover | null>(
+    externalConfig?.activeAd ?? null
+  );
+  const [statusCast, setStatusCast] = useState<boolean>(
+    Boolean(externalConfig?.statusCast)
+  );
+  const [finalistsReveal, setFinalistsReveal] = useState<FinalistsRevealState | null>(
+    externalConfig?.finalistsReveal ?? null
+  );
+  const [championCelebration, setChampionCelebration] =
+    useState<ChampionCelebrationState | null>(externalConfig?.championCelebration ?? null);
+  const activeAdUpdatedAtRef = useRef<number>(
+    externalConfig?.activeAdUpdatedAt
+      ? new Date(externalConfig.activeAdUpdatedAt).getTime() || 0
+      : 0
+  );
+  const statusCastUpdatedAtRef = useRef<number>(
+    externalConfig?.statusCastUpdatedAt
+      ? new Date(externalConfig.statusCastUpdatedAt).getTime() || 0
+      : 0
+  );
+  const finalistsUpdatedAtRef = useRef<number>(
+    externalConfig?.finalistsRevealUpdatedAt
+      ? new Date(externalConfig.finalistsRevealUpdatedAt).getTime() || 0
+      : 0
+  );
+  const championUpdatedAtRef = useRef<number>(
+    externalConfig?.championCelebrationUpdatedAt
+      ? new Date(externalConfig.championCelebrationUpdatedAt).getTime() || 0
+      : 0
+  );
+  const lastCelebratedSoundKeyRef = useRef<string | null>(null);
+  const layoutOverrideAtRef = useRef<number>(externalConfig?.layout ? Date.now() : 0);
+  const soundEnabledRef = useRef<boolean>(soundEnabled);
+  const soundVolumeRef = useRef<number>(soundVolume);
+  const hasBroadcastOverrideRef = useRef(
+    Boolean(
+      externalConfig &&
+        (externalConfig.screenType ||
+          externalConfig.scale ||
+          typeof externalConfig.soundEnabled === 'boolean' ||
+          typeof externalConfig.soundVolume === 'number')
+    )
+  );
 
   const [activeBanner, setActiveBanner] = useState<ActiveCelebrationState | null>(null);
   const [activeFlicker, setActiveFlicker] = useState<ActiveFlickerState | null>(null);
+  const [audioBlocked, setAudioBlocked] = useState(false);
   const [broadcastDraw, setBroadcastDraw] = useState<KnockoutWheelDrawState | null | undefined>(
     undefined
   );
+  const [handoffCastMatchId, setHandoffCastMatchId] = useState<string | null>(null);
   const seenEventIdsRef = useRef<Set<string>>(new Set());
   const seenDeliveryIdsRef = useRef<Set<string>>(new Set());
   const initializedEventsRef = useRef(false);
@@ -668,6 +1365,114 @@ export function LedDisplayView({
   const bannerTimerRef = useRef<number | null>(null);
   const flickerTimerRef = useRef<number | null>(null);
   const bundleRef = useRef<LedMatchBundle | null>(null);
+  const openedAtRef = useRef<number>(Date.now());
+  const sawActiveDrawRef = useRef<boolean>(false);
+  const broadcastDrawRef = useRef<KnockoutWheelDrawState | null | undefined>(undefined);
+  const currentActiveDrawRef = useRef<KnockoutWheelDrawState | null>(null);
+  broadcastDrawRef.current = broadcastDraw;
+  const resolvedDrawSnapshot =
+    broadcastDraw !== undefined
+      ? broadcastDraw
+      : bundle
+        ? parseKnockoutRules(bundle.tournament.rules_json).activeWheelDraw
+        : null;
+  currentActiveDrawRef.current = resolvedDrawSnapshot;
+  if (resolvedDrawSnapshot) {
+    sawActiveDrawRef.current = true;
+  }
+
+  const applyActiveAdUpdate = useCallback(
+    (
+      nextAd: ActiveAdTakeover | null,
+      updatedAtIso?: string,
+      fromLiveBroadcast = false
+    ) => {
+      const parsedMs = updatedAtIso ? new Date(updatedAtIso).getTime() : NaN;
+      const tsMs = Number.isFinite(parsedMs)
+        ? parsedMs
+        : fromLiveBroadcast
+          ? Date.now()
+          : 0;
+      if (tsMs < activeAdUpdatedAtRef.current) return;
+      activeAdUpdatedAtRef.current = tsMs;
+      setActiveAd(nextAd);
+    },
+    []
+  );
+
+  const applyStatusCastUpdate = useCallback(
+    (active: boolean, updatedAtIso?: string, fromLiveBroadcast = false) => {
+      const parsedMs = updatedAtIso ? new Date(updatedAtIso).getTime() : NaN;
+      const tsMs = Number.isFinite(parsedMs)
+        ? parsedMs
+        : fromLiveBroadcast
+          ? Date.now()
+          : 0;
+      if (tsMs < statusCastUpdatedAtRef.current) return;
+      statusCastUpdatedAtRef.current = tsMs;
+      setStatusCast(active);
+    },
+    []
+  );
+
+  const applyFinalistsUpdate = useCallback(
+    (nextFinalists: FinalistsRevealState | null, updatedAtIso?: string, fromLiveBroadcast = false) => {
+      const parsedMs = updatedAtIso ? new Date(updatedAtIso).getTime() : NaN;
+      const tsMs = Number.isFinite(parsedMs)
+        ? parsedMs
+        : fromLiveBroadcast
+          ? Date.now()
+          : 0;
+      if (tsMs < finalistsUpdatedAtRef.current) return;
+      finalistsUpdatedAtRef.current = tsMs;
+      setFinalistsReveal(nextFinalists);
+    },
+    []
+  );
+
+  const applyChampionUpdate = useCallback(
+    (
+      nextChamp: ChampionCelebrationState | null,
+      updatedAtIso?: string,
+      fromLiveBroadcast = false
+    ) => {
+      const parsedMs = updatedAtIso ? new Date(updatedAtIso).getTime() : NaN;
+      const tsMs = Number.isFinite(parsedMs)
+        ? parsedMs
+        : fromLiveBroadcast
+          ? Date.now()
+          : 0;
+      if (tsMs < championUpdatedAtRef.current) return;
+      championUpdatedAtRef.current = tsMs;
+      setChampionCelebration(nextChamp);
+      if (nextChamp && soundEnabledRef.current) {
+        const key = `${nextChamp.teamId}-${nextChamp.celebratedAt || updatedAtIso || 'champ'}`;
+        if (lastCelebratedSoundKeyRef.current !== key) {
+          const ageMs = nextChamp.celebratedAt
+            ? Date.now() - new Date(nextChamp.celebratedAt).getTime()
+            : 0;
+          if (fromLiveBroadcast || (Number.isFinite(ageMs) && ageMs < 25_000)) {
+            lastCelebratedSoundKeyRef.current = key;
+            playBroadcastSound('champion', soundVolumeRef.current);
+          }
+        }
+      }
+    },
+    []
+  );
+
+  const handleAdAutoEnded = useCallback(() => {
+    activeAdUpdatedAtRef.current = Date.now();
+    setActiveAd(null);
+    onAdAutoEnded?.();
+    if (!managedByCast && bundleRef.current?.tournament.id) {
+      void cancelAdTakeover({
+        tournamentId: bundleRef.current.tournament.id,
+        matchId,
+        rulesJson: bundleRef.current.tournament.rules_json,
+      }).catch(() => {});
+    }
+  }, [managedByCast, matchId, onAdAutoEnded]);
 
   useEffect(() => {
     soundEnabledRef.current = soundEnabled;
@@ -677,9 +1482,11 @@ export function LedDisplayView({
 
   useEffect(() => {
     return () => {
-      setStadiumAmbience({ enabled: false, volume: 0 });
+      if (!managedByCast) {
+        setStadiumAmbience({ enabled: false, volume: 0 });
+      }
     };
-  }, []);
+  }, [managedByCast]);
 
   useEffect(() => {
     bundleRef.current = bundle;
@@ -819,6 +1626,13 @@ export function LedDisplayView({
         return;
       }
 
+      if (evt.event_type === 'match_end' && evt.payload?.isFinalChampion === true) {
+        if (soundEnabledRef.current && !lastCelebratedSoundKeyRef.current) {
+          playBroadcastSound('champion', soundVolumeRef.current);
+        }
+        return;
+      }
+
       const soundMap: Partial<Record<string, 'four' | 'six' | 'wicket' | 'milestone'>> = {
         four: 'four',
         six: 'six',
@@ -851,12 +1665,110 @@ export function LedDisplayView({
 
       const saved = parseTournamentLedConfig(data.tournament.rules_json);
       setBrandLogoUrl(saved.brandLogoUrl);
+
+      let resolvedAd: ActiveAdTakeover | null = saved.activeAd;
+      let resolvedAdTs = saved.activeAdUpdatedAt;
+      const resolvedAdMs = resolvedAdTs ? new Date(resolvedAdTs).getTime() || 0 : 0;
+
+      let resolvedStatusCast = saved.statusCast;
+      let resolvedStatusTs = saved.statusCastUpdatedAt;
+      const resolvedStatusMs = resolvedStatusTs ? new Date(resolvedStatusTs).getTime() || 0 : 0;
+
+      let resolvedFinalists: FinalistsRevealState | null = saved.finalistsReveal;
+      let resolvedFinalistsTs = saved.finalistsRevealUpdatedAt;
+      const resolvedFinalistsMs = resolvedFinalistsTs
+        ? new Date(resolvedFinalistsTs).getTime() || 0
+        : 0;
+
+      let resolvedChampion: ChampionCelebrationState | null = saved.championCelebration;
+      let resolvedChampionTs = saved.championCelebrationUpdatedAt;
+      const resolvedChampionMs = resolvedChampionTs
+        ? new Date(resolvedChampionTs).getTime() || 0
+        : 0;
+
+      let overlaySourceEvents = data.recentEvents;
+      const client = getSupabaseClient();
+      if (client) {
+        const { data: tEvRows } = await client
+          .from('match_events')
+          .select('*')
+          .eq('tournament_id', data.tournament.id)
+          .eq('event_type', 'overlay_layout_change')
+          .order('created_at', { ascending: false })
+          .limit(25);
+        if (tEvRows && tEvRows.length > 0) {
+          overlaySourceEvents = tEvRows as MatchEvent[];
+        }
+      }
+
+      let foundAd = false;
+      let foundStatus = false;
+      let foundFinalists = false;
+      let foundChampion = false;
+
+      for (const ev of overlaySourceEvents) {
+        if (ev.event_type !== 'overlay_layout_change' || !ev.payload) continue;
+        const evIso =
+          typeof ev.payload.updatedAt === 'string'
+            ? ev.payload.updatedAt
+            : ev.created_at;
+        const evMs = new Date(evIso).getTime();
+        if (Number.isNaN(evMs)) continue;
+
+        if (!foundAd && typeof ev.payload.adTakeover === 'boolean') {
+          foundAd = true;
+          if (evMs >= resolvedAdMs) {
+            resolvedAd = ev.payload.adTakeover
+              ? parseActiveAdTakeover(ev.payload.activeAd)
+              : null;
+            resolvedAdTs = evIso;
+          }
+        }
+        if (!foundStatus && typeof ev.payload.statusCast === 'boolean') {
+          foundStatus = true;
+          if (evMs >= resolvedStatusMs) {
+            resolvedStatusCast = ev.payload.statusCast;
+            resolvedStatusTs = evIso;
+          }
+        }
+        if (!foundFinalists && 'finalistsReveal' in ev.payload) {
+          foundFinalists = true;
+          if (evMs >= resolvedFinalistsMs) {
+            resolvedFinalists = parseFinalistsReveal(ev.payload.finalistsReveal);
+            resolvedFinalistsTs = evIso;
+          }
+        }
+        if (!foundChampion && 'championCelebration' in ev.payload) {
+          foundChampion = true;
+          if (evMs >= resolvedChampionMs) {
+            resolvedChampion = parseChampionCelebration(ev.payload.championCelebration);
+            resolvedChampionTs = evIso;
+          }
+        }
+        if (foundAd && foundStatus && foundFinalists && foundChampion) break;
+      }
+
+      applyActiveAdUpdate(resolvedAd, resolvedAdTs, false);
+      applyStatusCastUpdate(resolvedStatusCast, resolvedStatusTs, false);
+      applyFinalistsUpdate(resolvedFinalists, resolvedFinalistsTs, false);
+      applyChampionUpdate(resolvedChampion, resolvedChampionTs, false);
+
       if (!hasBroadcastOverrideRef.current) {
         if (!hasExplicitScreenParam) setScreenType(saved.screenType);
         if (!hasExplicitSizeParam) setScale(saved.scale);
         setSoundEnabled(saved.soundEnabled);
         setSoundVolume(saved.soundVolume);
       }
+      setLayoutOverride((prev) => {
+        if (!prev) return null;
+        if (
+          data.match.active_overlay_layout === prev ||
+          Date.now() - layoutOverrideAtRef.current > 10_000
+        ) {
+          return null;
+        }
+        return prev;
+      });
 
       if (!initializedDeliveriesRef.current) {
         initializedDeliveriesRef.current = true;
@@ -885,20 +1797,65 @@ export function LedDisplayView({
           }
         }
       }
+      const parsedKo = parseKnockoutRules(data.tournament.rules_json);
+      const effectiveDraw =
+        broadcastDrawRef.current !== undefined
+          ? broadcastDrawRef.current
+          : parsedKo.activeWheelDraw;
+      if (effectiveDraw) {
+        sawActiveDrawRef.current = true;
+      }
+
+      if (!managedByCast) {
+        const isCurrentCompleted =
+          data.match.status === 'completed' || data.match.status === 'abandoned';
+        const liveMatches = data.tournamentMatches
+          .filter((m) => (m.status === 'live' || m.status === 'innings_break') && m.id !== matchId)
+          .sort(
+            (a, b) =>
+              new Date(b.started_at || b.updated_at).getTime() -
+                new Date(a.started_at || a.updated_at).getTime() ||
+              b.match_number - a.match_number
+          );
+        const newestLive = liveMatches[0] ?? null;
+        if (
+          newestLive &&
+          isCurrentCompleted &&
+          (!effectiveDraw || effectiveDraw.status === 'completed')
+        ) {
+          const liveStartedMs = newestLive.started_at
+            ? new Date(newestLive.started_at).getTime() || 0
+            : 0;
+          if (sawActiveDrawRef.current || liveStartedMs >= openedAtRef.current - 5_000) {
+            setHandoffCastMatchId(newestLive.id);
+          }
+        }
+      }
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Unable to load LED scoreboard.');
     } finally {
       setLoading(false);
     }
-  }, [matchId, hasExplicitScreenParam, hasExplicitSizeParam, triggerBanner]);
+  }, [
+    matchId,
+    managedByCast,
+    hasExplicitScreenParam,
+    hasExplicitSizeParam,
+    triggerBanner,
+    applyActiveAdUpdate,
+    applyStatusCastUpdate,
+    applyFinalistsUpdate,
+    applyChampionUpdate,
+  ]);
 
   useEffect(() => {
+    if (!managedByCast && handoffCastMatchId) return;
     void loadData();
     const interval = window.setInterval(() => {
       void loadData();
     }, 15000);
     return () => window.clearInterval(interval);
-  }, [loadData]);
+  }, [loadData, managedByCast, handoffCastMatchId]);
 
   // Real-time match & score subscriptions
   useEffect(() => {
@@ -975,6 +1932,32 @@ export function LedDisplayView({
         { event: 'INSERT', schema: 'public', table: 'match_events', filter: `match_id=eq.${matchId}` },
         (payload) => {
           const ev = payload.new as MatchEvent;
+          if (ev?.event_type === 'overlay_layout_change' && ev.payload) {
+            const evIso =
+              typeof ev.payload.updatedAt === 'string'
+                ? ev.payload.updatedAt
+                : ev.created_at;
+            if (typeof ev.payload.adTakeover === 'boolean') {
+              applyActiveAdUpdate(
+                ev.payload.adTakeover ? parseActiveAdTakeover(ev.payload.activeAd) : null,
+                evIso,
+                true
+              );
+            }
+            if (typeof ev.payload.statusCast === 'boolean') {
+              applyStatusCastUpdate(ev.payload.statusCast, evIso, true);
+            }
+            if ('finalistsReveal' in ev.payload) {
+              applyFinalistsUpdate(parseFinalistsReveal(ev.payload.finalistsReveal), evIso, true);
+            }
+            if ('championCelebration' in ev.payload) {
+              applyChampionUpdate(
+                parseChampionCelebration(ev.payload.championCelebration),
+                evIso,
+                true
+              );
+            }
+          }
           if (ev) triggerBanner(ev);
           void loadData();
         }
@@ -995,15 +1978,22 @@ export function LedDisplayView({
       void client.removeChannel(channel);
       void client.removeChannel(fxChannel);
     };
-  }, [matchId, loadData, triggerBanner, handleDeliveryFx]);
+  }, [
+    matchId,
+    loadData,
+    triggerBanner,
+    handleDeliveryFx,
+    applyActiveAdUpdate,
+    applyStatusCastUpdate,
+    applyFinalistsUpdate,
+    applyChampionUpdate,
+  ]);
 
-  // Subscribe to backend LED config changes (P4/TV, Normal/XL, Sound, Brand Logo) and Knockout Wheel broadcast
+  // Subscribe to backend LED config changes (P4/TV, Normal/XL, Sound, Layout, Brand Logo, Push Ad, Status Cast, Finalists, Champion) and Knockout Wheel broadcast
   const tournamentId = bundle?.tournament.id ?? null;
-  useEffect(() => {
-    const client = getSupabaseClient();
-    if (!client) return;
 
-    const applyLedConfigBroadcast = (payload: Partial<LedDisplayConfig> | undefined) => {
+  const applyLedConfigBroadcast = useCallback(
+    (payload: Partial<LedDisplayConfig> | undefined | null) => {
       if (!payload) return;
       hasBroadcastOverrideRef.current = true;
       if (payload.screenType === 'p4' || payload.screenType === 'tv') {
@@ -1021,45 +2011,203 @@ export function LedDisplayView({
       if (typeof payload.brandLogoUrl === 'string') {
         setBrandLogoUrl(payload.brandLogoUrl);
       }
-    };
+      if ('activeAd' in payload) {
+        applyActiveAdUpdate(
+          payload.activeAd ? parseActiveAdTakeover(payload.activeAd) : null,
+          payload.activeAdUpdatedAt,
+          true
+        );
+      }
+      if (typeof payload.statusCast === 'boolean') {
+        applyStatusCastUpdate(payload.statusCast, payload.statusCastUpdatedAt, true);
+      }
+      if ('finalistsReveal' in payload) {
+        applyFinalistsUpdate(
+          payload.finalistsReveal ? parseFinalistsReveal(payload.finalistsReveal) : null,
+          payload.finalistsRevealUpdatedAt,
+          true
+        );
+      }
+      if ('championCelebration' in payload) {
+        applyChampionUpdate(
+          payload.championCelebration
+            ? parseChampionCelebration(payload.championCelebration)
+            : null,
+          payload.championCelebrationUpdatedAt,
+          true
+        );
+      }
+      if (
+        !managedByCast &&
+        payload.activeCastMatchId &&
+        payload.activeCastMatchId !== matchId
+      ) {
+        const curStatus = bundleRef.current?.match.status;
+        const isOldCompleted = curStatus === 'completed' || curStatus === 'abandoned';
+        const curDraw = currentActiveDrawRef.current;
+        const drawDoneOrNone = !curDraw || curDraw.status === 'completed';
+        if (
+          isOldCompleted &&
+          (payload.fromMatchStart ||
+            (drawDoneOrNone && (sawActiveDrawRef.current || payload.layout === 'tv')))
+        ) {
+          setHandoffCastMatchId(payload.activeCastMatchId);
+          return;
+        }
+      }
+      if (
+        payload.layout &&
+        (!payload.activeCastMatchId || payload.activeCastMatchId === matchId)
+      ) {
+        layoutOverrideAtRef.current = Date.now();
+        setLayoutOverride(payload.layout);
+      }
+    },
+    [
+      matchId,
+      managedByCast,
+      applyActiveAdUpdate,
+      applyStatusCastUpdate,
+      applyFinalistsUpdate,
+      applyChampionUpdate,
+    ]
+  );
 
-    const matchCfgChannel = client
-      .channel(`led-config-${matchId}`)
-      .on('broadcast', { event: 'led_config' }, (msg) => {
-        applyLedConfigBroadcast(msg.payload as Partial<LedDisplayConfig> | undefined);
-      })
-      .subscribe();
+  useEffect(() => {
+    if (externalConfig) {
+      applyLedConfigBroadcast(externalConfig);
+    }
+  }, [externalConfig, applyLedConfigBroadcast]);
 
-    const tournamentCfgChannel = tournamentId
-      ? client
-          .channel(`led-config-${tournamentId}`)
-          .on('broadcast', { event: 'led_config' }, (msg) => {
-            applyLedConfigBroadcast(msg.payload as Partial<LedDisplayConfig> | undefined);
-          })
-          .subscribe()
-      : null;
+  useEffect(() => {
+    if (!managedByCast && handoffCastMatchId) return;
+    const unsubMatch = subscribeLedConfig(matchId, applyLedConfigBroadcast);
+    const unsubTournament =
+      !managedByCast && tournamentId
+        ? subscribeLedConfig(tournamentId, applyLedConfigBroadcast)
+        : null;
 
-    const wheelChannel = tournamentId
-      ? client
-          .channel(`knockout-wheel-${tournamentId}`)
-          .on('broadcast', { event: 'wheel_update' }, (msg) => {
-            const payload = msg.payload as { draw?: KnockoutWheelDrawState | null } | undefined;
-            if (payload && 'draw' in payload) {
-              setBroadcastDraw(payload.draw ?? null);
+    const client = getSupabaseClient();
+    const wheelChannel =
+      client && tournamentId
+        ? (() => {
+            const ch = client
+              .channel(`knockout-wheel-${tournamentId}`)
+              .on('broadcast', { event: 'wheel_update' }, (msg) => {
+                const payload = msg.payload as { draw?: KnockoutWheelDrawState | null } | undefined;
+                if (payload && 'draw' in payload) {
+                  const nextDraw = payload.draw ?? null;
+                  if (nextDraw) sawActiveDrawRef.current = true;
+                  setBroadcastDraw(nextDraw);
+                }
+                void loadData();
+              });
+            if (!managedByCast) {
+              ch.on(
+                'postgres_changes',
+                {
+                  event: '*',
+                  schema: 'public',
+                  table: 'matches',
+                  filter: `tournament_id=eq.${tournamentId}`,
+                },
+                () => void loadData()
+              ).on(
+                'postgres_changes',
+                {
+                  event: 'INSERT',
+                  schema: 'public',
+                  table: 'match_events',
+                  filter: `tournament_id=eq.${tournamentId}`,
+                },
+                (payload) => {
+                  const row = payload.new as
+                    | {
+                        event_type?: string;
+                        match_id?: string;
+                        created_at?: string;
+                        payload?: Record<string, unknown>;
+                      }
+                    | undefined;
+                  if (row?.event_type === 'overlay_layout_change' && row.payload) {
+                    const evIso =
+                      typeof row.payload.updatedAt === 'string'
+                        ? row.payload.updatedAt
+                        : row.created_at;
+                    if (typeof row.payload.adTakeover === 'boolean') {
+                      applyActiveAdUpdate(
+                        row.payload.adTakeover
+                          ? parseActiveAdTakeover(row.payload.activeAd)
+                          : null,
+                        evIso,
+                        true
+                      );
+                    }
+                    if (typeof row.payload.statusCast === 'boolean') {
+                      applyStatusCastUpdate(row.payload.statusCast, evIso, true);
+                    }
+                    if ('finalistsReveal' in row.payload) {
+                      applyFinalistsUpdate(
+                        parseFinalistsReveal(row.payload.finalistsReveal),
+                        evIso,
+                        true
+                      );
+                    }
+                    if ('championCelebration' in row.payload) {
+                      applyChampionUpdate(
+                        parseChampionCelebration(row.payload.championCelebration),
+                        evIso,
+                        true
+                      );
+                    }
+                  }
+                  if (
+                    row?.event_type === 'overlay_layout_change' &&
+                    row.payload?.castPin === true &&
+                    row.match_id &&
+                    row.match_id !== matchId
+                  ) {
+                    const curStatus = bundleRef.current?.match.status;
+                    const isOldCompleted = curStatus === 'completed' || curStatus === 'abandoned';
+                    const curDraw = currentActiveDrawRef.current;
+                    const drawDoneOrNone = !curDraw || curDraw.status === 'completed';
+                    if (
+                      isOldCompleted &&
+                      (row.payload.fromMatchStart === true ||
+                        (drawDoneOrNone &&
+                          (sawActiveDrawRef.current || row.payload.layout === 'tv')))
+                    ) {
+                      setHandoffCastMatchId(row.match_id);
+                      return;
+                    }
+                  }
+                  void loadData();
+                }
+              );
             }
-            void loadData();
-          })
-          .subscribe()
-      : null;
+            return ch.subscribe();
+          })()
+        : null;
 
     return () => {
-      void client.removeChannel(matchCfgChannel);
-      if (tournamentCfgChannel) void client.removeChannel(tournamentCfgChannel);
-      if (wheelChannel) void client.removeChannel(wheelChannel);
+      unsubMatch();
+      unsubTournament?.();
+      if (client && wheelChannel) void client.removeChannel(wheelChannel);
     };
-  }, [matchId, tournamentId, loadData]);
+  }, [
+    matchId,
+    tournamentId,
+    managedByCast,
+    handoffCastMatchId,
+    loadData,
+    applyLedConfigBroadcast,
+    applyActiveAdUpdate,
+    applyStatusCastUpdate,
+    applyFinalistsUpdate,
+    applyChampionUpdate,
+  ]);
 
-  // Silent keyboard 'F' or double-click fullscreen support + Web Audio unlock (zero visible chrome)
+  // Silent keyboard 'F' or double-click fullscreen support + Web Audio unlock
   const syncUnlockedAudio = useCallback(() => {
     void unlockBroadcastAudio().then((ok) => {
       if (ok) {
@@ -1070,6 +2218,14 @@ export function LedDisplayView({
       }
     });
   }, []);
+
+  useEffect(() => {
+    const unsubAudio = subscribeBroadcastAudioState(setAudioBlocked);
+    syncUnlockedAudio();
+    return () => {
+      unsubAudio();
+    };
+  }, [syncUnlockedAudio]);
 
   const toggleFullscreen = useCallback(async () => {
     syncUnlockedAudio();
@@ -1085,7 +2241,7 @@ export function LedDisplayView({
   }, [syncUnlockedAudio]);
 
   useEffect(() => {
-    const onPointerDown = () => {
+    const onUserGesture = () => {
       syncUnlockedAudio();
     };
     const onKeyDown = (e: KeyboardEvent) => {
@@ -1094,10 +2250,14 @@ export function LedDisplayView({
         void toggleFullscreen();
       }
     };
-    window.addEventListener('pointerdown', onPointerDown);
+    window.addEventListener('click', onUserGesture);
+    window.addEventListener('touchend', onUserGesture);
+    window.addEventListener('pointerdown', onUserGesture);
     window.addEventListener('keydown', onKeyDown);
     return () => {
-      window.removeEventListener('pointerdown', onPointerDown);
+      window.removeEventListener('click', onUserGesture);
+      window.removeEventListener('touchend', onUserGesture);
+      window.removeEventListener('pointerdown', onUserGesture);
       window.removeEventListener('keydown', onKeyDown);
       if (bannerTimerRef.current) window.clearTimeout(bannerTimerRef.current);
       if (flickerTimerRef.current) window.clearTimeout(flickerTimerRef.current);
@@ -1105,12 +2265,26 @@ export function LedDisplayView({
   }, [toggleFullscreen, syncUnlockedAudio]);
 
   const effectiveLayout: OverlayLayout = useMemo(() => {
+    if (layoutOverride) return layoutOverride;
     if (!bundle) return 'tv';
     if (bundle.match.status === 'completed' && bundle.match.active_overlay_layout === 'tv') {
       return 'result';
     }
     return bundle.match.active_overlay_layout || 'tv';
-  }, [bundle]);
+  }, [bundle, layoutOverride]);
+
+  if (!managedByCast && handoffCastMatchId && tournamentId) {
+    return (
+      <CastDisplayView
+        tournamentId={tournamentId}
+        initialMatchId={handoffCastMatchId}
+        initialScreenType={screenType}
+        initialScale={scale}
+        hasExplicitScreenParam={hasExplicitScreenParam || hasBroadcastOverrideRef.current}
+        hasExplicitSizeParam={hasExplicitSizeParam || hasBroadcastOverrideRef.current}
+      />
+    );
+  }
 
   if (loading || !bundle) {
     return (
@@ -1253,7 +2427,7 @@ export function LedDisplayView({
   const isP4 = screenType === 'p4';
   const xlMode = scale === 'xl';
   const qualBoard =
-    effectiveLayout === 'compact' || effectiveLayout === 'result'
+    effectiveLayout === 'compact' || effectiveLayout === 'result' || statusCast
       ? buildQualificationBoard({
           tournament,
           enrolledTeams: bundle.tournamentTeams,
@@ -1393,6 +2567,55 @@ export function LedDisplayView({
           background: `radial-gradient(circle at 14% 16%, ${batColor}33, transparent 44%), radial-gradient(circle at 86% 82%, ${bowlColor}28, transparent 46%)`,
         }}
       />
+
+      {/* Full-Screen Push Advertisement Takeover (Videos auto-close on end) */}
+      {activeAd && <AdTakeoverOverlay activeAd={activeAd} onAutoEnd={handleAdAutoEnded} />}
+
+      {/* Grand Final Champion Celebration & Stadium Roar */}
+      {championCelebration && !activeAd && (
+        <ChampionCelebrationOverlay
+          celebration={championCelebration}
+          tournamentName={tournament.name}
+          brandLogoUrl={brandLogoUrl}
+        />
+      )}
+
+      {/* On-Demand Tournament Status Cast Overlay (Controlled from Controller Only) */}
+      {statusCast && !activeAd && !championCelebration && (
+        <StatusCastOverlay
+          tournament={tournament}
+          enrolledTeams={bundle.tournamentTeams}
+          matches={bundle.tournamentMatches}
+          standings={standings}
+          isP4={isP4}
+        />
+      )}
+
+      {/* Auto-Scheduled Grand Finalists Showcase */}
+      {finalistsReveal && !activeAd && !championCelebration && !statusCast && (
+        <FinalistsRevealOverlay
+          finalists={finalistsReveal}
+          tournamentName={tournament.name}
+          venue={tournament.location || match.venue}
+          brandLogoUrl={brandLogoUrl}
+          isP4={isP4}
+        />
+      )}
+
+      {/* Floating one-tap audio unlock shown ONLY when browser autoplay blocks stadium sound */}
+      {audioBlocked && !activeAd && (
+        <button
+          type="button"
+          onClick={(e) => {
+            e.stopPropagation();
+            syncUnlockedAudio();
+          }}
+          className="fixed right-5 bottom-5 z-[75] inline-flex items-center gap-2 rounded-full border border-amber-400/75 bg-black/85 px-4 py-2 text-xs font-extrabold uppercase tracking-wider text-amber-300 shadow-[0_8px_28px_rgba(0,0,0,0.65)] backdrop-blur-md transition hover:scale-105 hover:bg-amber-400 hover:text-black"
+        >
+          <Volume2 className="h-4 w-4 animate-pulse" />
+          Tap Anywhere to Enable Sound
+        </button>
+      )}
 
       {/* 2-Second Screen Flicker Overlay: White for Wide, Red for No-Ball */}
       {activeFlicker && (
@@ -1662,7 +2885,9 @@ export function LedDisplayView({
       </header>
 
       {/* MAIN BROADCAST STAGE */}
-      {activeDraw && activeDraw.status !== 'completed' ? (
+      {activeDraw &&
+      activeDraw.stage !== 'final' &&
+      (activeDraw.status !== 'completed' || (managedByCast && match.status === 'completed')) ? (
         <main className="relative z-10 my-auto flex-1 py-2">
           <KnockoutLotteryWheel
             tournamentId={tournament.id}
@@ -2851,75 +4076,277 @@ export function LedWheelDisplayView({
     undefined
   );
   const [screenType, setScreenType] = useState<LedScreenType>(initialScreenType);
-  const [, setScale] = useState<LedDisplayScale>(initialScale);
+  const [scale, setScale] = useState<LedDisplayScale>(initialScale);
+  const [wheelActiveAd, setWheelActiveAd] = useState<ActiveAdTakeover | null>(null);
+  const [wheelFinalists, setWheelFinalists] = useState<FinalistsRevealState | null>(null);
+  const [wheelChampion, setWheelChampion] = useState<ChampionCelebrationState | null>(null);
+  const [handedOffMatchId, setHandedOffMatchId] = useState<string | null>(null);
+  const wheelAdUpdatedAtRef = useRef<number>(0);
+  const wheelFinalistsUpdatedAtRef = useRef<number>(0);
+  const wheelChampionUpdatedAtRef = useRef<number>(0);
   const hasBroadcastOverrideRef = useRef(false);
+  const openedAtRef = useRef<number>(Date.now());
+  const initialLiveMatchIdsRef = useRef<Set<string> | null>(null);
+  const sawActiveDrawRef = useRef<boolean>(false);
+  const broadcastDrawRef = useRef<KnockoutWheelDrawState | null | undefined>(undefined);
+  const currentDrawRef = useRef<KnockoutWheelDrawState | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
+
+  broadcastDrawRef.current = broadcastDraw;
+  const resolvedCurrentDraw =
+    broadcastDraw !== undefined
+      ? broadcastDraw
+      : bundle
+        ? parseKnockoutRules(bundle.tournament.rules_json).activeWheelDraw
+        : null;
+  currentDrawRef.current = resolvedCurrentDraw;
+  if (resolvedCurrentDraw) {
+    sawActiveDrawRef.current = true;
+  }
+
+  const applyWheelAdUpdate = useCallback(
+    (nextAd: ActiveAdTakeover | null, updatedAtIso?: string, fromLiveBroadcast = false) => {
+      const parsedMs = updatedAtIso ? new Date(updatedAtIso).getTime() : NaN;
+      const tsMs = Number.isFinite(parsedMs)
+        ? parsedMs
+        : fromLiveBroadcast
+          ? Date.now()
+          : 0;
+      if (tsMs < wheelAdUpdatedAtRef.current) return;
+      wheelAdUpdatedAtRef.current = tsMs;
+      setWheelActiveAd(nextAd);
+    },
+    []
+  );
+
+  const applyWheelFinalistsUpdate = useCallback(
+    (nextFin: FinalistsRevealState | null, updatedAtIso?: string, fromLiveBroadcast = false) => {
+      const parsedMs = updatedAtIso ? new Date(updatedAtIso).getTime() : NaN;
+      const tsMs = Number.isFinite(parsedMs)
+        ? parsedMs
+        : fromLiveBroadcast
+          ? Date.now()
+          : 0;
+      if (tsMs < wheelFinalistsUpdatedAtRef.current) return;
+      wheelFinalistsUpdatedAtRef.current = tsMs;
+      setWheelFinalists(nextFin);
+    },
+    []
+  );
+
+  const applyWheelChampionUpdate = useCallback(
+    (nextChamp: ChampionCelebrationState | null, updatedAtIso?: string, fromLiveBroadcast = false) => {
+      const parsedMs = updatedAtIso ? new Date(updatedAtIso).getTime() : NaN;
+      const tsMs = Number.isFinite(parsedMs)
+        ? parsedMs
+        : fromLiveBroadcast
+          ? Date.now()
+          : 0;
+      if (tsMs < wheelChampionUpdatedAtRef.current) return;
+      wheelChampionUpdatedAtRef.current = tsMs;
+      setWheelChampion(nextChamp);
+    },
+    []
+  );
 
   const loadData = useCallback(async () => {
     try {
       const data = await loadLedWheelBundle(tournamentId);
       setBundle(data);
       setError(null);
+      const saved = parseTournamentLedConfig(data.tournament.rules_json);
+      applyWheelAdUpdate(saved.activeAd, saved.activeAdUpdatedAt, false);
+      applyWheelFinalistsUpdate(saved.finalistsReveal, saved.finalistsRevealUpdatedAt, false);
+      applyWheelChampionUpdate(
+        saved.championCelebration,
+        saved.championCelebrationUpdatedAt,
+        false
+      );
       if (!hasBroadcastOverrideRef.current) {
-        const saved = parseTournamentLedConfig(data.tournament.rules_json);
         if (!hasExplicitScreenParam) setScreenType(saved.screenType);
         if (!hasExplicitSizeParam) setScale(saved.scale);
+      }
+
+      const liveMatches = data.matches
+        .filter((m) => m.status === 'live' || m.status === 'innings_break')
+        .sort(
+          (a, b) =>
+            new Date(b.updated_at).getTime() - new Date(a.updated_at).getTime() ||
+            b.match_number - a.match_number
+        );
+
+      if (initialLiveMatchIdsRef.current === null) {
+        initialLiveMatchIdsRef.current = new Set(liveMatches.map((m) => m.id));
+      }
+
+      const parsedKo = parseKnockoutRules(data.tournament.rules_json);
+      const effectiveDraw =
+        broadcastDrawRef.current !== undefined
+          ? broadcastDrawRef.current
+          : parsedKo.activeWheelDraw;
+      if (effectiveDraw) {
+        sawActiveDrawRef.current = true;
+      }
+
+      const newestLive = liveMatches[0] ?? null;
+      if (newestLive && (!effectiveDraw || effectiveDraw.status === 'completed')) {
+        const liveStartedMs = newestLive.started_at
+          ? new Date(newestLive.started_at).getTime()
+          : 0;
+        const startedAfterWheelOpened =
+          !initialLiveMatchIdsRef.current.has(newestLive.id) ||
+          liveStartedMs >= openedAtRef.current - 5_000;
+        if (sawActiveDrawRef.current || startedAfterWheelOpened) {
+          setHandedOffMatchId(newestLive.id);
+        }
       }
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Unable to load LED Wheel display.');
     } finally {
       setLoading(false);
     }
-  }, [tournamentId, hasExplicitScreenParam, hasExplicitSizeParam]);
+  }, [
+    tournamentId,
+    hasExplicitScreenParam,
+    hasExplicitSizeParam,
+    applyWheelAdUpdate,
+    applyWheelFinalistsUpdate,
+    applyWheelChampionUpdate,
+  ]);
 
   useEffect(() => {
+    if (handedOffMatchId) return;
     void loadData();
     const timer = window.setInterval(() => {
       void loadData();
     }, 3000);
     return () => window.clearInterval(timer);
-  }, [loadData]);
+  }, [loadData, handedOffMatchId]);
 
   useEffect(() => {
-    const client = getSupabaseClient();
-    if (!client) return;
-    const channel = client
-      .channel(`knockout-wheel-${tournamentId}`)
-      .on('broadcast', { event: 'wheel_update' }, (msg) => {
-        const payload = msg.payload as { draw?: KnockoutWheelDrawState | null } | undefined;
-        if (payload && 'draw' in payload) {
-          setBroadcastDraw(payload.draw ?? null);
+    if (handedOffMatchId) return;
+    const unsubCfg = subscribeLedConfig(tournamentId, (payload) => {
+      hasBroadcastOverrideRef.current = true;
+      if (payload.screenType === 'p4' || payload.screenType === 'tv') {
+        setScreenType(payload.screenType);
+      }
+      if (payload.scale === 'normal' || payload.scale === 'xl') {
+        setScale(payload.scale);
+      }
+      if ('activeAd' in payload) {
+        applyWheelAdUpdate(
+          payload.activeAd ? parseActiveAdTakeover(payload.activeAd) : null,
+          payload.activeAdUpdatedAt,
+          true
+        );
+      }
+      if ('finalistsReveal' in payload) {
+        applyWheelFinalistsUpdate(
+          payload.finalistsReveal ? parseFinalistsReveal(payload.finalistsReveal) : null,
+          payload.finalistsRevealUpdatedAt,
+          true
+        );
+      }
+      if ('championCelebration' in payload) {
+        applyWheelChampionUpdate(
+          payload.championCelebration
+            ? parseChampionCelebration(payload.championCelebration)
+            : null,
+          payload.championCelebrationUpdatedAt,
+          true
+        );
+      }
+      if (payload.activeCastMatchId) {
+        const curDraw = currentDrawRef.current;
+        if (!curDraw || curDraw.status === 'completed' || curDraw.stage === 'final') {
+          setHandedOffMatchId(payload.activeCastMatchId);
+        } else {
+          void loadData();
         }
-        void loadData();
-      })
-      .on(
-        'postgres_changes',
-        { event: '*', schema: 'public', table: 'matches', filter: `tournament_id=eq.${tournamentId}` },
-        () => void loadData()
-      )
-      .subscribe();
+      }
+    });
 
-    const cfgChannel = client
-      .channel(`led-config-${tournamentId}`)
-      .on('broadcast', { event: 'led_config' }, (msg) => {
-        const payload = msg.payload as Partial<LedDisplayConfig> | undefined;
-        if (!payload) return;
-        hasBroadcastOverrideRef.current = true;
-        if (payload.screenType === 'p4' || payload.screenType === 'tv') {
-          setScreenType(payload.screenType);
-        }
-        if (payload.scale === 'normal' || payload.scale === 'xl') {
-          setScale(payload.scale);
-        }
-      })
-      .subscribe();
+    const client = getSupabaseClient();
+    const channel = client
+      ? client
+          .channel(`knockout-wheel-${tournamentId}`)
+          .on('broadcast', { event: 'wheel_update' }, (msg) => {
+            const payload = msg.payload as { draw?: KnockoutWheelDrawState | null } | undefined;
+            if (payload && 'draw' in payload) {
+              const nextD = payload.draw ?? null;
+              if (nextD) sawActiveDrawRef.current = true;
+              setBroadcastDraw(nextD);
+            }
+            void loadData();
+          })
+          .on(
+            'postgres_changes',
+            { event: '*', schema: 'public', table: 'matches', filter: `tournament_id=eq.${tournamentId}` },
+            () => void loadData()
+          )
+          .on(
+            'postgres_changes',
+            {
+              event: 'INSERT',
+              schema: 'public',
+              table: 'match_events',
+              filter: `tournament_id=eq.${tournamentId}`,
+            },
+            (payload) => {
+              const row = payload.new as
+                | {
+                    event_type?: string;
+                    match_id?: string;
+                    created_at?: string;
+                    payload?: Record<string, unknown>;
+                  }
+                | undefined;
+              if (row?.event_type === 'overlay_layout_change' && row.payload) {
+                const evIso =
+                  typeof row.payload.updatedAt === 'string'
+                    ? row.payload.updatedAt
+                    : row.created_at;
+                if ('finalistsReveal' in row.payload) {
+                  applyWheelFinalistsUpdate(
+                    parseFinalistsReveal(row.payload.finalistsReveal),
+                    evIso,
+                    true
+                  );
+                }
+                if ('championCelebration' in row.payload) {
+                  applyWheelChampionUpdate(
+                    parseChampionCelebration(row.payload.championCelebration),
+                    evIso,
+                    true
+                  );
+                }
+              }
+              if (row?.event_type === 'overlay_layout_change' && row.payload?.castPin === true && row.match_id) {
+                const curDraw = currentDrawRef.current;
+                if (!curDraw || curDraw.status === 'completed' || curDraw.stage === 'final') {
+                  setHandedOffMatchId(row.match_id);
+                  return;
+                }
+              }
+              void loadData();
+            }
+          )
+          .subscribe()
+      : null;
 
     return () => {
-      void client.removeChannel(channel);
-      void client.removeChannel(cfgChannel);
+      unsubCfg();
+      if (client && channel) void client.removeChannel(channel);
     };
-  }, [tournamentId, loadData]);
+  }, [
+    tournamentId,
+    loadData,
+    applyWheelAdUpdate,
+    applyWheelFinalistsUpdate,
+    applyWheelChampionUpdate,
+    handedOffMatchId,
+  ]);
 
   const toggleFullscreen = useCallback(async () => {
     try {
@@ -2934,6 +4361,7 @@ export function LedWheelDisplayView({
   }, []);
 
   useEffect(() => {
+    if (handedOffMatchId) return;
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'f' || e.key === 'F') {
         void toggleFullscreen();
@@ -2941,7 +4369,20 @@ export function LedWheelDisplayView({
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [toggleFullscreen]);
+  }, [toggleFullscreen, handedOffMatchId]);
+
+  if (handedOffMatchId) {
+    return (
+      <CastDisplayView
+        tournamentId={tournamentId}
+        initialMatchId={handedOffMatchId}
+        initialScreenType={screenType}
+        initialScale={scale}
+        hasExplicitScreenParam={hasExplicitScreenParam || hasBroadcastOverrideRef.current}
+        hasExplicitSizeParam={hasExplicitSizeParam || hasBroadcastOverrideRef.current}
+      />
+    );
+  }
 
   if (loading || !bundle) {
     return (
@@ -2974,6 +4415,35 @@ export function LedWheelDisplayView({
         isP4 ? 'bg-black' : 'bg-[#040812]'
       }`}
     >
+      {wheelActiveAd && (
+        <AdTakeoverOverlay
+          activeAd={wheelActiveAd}
+          onAutoEnd={() => {
+            wheelAdUpdatedAtRef.current = Date.now();
+            setWheelActiveAd(null);
+            void cancelAdTakeover({
+              tournamentId,
+              rulesJson: bundle.tournament.rules_json,
+            }).catch(() => {});
+          }}
+        />
+      )}
+      {wheelChampion && !wheelActiveAd && (
+        <ChampionCelebrationOverlay
+          celebration={wheelChampion}
+          tournamentName={bundle.tournament.name}
+          brandLogoUrl={parseTournamentLedConfig(bundle.tournament.rules_json).brandLogoUrl}
+        />
+      )}
+      {wheelFinalists && !wheelActiveAd && !wheelChampion && (
+        <FinalistsRevealOverlay
+          finalists={wheelFinalists}
+          tournamentName={bundle.tournament.name}
+          venue={bundle.tournament.location}
+          brandLogoUrl={parseTournamentLedConfig(bundle.tournament.rules_json).brandLogoUrl}
+          isP4={isP4}
+        />
+      )}
       <div
         aria-hidden="true"
         className={`pointer-events-none absolute inset-0 ${isP4 ? 'opacity-20' : 'opacity-40'}`}
@@ -2986,7 +4456,7 @@ export function LedWheelDisplayView({
       <header className="relative z-10 flex items-center justify-between gap-4 rounded-lg border border-slate-800/80 bg-gradient-to-r from-amber-500/15 via-[#0b1220] to-sky-500/10 px-3.5 py-2">
         <div className="flex min-w-0 items-center gap-3">
           <span className="hud-cut-right bg-gradient-to-r from-amber-300 to-amber-500 px-4 py-1 font-broadcast text-sm font-extrabold uppercase tracking-widest text-black sm:text-lg">
-            {activeDraw ? 'LOTTERY WHEEL' : 'KNOCKOUT BRACKET'}
+            {activeDraw && activeDraw.stage !== 'final' ? 'LOTTERY WHEEL' : 'KNOCKOUT BRACKET'}
           </span>
           <h1 className="truncate font-broadcast text-2xl font-extrabold uppercase tracking-wide text-white sm:text-3xl">
             {bundle.tournament.name}
@@ -2998,7 +4468,7 @@ export function LedWheelDisplayView({
       </header>
 
       <main className="relative z-10 my-auto flex-1 py-4">
-        {activeDraw ? (
+        {activeDraw && activeDraw.stage !== 'final' ? (
           <KnockoutLotteryWheel
             tournamentId={bundle.tournament.id}
             tournamentName={bundle.tournament.name}
@@ -3028,6 +4498,7 @@ export function LedWheelDisplayView({
 
 interface CastDisplayViewProps {
   tournamentId: string;
+  initialMatchId?: string | null;
   initialScreenType?: LedScreenType;
   initialScale?: LedDisplayScale;
   hasExplicitScreenParam?: boolean;
@@ -3036,31 +4507,178 @@ interface CastDisplayViewProps {
 
 export function CastDisplayView({
   tournamentId,
+  initialMatchId = null,
   initialScreenType = 'p4',
   initialScale = 'normal',
   hasExplicitScreenParam = false,
   hasExplicitSizeParam = false,
 }: CastDisplayViewProps) {
   const [tournament, setTournament] = useState<Tournament | null>(null);
-  const [activeMatchId, setActiveMatchId] = useState<string | null>(null);
+  const [activeMatchId, setActiveMatchId] = useState<string | null>(initialMatchId);
   const [screenType, setScreenType] = useState<LedScreenType>(initialScreenType);
   const [scale, setScale] = useState<LedDisplayScale>(initialScale);
+  const [externalConfig, setExternalConfig] = useState<Partial<LedDisplayConfig> | null>(null);
+  const [castActiveAd, setCastActiveAd] = useState<ActiveAdTakeover | null>(null);
+  const [castAudioBlocked, setCastAudioBlocked] = useState(false);
   const [hasBroadcastOverride, setHasBroadcastOverride] = useState(false);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
-  const pinnedCastAtRef = useRef<number>(0);
+  const pinnedCastAtRef = useRef<number>(initialMatchId ? Date.now() : 0);
+  const activeAdUpdatedAtRef = useRef<number>(0);
+  const statusUpdatedAtRef = useRef<number>(0);
+  const finalistsUpdatedAtRef = useRef<number>(0);
+  const championUpdatedAtRef = useRef<number>(0);
+  const activeMatchIdRef = useRef<string | null>(initialMatchId);
+  activeMatchIdRef.current = activeMatchId;
+
+  const applyCastAdUpdate = useCallback(
+    (nextAd: ActiveAdTakeover | null, updatedAtIso?: string, fromLiveBroadcast = false) => {
+      const parsedMs = updatedAtIso ? new Date(updatedAtIso).getTime() : NaN;
+      const tsMs = Number.isFinite(parsedMs)
+        ? parsedMs
+        : fromLiveBroadcast
+          ? Date.now()
+          : 0;
+      if (tsMs < activeAdUpdatedAtRef.current) return false;
+      activeAdUpdatedAtRef.current = tsMs;
+      setCastActiveAd(nextAd);
+      return true;
+    },
+    []
+  );
+
+  const acceptStatusTs = useCallback((updatedAtIso?: string, fromLiveBroadcast = false) => {
+    const parsedMs = updatedAtIso ? new Date(updatedAtIso).getTime() : NaN;
+    const tsMs = Number.isFinite(parsedMs) ? parsedMs : fromLiveBroadcast ? Date.now() : 0;
+    if (tsMs < statusUpdatedAtRef.current) return false;
+    statusUpdatedAtRef.current = tsMs;
+    return true;
+  }, []);
+
+  const acceptFinalistsTs = useCallback((updatedAtIso?: string, fromLiveBroadcast = false) => {
+    const parsedMs = updatedAtIso ? new Date(updatedAtIso).getTime() : NaN;
+    const tsMs = Number.isFinite(parsedMs) ? parsedMs : fromLiveBroadcast ? Date.now() : 0;
+    if (tsMs < finalistsUpdatedAtRef.current) return false;
+    finalistsUpdatedAtRef.current = tsMs;
+    return true;
+  }, []);
+
+  const acceptChampionTs = useCallback((updatedAtIso?: string, fromLiveBroadcast = false) => {
+    const parsedMs = updatedAtIso ? new Date(updatedAtIso).getTime() : NaN;
+    const tsMs = Number.isFinite(parsedMs) ? parsedMs : fromLiveBroadcast ? Date.now() : 0;
+    if (tsMs < championUpdatedAtRef.current) return false;
+    championUpdatedAtRef.current = tsMs;
+    return true;
+  }, []);
+
+  const handleCastAdAutoEnded = useCallback(() => {
+    const nowIso = new Date().toISOString();
+    activeAdUpdatedAtRef.current = new Date(nowIso).getTime();
+    setCastActiveAd(null);
+    setExternalConfig((prev) => ({
+      ...(prev ?? {}),
+      activeAd: null,
+      activeAdUpdatedAt: nowIso,
+    }));
+    void cancelAdTakeover({
+      tournamentId,
+      matchId: activeMatchId,
+      rulesJson: tournament?.rules_json ?? null,
+    }).catch(() => {});
+  }, [tournamentId, activeMatchId, tournament?.rules_json]);
 
   const resolveCast = useCallback(async () => {
     try {
       const res = await resolveTournamentCastMatchId(tournamentId);
       setTournament(res.tournament);
       setError(null);
+      const adAccepted = applyCastAdUpdate(
+        res.savedConfig.activeAd,
+        res.savedConfig.activeAdUpdatedAt,
+        false
+      );
+      const statusAccepted = acceptStatusTs(res.savedConfig.statusCastUpdatedAt, false);
+      const finalistsAccepted = acceptFinalistsTs(res.savedConfig.finalistsRevealUpdatedAt, false);
+      const championAccepted = acceptChampionTs(res.savedConfig.championCelebrationUpdatedAt, false);
       if (!hasBroadcastOverride) {
         if (!hasExplicitScreenParam) setScreenType(res.savedConfig.screenType);
         if (!hasExplicitSizeParam) setScale(res.savedConfig.scale);
+        if (!res.activeMatchId) {
+          setStadiumAmbience({
+            enabled: res.savedConfig.soundEnabled,
+            volume: res.savedConfig.soundVolume,
+          });
+        }
+        setExternalConfig((prev) => ({
+          ...(prev ?? {}),
+          screenType: hasExplicitScreenParam ? initialScreenType : res.savedConfig.screenType,
+          scale: hasExplicitSizeParam ? initialScale : res.savedConfig.scale,
+          soundEnabled: res.savedConfig.soundEnabled,
+          soundVolume: res.savedConfig.soundVolume,
+          brandLogoUrl: res.savedConfig.brandLogoUrl,
+          ...(adAccepted
+            ? {
+                activeAd: res.savedConfig.activeAd,
+                activeAdUpdatedAt: res.savedConfig.activeAdUpdatedAt,
+              }
+            : {}),
+          ...(statusAccepted
+            ? {
+                statusCast: res.savedConfig.statusCast,
+                statusCastUpdatedAt: res.savedConfig.statusCastUpdatedAt,
+              }
+            : {}),
+          ...(finalistsAccepted
+            ? {
+                finalistsReveal: res.savedConfig.finalistsReveal,
+                finalistsRevealUpdatedAt: res.savedConfig.finalistsRevealUpdatedAt,
+              }
+            : {}),
+          ...(championAccepted
+            ? {
+                championCelebration: res.savedConfig.championCelebration,
+                championCelebrationUpdatedAt: res.savedConfig.championCelebrationUpdatedAt,
+              }
+            : {}),
+        }));
+      } else if (adAccepted || statusAccepted || finalistsAccepted || championAccepted) {
+        setExternalConfig((prev) => ({
+          ...(prev ?? {}),
+          ...(adAccepted
+            ? {
+                activeAd: res.savedConfig.activeAd,
+                activeAdUpdatedAt: res.savedConfig.activeAdUpdatedAt,
+              }
+            : {}),
+          ...(statusAccepted
+            ? {
+                statusCast: res.savedConfig.statusCast,
+                statusCastUpdatedAt: res.savedConfig.statusCastUpdatedAt,
+              }
+            : {}),
+          ...(finalistsAccepted
+            ? {
+                finalistsReveal: res.savedConfig.finalistsReveal,
+                finalistsRevealUpdatedAt: res.savedConfig.finalistsRevealUpdatedAt,
+              }
+            : {}),
+          ...(championAccepted
+            ? {
+                championCelebration: res.savedConfig.championCelebration,
+                championCelebrationUpdatedAt: res.savedConfig.championCelebrationUpdatedAt,
+              }
+            : {}),
+        }));
       }
-      // Keep recent local broadcast pin (e.g. scorer casting a specific completed match)
-      if (Date.now() - pinnedCastAtRef.current > 60_000) {
+      // Short grace window (8s) while an instant broadcast's DB write settles
+      if (Date.now() - pinnedCastAtRef.current > 8_000) {
+        if (res.activeMatchId !== activeMatchIdRef.current) {
+          setExternalConfig((prev) => ({
+            ...(prev ?? {}),
+            layout: undefined,
+            activeCastMatchId: res.activeMatchId ?? undefined,
+          }));
+        }
         setActiveMatchId(res.activeMatchId);
       }
     } catch (err) {
@@ -3068,62 +4686,223 @@ export function CastDisplayView({
     } finally {
       setLoading(false);
     }
-  }, [tournamentId, hasBroadcastOverride, hasExplicitScreenParam, hasExplicitSizeParam]);
+  }, [
+    tournamentId,
+    hasBroadcastOverride,
+    hasExplicitScreenParam,
+    hasExplicitSizeParam,
+    initialScreenType,
+    initialScale,
+    applyCastAdUpdate,
+    acceptStatusTs,
+    acceptFinalistsTs,
+    acceptChampionTs,
+  ]);
 
   useEffect(() => {
     void resolveCast();
     const timer = window.setInterval(() => {
       void resolveCast();
     }, 10000);
-    return () => window.clearInterval(timer);
+    return () => {
+      window.clearInterval(timer);
+    };
   }, [resolveCast]);
 
   useEffect(() => {
+    const unsubAudio = subscribeBroadcastAudioState(setCastAudioBlocked);
+    const unlockNow = () => {
+      void unlockBroadcastAudio();
+    };
+    unlockNow();
+    window.addEventListener('click', unlockNow);
+    window.addEventListener('touchend', unlockNow);
+    window.addEventListener('keydown', unlockNow);
+    return () => {
+      unsubAudio();
+      window.removeEventListener('click', unlockNow);
+      window.removeEventListener('touchend', unlockNow);
+      window.removeEventListener('keydown', unlockNow);
+      setAdAudioSilenced(false);
+      setStadiumAmbience({ enabled: false, volume: 0 });
+    };
+  }, []);
+
+  useEffect(() => {
+    const unsubCfg = subscribeLedConfig(tournamentId, (payload) => {
+      setHasBroadcastOverride(true);
+      if (payload.screenType === 'p4' || payload.screenType === 'tv') {
+        setScreenType(payload.screenType);
+      }
+      if (payload.scale === 'normal' || payload.scale === 'xl') {
+        setScale(payload.scale);
+      }
+      const matchSwitched = Boolean(
+        payload.activeCastMatchId && payload.activeCastMatchId !== activeMatchIdRef.current
+      );
+      if (payload.activeCastMatchId) {
+        pinnedCastAtRef.current = Date.now();
+        setActiveMatchId(payload.activeCastMatchId);
+      }
+      if ('activeAd' in payload) {
+        applyCastAdUpdate(
+          payload.activeAd ? parseActiveAdTakeover(payload.activeAd) : null,
+          payload.activeAdUpdatedAt,
+          true
+        );
+      }
+      if (typeof payload.statusCast === 'boolean') {
+        acceptStatusTs(payload.statusCastUpdatedAt, true);
+      }
+      if ('finalistsReveal' in payload) {
+        acceptFinalistsTs(payload.finalistsRevealUpdatedAt, true);
+      }
+      if ('championCelebration' in payload) {
+        acceptChampionTs(payload.championCelebrationUpdatedAt, true);
+      }
+      setExternalConfig((prev) => {
+        const merged: Partial<LedDisplayConfig> = { ...(prev ?? {}), ...payload };
+        if (matchSwitched) {
+          merged.layout = payload.layout;
+          merged.activeCastMatchId = payload.activeCastMatchId;
+        } else if (payload.layout && !payload.activeCastMatchId) {
+          merged.activeCastMatchId = activeMatchIdRef.current ?? undefined;
+        }
+        if (
+          typeof payload.soundEnabled === 'boolean' ||
+          typeof payload.soundVolume === 'number'
+        ) {
+          setStadiumAmbience({
+            enabled: merged.soundEnabled ?? true,
+            volume: merged.soundVolume ?? 40,
+          });
+        }
+        return merged;
+      });
+    });
+
     const client = getSupabaseClient();
-    if (!client) return;
-
     const dbChannel = client
-      .channel(`cast-db-${tournamentId}`)
-      .on(
-        'postgres_changes',
-        { event: '*', schema: 'public', table: 'matches', filter: `tournament_id=eq.${tournamentId}` },
-        () => {
-          void resolveCast();
-        }
-      )
-      .on(
-        'postgres_changes',
-        { event: 'UPDATE', schema: 'public', table: 'tournaments', filter: `id=eq.${tournamentId}` },
-        () => {
-          void resolveCast();
-        }
-      )
-      .subscribe();
-
-    const cfgChannel = client
-      .channel(`led-config-${tournamentId}`)
-      .on('broadcast', { event: 'led_config' }, (msg) => {
-        const payload = msg.payload as Partial<LedDisplayConfig> | undefined;
-        if (!payload) return;
-        setHasBroadcastOverride(true);
-        if (payload.screenType === 'p4' || payload.screenType === 'tv') {
-          setScreenType(payload.screenType);
-        }
-        if (payload.scale === 'normal' || payload.scale === 'xl') {
-          setScale(payload.scale);
-        }
-        if (payload.activeCastMatchId) {
-          pinnedCastAtRef.current = Date.now();
-          setActiveMatchId(payload.activeCastMatchId);
-        }
-      })
-      .subscribe();
+      ? client
+          .channel(`cast-db-${tournamentId}`)
+          .on(
+            'postgres_changes',
+            { event: '*', schema: 'public', table: 'matches', filter: `tournament_id=eq.${tournamentId}` },
+            () => {
+              void resolveCast();
+            }
+          )
+          .on(
+            'postgres_changes',
+            {
+              event: 'INSERT',
+              schema: 'public',
+              table: 'match_events',
+              filter: `tournament_id=eq.${tournamentId}`,
+            },
+            (payload) => {
+              const row = payload.new as
+                | {
+                    event_type?: string;
+                    match_id?: string;
+                    created_at?: string;
+                    payload?: Record<string, unknown>;
+                  }
+                | undefined;
+              if (row?.event_type === 'overlay_layout_change' && row.payload?.castPin === true) {
+                if (row.match_id) {
+                  pinnedCastAtRef.current = Date.now();
+                  setActiveMatchId(row.match_id);
+                }
+                const nextCfg: Partial<LedDisplayConfig> = {};
+                if (
+                  row.payload.screenType === 'p4' ||
+                  row.payload.screenType === 'tv'
+                ) {
+                  nextCfg.screenType = row.payload.screenType;
+                  setScreenType(row.payload.screenType);
+                }
+                if (row.payload.scale === 'normal' || row.payload.scale === 'xl') {
+                  nextCfg.scale = row.payload.scale;
+                  setScale(row.payload.scale);
+                }
+                if (typeof row.payload.soundEnabled === 'boolean') {
+                  nextCfg.soundEnabled = row.payload.soundEnabled;
+                }
+                if (typeof row.payload.soundVolume === 'number') {
+                  nextCfg.soundVolume = row.payload.soundVolume;
+                }
+                const pinSwitched = Boolean(
+                  row.match_id && row.match_id !== activeMatchIdRef.current
+                );
+                if (typeof row.payload.layout === 'string') {
+                  nextCfg.layout = row.payload.layout as OverlayLayout;
+                } else if (pinSwitched) {
+                  nextCfg.layout = undefined;
+                }
+                if (row.match_id) {
+                  nextCfg.activeCastMatchId = row.match_id;
+                }
+                setExternalConfig((prev) => ({ ...(prev ?? {}), ...nextCfg }));
+              }
+              if (row?.event_type === 'overlay_layout_change' && row.payload) {
+                const evIso =
+                  typeof row.payload.updatedAt === 'string'
+                    ? row.payload.updatedAt
+                    : row.created_at;
+                const overlayPatch: Partial<LedDisplayConfig> = {};
+                if (typeof row.payload.adTakeover === 'boolean') {
+                  const nextAd = row.payload.adTakeover
+                    ? parseActiveAdTakeover(row.payload.activeAd)
+                    : null;
+                  if (applyCastAdUpdate(nextAd, evIso, true)) {
+                    overlayPatch.activeAd = nextAd;
+                    overlayPatch.activeAdUpdatedAt = evIso;
+                  }
+                }
+                if (typeof row.payload.statusCast === 'boolean' && acceptStatusTs(evIso, true)) {
+                  overlayPatch.statusCast = row.payload.statusCast;
+                  overlayPatch.statusCastUpdatedAt = evIso;
+                }
+                if ('finalistsReveal' in row.payload && acceptFinalistsTs(evIso, true)) {
+                  overlayPatch.finalistsReveal = parseFinalistsReveal(row.payload.finalistsReveal);
+                  overlayPatch.finalistsRevealUpdatedAt = evIso;
+                }
+                if ('championCelebration' in row.payload && acceptChampionTs(evIso, true)) {
+                  overlayPatch.championCelebration = parseChampionCelebration(
+                    row.payload.championCelebration
+                  );
+                  overlayPatch.championCelebrationUpdatedAt = evIso;
+                }
+                if (Object.keys(overlayPatch).length > 0) {
+                  setExternalConfig((prev) => ({ ...(prev ?? {}), ...overlayPatch }));
+                }
+              }
+              void resolveCast();
+            }
+          )
+          .on(
+            'postgres_changes',
+            { event: 'UPDATE', schema: 'public', table: 'tournaments', filter: `id=eq.${tournamentId}` },
+            () => {
+              void resolveCast();
+            }
+          )
+          .subscribe()
+      : null;
 
     return () => {
-      void client.removeChannel(dbChannel);
-      void client.removeChannel(cfgChannel);
+      unsubCfg();
+      if (client && dbChannel) void client.removeChannel(dbChannel);
     };
-  }, [tournamentId, resolveCast]);
+  }, [
+    tournamentId,
+    resolveCast,
+    applyCastAdUpdate,
+    acceptStatusTs,
+    acceptFinalistsTs,
+    acceptChampionTs,
+  ]);
 
   if (loading) {
     return (
@@ -3152,6 +4931,9 @@ export function CastDisplayView({
         initialScale={scale}
         hasExplicitScreenParam={hasExplicitScreenParam || hasBroadcastOverride}
         hasExplicitSizeParam={hasExplicitSizeParam || hasBroadcastOverride}
+        managedByCast
+        externalConfig={externalConfig}
+        onAdAutoEnded={handleCastAdAutoEnded}
       />
     );
   }
@@ -3159,10 +4941,27 @@ export function CastDisplayView({
   const savedCfg = parseTournamentLedConfig(tournament.rules_json);
   return (
     <div
-      className={`flex min-h-screen w-screen flex-col items-center justify-center gap-6 px-6 text-center text-white ${
+      onClick={() => void unlockBroadcastAudio()}
+      className={`relative flex min-h-screen w-screen flex-col items-center justify-center gap-6 px-6 text-center text-white ${
         screenType === 'p4' ? 'bg-black' : 'bg-[#040812]'
       }`}
     >
+      {castActiveAd && (
+        <AdTakeoverOverlay activeAd={castActiveAd} onAutoEnd={handleCastAdAutoEnded} />
+      )}
+      {castAudioBlocked && !castActiveAd && (
+        <button
+          type="button"
+          onClick={(e) => {
+            e.stopPropagation();
+            void unlockBroadcastAudio();
+          }}
+          className="fixed right-5 bottom-5 z-[75] inline-flex items-center gap-2 rounded-full border border-amber-400/75 bg-black/85 px-4 py-2 text-xs font-extrabold uppercase tracking-wider text-amber-300 shadow-[0_8px_28px_rgba(0,0,0,0.65)] backdrop-blur-md transition hover:scale-105 hover:bg-amber-400 hover:text-black"
+        >
+          <Volume2 className="h-4 w-4 animate-pulse" />
+          Tap Anywhere to Enable Sound
+        </button>
+      )}
       <ShopStewardLogo customLogoUrl={savedCfg.brandLogoUrl} size="hero" tone="light" />
       <div className="hud-cut-both bg-gradient-to-r from-amber-300 to-amber-500 px-8 py-1.5 font-broadcast text-lg font-extrabold uppercase tracking-[0.22em] text-black">
         Live Stadium Cast Ready

@@ -2,14 +2,18 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ArrowLeft,
   ArrowLeftRight,
+  BarChart3,
   Check,
   CheckCircle2,
   Copy,
   Edit3,
   Flag,
+  Megaphone,
   Monitor,
   RefreshCw,
   RotateCcw,
+  Square,
+  Trophy,
   Volume2,
   VolumeX,
 } from 'lucide-react';
@@ -21,18 +25,31 @@ import {
 } from '../engine/cricketEngine';
 import { isKnockoutTournament } from '../engine/knockoutEngine';
 import { getSupabaseClient } from '../lib/supabase';
+import { cancelAdTakeover } from '../services/adMediaService';
 import { BatBallLoader } from './BatBallLoader';
 import {
   broadcastLedConfig,
   buildLedScreenUrl,
   buildTournamentCastUrl,
+  cancelStatusCast,
+  dismissChampionCelebration,
+  dismissFinalistsReveal,
+  parseChampionCelebration,
+  parseFinalistsReveal,
   parseTournamentLedConfig,
   persistTournamentLedConfig,
+  pinMatchToTournamentCast,
+  subscribeLedConfig,
+  triggerStatusCast,
   updateMatchLedLayout,
+  type ActiveAdTakeover,
+  type ChampionCelebrationState,
+  type FinalistsRevealState,
   type LedDisplayScale,
   type LedScreenType,
 } from '../services/publicDisplayService';
 import { LedRemoteControl } from './LedRemoteControl';
+import { PushAdModal } from './PushAdModal';
 import {
   buildInningsRules,
   editDeliveryInDb,
@@ -162,6 +179,16 @@ export function LiveScoringView({ matchId, onExit }: LiveScoringViewProps) {
   const soundPersistTimerRef = useRef<number | null>(null);
   const [copiedLedUrl, setCopiedLedUrl] = useState(false);
   const [finalizedMode, setFinalizedMode] = useState(false);
+  const [activeAd, setActiveAd] = useState<ActiveAdTakeover | null>(null);
+  const [showPushAdModal, setShowPushAdModal] = useState(false);
+  const [cancellingAd, setCancellingAd] = useState(false);
+  const [statusCast, setStatusCast] = useState(false);
+  const [finalistsReveal, setFinalistsReveal] = useState<FinalistsRevealState | null>(null);
+  const [championCelebration, setChampionCelebration] =
+    useState<ChampionCelebrationState | null>(null);
+  const [castingStatusBusy, setCastingStatusBusy] = useState(false);
+  const [dismissingOverlay, setDismissingOverlay] = useState<'finalists' | 'champion' | null>(null);
+  const autoCastSyncedForMatchRef = useRef<string | null>(null);
 
   const loadData = useCallback(async () => {
     setError(null);
@@ -176,6 +203,10 @@ export function LiveScoringView({ matchId, onExit }: LiveScoringViewProps) {
       setLedScale(savedLed.scale);
       setSoundEnabled(savedLed.soundEnabled);
       setSoundVolume(savedLed.soundVolume);
+      setActiveAd(savedLed.activeAd);
+      setStatusCast(savedLed.statusCast);
+      setFinalistsReveal(savedLed.finalistsReveal);
+      setChampionCelebration(savedLed.championCelebration);
 
       if (data.activeInnings?.current_bowler_id) {
         setSelectedBowlerId(data.activeInnings.current_bowler_id);
@@ -191,6 +222,52 @@ export function LiveScoringView({ matchId, onExit }: LiveScoringViewProps) {
   useEffect(() => {
     void loadData();
   }, [loadData]);
+
+  const activeTournamentIdForAd = bundle?.tournament.id ?? null;
+  useEffect(() => {
+    if (!activeTournamentIdForAd) return;
+    const unsub = subscribeLedConfig(activeTournamentIdForAd, (cfg) => {
+      if (cfg.activeAd !== undefined) {
+        setActiveAd(cfg.activeAd ?? null);
+      }
+      if (typeof cfg.statusCast === 'boolean') {
+        setStatusCast(cfg.statusCast);
+      }
+      if ('finalistsReveal' in cfg) {
+        setFinalistsReveal(parseFinalistsReveal(cfg.finalistsReveal));
+      }
+      if ('championCelebration' in cfg) {
+        setChampionCelebration(parseChampionCelebration(cfg.championCelebration));
+      }
+    });
+    return () => unsub();
+  }, [activeTournamentIdForAd]);
+
+  const syncActiveLiveCast = useCallback(
+    (forceLiveLayout = false) => {
+      if (!bundle) return;
+      const targetLayout: OverlayLayout =
+        forceLiveLayout || ledLayout === 'result' ? 'tv' : ledLayout;
+      if (targetLayout !== ledLayout) {
+        setLedLayout(targetLayout);
+        void updateMatchLedLayout(bundle.match.id, targetLayout).catch(() => {});
+      }
+      autoCastSyncedForMatchRef.current = bundle.match.id;
+      void pinMatchToTournamentCast({
+        tournamentId: bundle.tournament.id,
+        matchId: bundle.match.id,
+        rulesJson: bundle.tournament.rules_json,
+        config: {
+          screenType,
+          scale: ledScale,
+          soundEnabled,
+          soundVolume,
+          layout: targetLayout,
+        },
+      }).catch(() => {});
+    },
+    [bundle, ledLayout, screenType, ledScale, soundEnabled, soundVolume]
+  );
 
   // Compute deterministic innings state from rules + deliveries
   const { rules, state } = useMemo(() => {
@@ -411,6 +488,9 @@ export function LiveScoringView({ matchId, onExit }: LiveScoringViewProps) {
         };
       });
       setSyncState('online');
+      if (autoCastSyncedForMatchRef.current !== bundle.match.id) {
+        syncActiveLiveCast(false);
+      }
 
       // Fire instant LED broadcast FX for 4, 6, Wicket, Wide, and No-Ball
       const lastComputed = res.state.deliveries.find(
@@ -504,6 +584,9 @@ export function LiveScoringView({ matchId, onExit }: LiveScoringViewProps) {
         setSelectedBowlerId(res.state.currentBowlerId);
       }
       setSyncState('online');
+      if (autoCastSyncedForMatchRef.current !== bundle.match.id) {
+        syncActiveLiveCast(false);
+      }
     } catch (err) {
       setSyncState('online');
       setError(formatErrorMessage(err, 'Failed to undo last ball online.'));
@@ -553,6 +636,9 @@ export function LiveScoringView({ matchId, onExit }: LiveScoringViewProps) {
         };
       });
       setSyncState('online');
+      if (autoCastSyncedForMatchRef.current !== bundle.match.id) {
+        syncActiveLiveCast(false);
+      }
     } catch (err) {
       setSyncState('online');
       setError(formatErrorMessage(err, 'Failed to edit delivery online.'));
@@ -595,6 +681,7 @@ export function LiveScoringView({ matchId, onExit }: LiveScoringViewProps) {
         openingBowlerId: inn2BowlerId,
       });
       setSelectedBowlerId(inn2BowlerId);
+      syncActiveLiveCast(true);
       await loadData();
     } catch (err) {
       setError(formatErrorMessage(err, 'Failed to start 2nd innings.'));
@@ -620,6 +707,7 @@ export function LiveScoringView({ matchId, onExit }: LiveScoringViewProps) {
         openingBowlerId: soBowlerId,
       });
       setSelectedBowlerId(soBowlerId);
+      syncActiveLiveCast(true);
       await loadData();
     } catch (err) {
       setError(formatErrorMessage(err, 'Failed to start Super Over.'));
@@ -647,6 +735,7 @@ export function LiveScoringView({ matchId, onExit }: LiveScoringViewProps) {
         openingBowlerId: soBowlerId,
       });
       setSelectedBowlerId(soBowlerId);
+      syncActiveLiveCast(true);
       await loadData();
     } catch (err) {
       setError(formatErrorMessage(err, 'Failed to start Super Over chase.'));
@@ -681,19 +770,18 @@ export function LiveScoringView({ matchId, onExit }: LiveScoringViewProps) {
         tieBreakerWinnerId: tieBreakWinnerId || null,
         tieBreakerReason: tieBreakReason,
       });
-      const castCfg = {
-        screenType,
-        scale: ledScale,
-        soundEnabled,
-        soundVolume,
-        activeCastMatchId: bundle.match.id,
-        activeCastUpdatedAt: new Date().toISOString(),
-      };
-      void broadcastLedConfig(bundle.match.id, castCfg);
-      void broadcastLedConfig(bundle.tournament.id, castCfg);
-      void persistTournamentLedConfig(bundle.tournament.id, bundle.tournament.rules_json, castCfg).catch(
-        () => {}
-      );
+      void pinMatchToTournamentCast({
+        tournamentId: bundle.tournament.id,
+        matchId: bundle.match.id,
+        rulesJson: bundle.tournament.rules_json,
+        config: {
+          screenType,
+          scale: ledScale,
+          soundEnabled,
+          soundVolume,
+          layout: 'result',
+        },
+      }).catch(() => {});
       setLedLayout('result');
       setFinalizedMode(true);
       await loadData();
@@ -837,15 +925,18 @@ export function LiveScoringView({ matchId, onExit }: LiveScoringViewProps) {
               type="button"
               onClick={() => {
                 setLedLayout(mode.id);
-                const nextCfg = {
-                  screenType,
-                  scale: ledScale,
-                  soundEnabled,
-                  soundVolume,
-                  activeCastMatchId: match.id,
-                  activeCastUpdatedAt: new Date().toISOString(),
-                };
-                void broadcastLedConfig(tournament.id, nextCfg);
+                void pinMatchToTournamentCast({
+                  tournamentId: tournament.id,
+                  matchId: match.id,
+                  rulesJson: tournament.rules_json,
+                  config: {
+                    screenType,
+                    scale: ledScale,
+                    soundEnabled,
+                    soundVolume,
+                    layout: mode.id,
+                  },
+                }).catch(() => {});
                 void updateMatchLedLayout(match.id, mode.id).catch((err) => {
                   setError(formatErrorMessage(err, 'Failed to switch LED screen mode.'));
                 });
@@ -877,7 +968,9 @@ export function LiveScoringView({ matchId, onExit }: LiveScoringViewProps) {
                   const nextCfg = { screenType: opt.id, scale: ledScale, soundEnabled, soundVolume };
                   void broadcastLedConfig(match.id, nextCfg);
                   void broadcastLedConfig(tournament.id, nextCfg);
-                  void persistTournamentLedConfig(tournament.id, tournament.rules_json, nextCfg);
+                  void persistTournamentLedConfig(tournament.id, tournament.rules_json, nextCfg).catch(
+                    () => {}
+                  );
                 }}
                 className={`min-h-[30px] rounded-md px-2 text-[11px] font-bold transition ${
                   screenType === opt.id
@@ -904,7 +997,9 @@ export function LiveScoringView({ matchId, onExit }: LiveScoringViewProps) {
                   const nextCfg = { screenType, scale: opt.id, soundEnabled, soundVolume };
                   void broadcastLedConfig(match.id, nextCfg);
                   void broadcastLedConfig(tournament.id, nextCfg);
-                  void persistTournamentLedConfig(tournament.id, tournament.rules_json, nextCfg);
+                  void persistTournamentLedConfig(tournament.id, tournament.rules_json, nextCfg).catch(
+                    () => {}
+                  );
                 }}
                 className={`min-h-[30px] rounded-md px-2 text-[11px] font-bold transition ${
                   ledScale === opt.id
@@ -934,7 +1029,9 @@ export function LiveScoringView({ matchId, onExit }: LiveScoringViewProps) {
                 };
                 void broadcastLedConfig(match.id, nextCfg);
                 void broadcastLedConfig(tournament.id, nextCfg);
-                void persistTournamentLedConfig(tournament.id, tournament.rules_json, nextCfg);
+                void persistTournamentLedConfig(tournament.id, tournament.rules_json, nextCfg).catch(
+                  () => {}
+                );
               }}
               className={`inline-flex items-center gap-1 text-xs font-bold transition ${
                 soundEnabled && soundVolume > 0 ? 'text-amber-300' : 'text-slate-400'
@@ -974,7 +1071,9 @@ export function LiveScoringView({ matchId, onExit }: LiveScoringViewProps) {
                   window.clearTimeout(soundPersistTimerRef.current);
                 }
                 soundPersistTimerRef.current = window.setTimeout(() => {
-                  void persistTournamentLedConfig(tournament.id, tournament.rules_json, nextCfg);
+                  void persistTournamentLedConfig(tournament.id, tournament.rules_json, nextCfg).catch(
+                    () => {}
+                  );
                 }, 350);
               }}
               className="h-1.5 w-20 cursor-pointer accent-amber-400 sm:w-24"
@@ -1024,6 +1123,20 @@ export function LiveScoringView({ matchId, onExit }: LiveScoringViewProps) {
             href={buildTournamentCastUrl(tournament.id, screenType, ledScale)}
             target="_blank"
             rel="noopener noreferrer"
+            onClick={() => {
+              void pinMatchToTournamentCast({
+                tournamentId: tournament.id,
+                matchId: match.id,
+                rulesJson: tournament.rules_json,
+                config: {
+                  screenType,
+                  scale: ledScale,
+                  soundEnabled,
+                  soundVolume,
+                  layout: ledLayout,
+                },
+              }).catch(() => {});
+            }}
             className="inline-flex min-h-[34px] items-center gap-1.5 rounded-lg bg-amber-400 px-3 text-xs font-bold text-slate-950 hover:bg-amber-300 whitespace-nowrap"
           >
             <Monitor className="h-3.5 w-3.5" />
@@ -1038,8 +1151,167 @@ export function LiveScoringView({ matchId, onExit }: LiveScoringViewProps) {
             <Monitor className="h-3.5 w-3.5" />
             Match LED
           </a>
+          <button
+            type="button"
+            disabled={castingStatusBusy}
+            onClick={async () => {
+              setCastingStatusBusy(true);
+              try {
+                if (statusCast) {
+                  const { nextRules } = await cancelStatusCast({
+                    tournamentId: tournament.id,
+                    matchId: match.id,
+                    rulesJson: tournament.rules_json,
+                  });
+                  setStatusCast(false);
+                  if (nextRules) {
+                    setBundle((prev) =>
+                      prev ? { ...prev, tournament: { ...prev.tournament, rules_json: nextRules } } : null
+                    );
+                  }
+                } else {
+                  const { nextRules } = await triggerStatusCast({
+                    tournamentId: tournament.id,
+                    matchId: match.id,
+                    rulesJson: tournament.rules_json,
+                  });
+                  setStatusCast(true);
+                  if (nextRules) {
+                    setBundle((prev) =>
+                      prev ? { ...prev, tournament: { ...prev.tournament, rules_json: nextRules } } : null
+                    );
+                  }
+                }
+              } catch (err) {
+                setError(formatErrorMessage(err, 'Unable to toggle Status cast on LED screen.'));
+              } finally {
+                setCastingStatusBusy(false);
+              }
+            }}
+            className={`inline-flex min-h-[34px] items-center gap-1.5 rounded-lg px-3 text-xs font-extrabold transition disabled:opacity-60 whitespace-nowrap ${
+              statusCast
+                ? 'bg-emerald-500 text-slate-950 hover:bg-emerald-400'
+                : 'border border-sky-400/50 bg-sky-500/15 text-sky-200 hover:bg-sky-500/25'
+            }`}
+          >
+            {statusCast ? (
+              <Square className="h-3 w-3 fill-current" />
+            ) : (
+              <BarChart3 className="h-3.5 w-3.5" />
+            )}
+            {castingStatusBusy ? 'Updating...' : statusCast ? 'Cancel Status' : 'Cast Status'}
+          </button>
+          {finalistsReveal && (
+            <button
+              type="button"
+              disabled={dismissingOverlay === 'finalists'}
+              onClick={async () => {
+                setDismissingOverlay('finalists');
+                try {
+                  const { nextRules } = await dismissFinalistsReveal({
+                    tournamentId: tournament.id,
+                    matchId: match.id,
+                    rulesJson: tournament.rules_json,
+                  });
+                  setFinalistsReveal(null);
+                  if (nextRules) {
+                    setBundle((prev) =>
+                      prev ? { ...prev, tournament: { ...prev.tournament, rules_json: nextRules } } : null
+                    );
+                  }
+                } finally {
+                  setDismissingOverlay(null);
+                }
+              }}
+              className="inline-flex min-h-[34px] items-center gap-1.5 rounded-lg bg-amber-400 px-3 text-xs font-extrabold text-slate-950 hover:bg-amber-300 disabled:opacity-60 whitespace-nowrap"
+            >
+              <Square className="h-3 w-3 fill-current" />
+              {dismissingOverlay === 'finalists' ? 'Hiding...' : 'Hide Finalists'}
+            </button>
+          )}
+          {championCelebration && (
+            <button
+              type="button"
+              disabled={dismissingOverlay === 'champion'}
+              onClick={async () => {
+                setDismissingOverlay('champion');
+                try {
+                  const { nextRules } = await dismissChampionCelebration({
+                    tournamentId: tournament.id,
+                    matchId: match.id,
+                    rulesJson: tournament.rules_json,
+                  });
+                  setChampionCelebration(null);
+                  if (nextRules) {
+                    setBundle((prev) =>
+                      prev ? { ...prev, tournament: { ...prev.tournament, rules_json: nextRules } } : null
+                    );
+                  }
+                } finally {
+                  setDismissingOverlay(null);
+                }
+              }}
+              className="inline-flex min-h-[34px] items-center gap-1.5 rounded-lg bg-amber-500 px-3 text-xs font-extrabold text-slate-950 hover:bg-amber-400 disabled:opacity-60 whitespace-nowrap"
+            >
+              <Trophy className="h-3.5 w-3.5" />
+              {dismissingOverlay === 'champion' ? 'Stopping...' : 'End Celebration'}
+            </button>
+          )}
+          <button
+            type="button"
+            onClick={() => setShowPushAdModal(true)}
+            className="inline-flex min-h-[34px] items-center gap-1.5 rounded-lg border border-rose-400/50 bg-rose-500/15 px-3 text-xs font-bold text-rose-200 hover:bg-rose-500/25 whitespace-nowrap"
+          >
+            <Megaphone className="h-3.5 w-3.5" />
+            Push Ad
+          </button>
+          {activeAd && (
+            <button
+              type="button"
+              disabled={cancellingAd}
+              onClick={async () => {
+                setCancellingAd(true);
+                try {
+                  const { nextRules } = await cancelAdTakeover({
+                    tournamentId: tournament.id,
+                    matchId: match.id,
+                    rulesJson: tournament.rules_json,
+                  });
+                  setActiveAd(null);
+                  if (nextRules) {
+                    setBundle((prev) =>
+                      prev ? { ...prev, tournament: { ...prev.tournament, rules_json: nextRules } } : null
+                    );
+                  }
+                } finally {
+                  setCancellingAd(false);
+                }
+              }}
+              className="inline-flex min-h-[34px] items-center gap-1.5 rounded-lg bg-rose-500 px-3 text-xs font-extrabold text-white hover:bg-rose-400 disabled:opacity-60 whitespace-nowrap"
+            >
+              <Square className="h-3 w-3 fill-current" />
+              {cancellingAd ? 'Stopping...' : `Cancel Ad (${activeAd.title})`}
+            </button>
+          )}
         </div>
       </section>
+
+      <PushAdModal
+        open={showPushAdModal}
+        tournamentId={tournament.id}
+        matchId={match.id}
+        rulesJson={tournament.rules_json}
+        activeAd={activeAd}
+        onActiveAdChanged={(nextAd, nextRules) => {
+          setActiveAd(nextAd);
+          if (nextRules) {
+            setBundle((prev) =>
+              prev ? { ...prev, tournament: { ...prev.tournament, rules_json: nextRules } } : null
+            );
+          }
+        }}
+        onClose={() => setShowPushAdModal(false)}
+      />
 
       {/* Broadcast Scoreboard Header */}
       <section className="rounded-xl border border-slate-800 bg-[#0d1422] p-4 sm:p-5">
@@ -1213,6 +1485,16 @@ export function LiveScoringView({ matchId, onExit }: LiveScoringViewProps) {
             title="Post-Match LED Screen Remote"
             subtitle={match.result_summary || chaseSummary?.summaryText}
             onLayoutChanged={(nextLayout) => setLedLayout(nextLayout)}
+            onTournamentRulesUpdated={(_tId, nextRules) => {
+              setBundle((prev) =>
+                prev
+                  ? {
+                      ...prev,
+                      tournament: { ...prev.tournament, rules_json: nextRules },
+                    }
+                  : null
+              );
+            }}
           />
         </section>
       ) : state.isCompleted ? (

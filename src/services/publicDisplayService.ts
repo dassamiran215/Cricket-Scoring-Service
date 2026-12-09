@@ -1,5 +1,6 @@
 import { getSupabaseClient } from '../lib/supabase';
 import type {
+  AdMediaType,
   BattingScorecardRow,
   BowlingScorecardRow,
   Match,
@@ -105,14 +106,182 @@ export interface LedWheelBundle {
 export type LedScreenType = 'p4' | 'tv';
 export type LedDisplayScale = 'normal' | 'xl';
 
+export interface ActiveAdTakeover {
+  id: string;
+  title: string;
+  mediaType: AdMediaType;
+  mimeType: string;
+  publicUrl: string;
+  startedAt: string;
+  triggeredByMatchId?: string | null;
+}
+
+export interface FinalistsRevealState {
+  matchId: string;
+  matchNumber: number;
+  teamAId: string;
+  teamBId: string;
+  teamAName: string;
+  teamAShortCode: string;
+  teamALogoUrl: string;
+  teamAColor: string;
+  teamBName: string;
+  teamBShortCode: string;
+  teamBLogoUrl: string;
+  teamBColor: string;
+  announcedAt: string;
+}
+
+export interface ChampionCelebrationState {
+  matchId: string;
+  teamId: string;
+  teamName: string;
+  teamShortCode: string;
+  teamLogoUrl: string;
+  teamColor: string;
+  resultSummary: string;
+  playerOfMatchName?: string | null;
+  celebratedAt: string;
+}
+
 export interface LedDisplayConfig {
   screenType: LedScreenType;
   scale: LedDisplayScale;
   soundEnabled?: boolean;
   soundVolume?: number;
   brandLogoUrl?: string;
+  layout?: OverlayLayout;
   activeCastMatchId?: string;
   activeCastUpdatedAt?: string;
+  activeAd?: ActiveAdTakeover | null;
+  activeAdUpdatedAt?: string;
+  statusCast?: boolean;
+  statusCastUpdatedAt?: string;
+  finalistsReveal?: FinalistsRevealState | null;
+  finalistsRevealUpdatedAt?: string;
+  championCelebration?: ChampionCelebrationState | null;
+  championCelebrationUpdatedAt?: string;
+  fromMatchStart?: boolean;
+}
+
+type LedConfigListener = (config: Partial<LedDisplayConfig>) => void;
+
+interface SubscribedChannelEntry {
+  channel: ReturnType<NonNullable<ReturnType<typeof getSupabaseClient>>['channel']>;
+  listeners: Set<LedConfigListener>;
+  isSubscribed: boolean;
+  readyWaiters: Array<() => void>;
+}
+
+const activeLedConfigChannels = new Map<string, SubscribedChannelEntry>();
+
+function notifyLocalLedConfigListeners(
+  channelTargetId: string,
+  config: Partial<LedDisplayConfig>
+): void {
+  const entry = activeLedConfigChannels.get(channelTargetId);
+  if (!entry) return;
+  for (const listener of entry.listeners) {
+    try {
+      listener(config);
+    } catch {
+      // Ignore individual listener errors
+    }
+  }
+}
+
+export function subscribeLedConfig(
+  channelTargetId: string,
+  listener: LedConfigListener
+): () => void {
+  const client = getSupabaseClient();
+  let entry = activeLedConfigChannels.get(channelTargetId);
+
+  if (!entry && client) {
+    const topic = `led-config-${channelTargetId}`;
+    const listeners = new Set<LedConfigListener>();
+    const readyWaiters: Array<() => void> = [];
+    const createdEntry: SubscribedChannelEntry = {
+      channel: client
+        .channel(topic)
+        .on('broadcast', { event: 'led_config' }, (msg) => {
+          const payload = msg.payload as Partial<LedDisplayConfig> | undefined;
+          if (!payload) return;
+          for (const cb of createdEntry.listeners) {
+            try {
+              cb(payload);
+            } catch {
+              // ignore listener errors
+            }
+          }
+        }),
+      listeners,
+      isSubscribed: false,
+      readyWaiters,
+    };
+    activeLedConfigChannels.set(channelTargetId, createdEntry);
+    createdEntry.channel.subscribe((status) => {
+      if (status === 'SUBSCRIBED') {
+        createdEntry.isSubscribed = true;
+        while (createdEntry.readyWaiters.length > 0) {
+          const resolveWaiter = createdEntry.readyWaiters.shift();
+          resolveWaiter?.();
+        }
+      }
+    });
+    entry = createdEntry;
+  }
+
+  entry?.listeners.add(listener);
+
+  let bc: BroadcastChannel | null = null;
+  if (typeof window !== 'undefined' && 'BroadcastChannel' in window) {
+    try {
+      bc = new BroadcastChannel(`ssc-led-config-${channelTargetId}`);
+      bc.onmessage = (event) => {
+        const payload = event.data as Partial<LedDisplayConfig> | undefined;
+        if (payload) listener(payload);
+      };
+    } catch {
+      bc = null;
+    }
+  }
+
+  const storageKey = `ssc_led_cfg_${channelTargetId}`;
+  const onStorage = (e: StorageEvent) => {
+    if (e.key !== storageKey || !e.newValue) return;
+    try {
+      const parsed = JSON.parse(e.newValue) as { payload?: Partial<LedDisplayConfig> };
+      if (parsed.payload) listener(parsed.payload);
+    } catch {
+      // ignore malformed storage signal
+    }
+  };
+  if (typeof window !== 'undefined') {
+    window.addEventListener('storage', onStorage);
+  }
+
+  return () => {
+    if (typeof window !== 'undefined') {
+      window.removeEventListener('storage', onStorage);
+    }
+    if (bc) {
+      try {
+        bc.close();
+      } catch {
+        // ignore close error
+      }
+    }
+    const current = activeLedConfigChannels.get(channelTargetId);
+    if (!current) return;
+    current.listeners.delete(listener);
+    if (current.listeners.size === 0) {
+      activeLedConfigChannels.delete(channelTargetId);
+      if (client) {
+        void client.removeChannel(current.channel);
+      }
+    }
+  };
 }
 
 export function sanitizeBrandLogoUrl(raw: string | undefined | null): string {
@@ -135,9 +304,77 @@ export function sanitizeBrandLogoUrl(raw: string | undefined | null): string {
   throw new Error('Logo must be a valid https:// URL or uploaded PNG/JPG/WebP/SVG image.');
 }
 
+export function parseActiveAdTakeover(raw: unknown): ActiveAdTakeover | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const obj = raw as Partial<ActiveAdTakeover>;
+  if (
+    typeof obj.id !== 'string' ||
+    typeof obj.publicUrl !== 'string' ||
+    !obj.publicUrl ||
+    (obj.mediaType !== 'video' && obj.mediaType !== 'animation' && obj.mediaType !== 'image')
+  ) {
+    return null;
+  }
+  return {
+    id: obj.id,
+    title: typeof obj.title === 'string' && obj.title ? obj.title : 'Advertisement',
+    mediaType: obj.mediaType,
+    mimeType: typeof obj.mimeType === 'string' ? obj.mimeType : '',
+    publicUrl: obj.publicUrl,
+    startedAt: typeof obj.startedAt === 'string' ? obj.startedAt : '',
+    triggeredByMatchId:
+      typeof obj.triggeredByMatchId === 'string' ? obj.triggeredByMatchId : null,
+  };
+}
+
+export function parseFinalistsReveal(raw: unknown): FinalistsRevealState | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const obj = raw as Partial<FinalistsRevealState>;
+  if (typeof obj.matchId !== 'string' || !obj.matchId || typeof obj.teamAId !== 'string' || typeof obj.teamBId !== 'string') {
+    return null;
+  }
+  return {
+    matchId: obj.matchId,
+    matchNumber: typeof obj.matchNumber === 'number' ? obj.matchNumber : 0,
+    teamAId: obj.teamAId,
+    teamBId: obj.teamBId,
+    teamAName: typeof obj.teamAName === 'string' && obj.teamAName ? obj.teamAName : 'Finalist 1',
+    teamAShortCode: typeof obj.teamAShortCode === 'string' ? obj.teamAShortCode : 'T1',
+    teamALogoUrl: typeof obj.teamALogoUrl === 'string' ? obj.teamALogoUrl : '',
+    teamAColor: typeof obj.teamAColor === 'string' && obj.teamAColor ? obj.teamAColor : '#fbbf24',
+    teamBName: typeof obj.teamBName === 'string' && obj.teamBName ? obj.teamBName : 'Finalist 2',
+    teamBShortCode: typeof obj.teamBShortCode === 'string' ? obj.teamBShortCode : 'T2',
+    teamBLogoUrl: typeof obj.teamBLogoUrl === 'string' ? obj.teamBLogoUrl : '',
+    teamBColor: typeof obj.teamBColor === 'string' && obj.teamBColor ? obj.teamBColor : '#38bdf8',
+    announcedAt: typeof obj.announcedAt === 'string' ? obj.announcedAt : '',
+  };
+}
+
+export function parseChampionCelebration(raw: unknown): ChampionCelebrationState | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const obj = raw as Partial<ChampionCelebrationState>;
+  if (typeof obj.teamId !== 'string' || !obj.teamId || typeof obj.teamName !== 'string' || !obj.teamName) {
+    return null;
+  }
+  return {
+    matchId: typeof obj.matchId === 'string' ? obj.matchId : '',
+    teamId: obj.teamId,
+    teamName: obj.teamName,
+    teamShortCode: typeof obj.teamShortCode === 'string' ? obj.teamShortCode : 'CHAMP',
+    teamLogoUrl: typeof obj.teamLogoUrl === 'string' ? obj.teamLogoUrl : '',
+    teamColor: typeof obj.teamColor === 'string' && obj.teamColor ? obj.teamColor : '#fbbf24',
+    resultSummary: typeof obj.resultSummary === 'string' ? obj.resultSummary : 'Tournament Champions!',
+    playerOfMatchName:
+      typeof obj.playerOfMatchName === 'string' && obj.playerOfMatchName.trim()
+        ? obj.playerOfMatchName
+        : null,
+    celebratedAt: typeof obj.celebratedAt === 'string' ? obj.celebratedAt : '',
+  };
+}
+
 export function parseTournamentLedConfig(
   rulesJson: Record<string, unknown> | null | undefined
-): Required<LedDisplayConfig> {
+): Required<Omit<LedDisplayConfig, 'layout' | 'fromMatchStart'>> {
   const raw = rulesJson?.ledDisplay as Partial<LedDisplayConfig> | undefined;
   const rootLogo = typeof rulesJson?.brandLogoUrl === 'string' ? rulesJson.brandLogoUrl : '';
   const parsedVol =
@@ -152,25 +389,114 @@ export function parseTournamentLedConfig(
     brandLogoUrl: typeof raw?.brandLogoUrl === 'string' && raw.brandLogoUrl ? raw.brandLogoUrl : rootLogo,
     activeCastMatchId: typeof raw?.activeCastMatchId === 'string' ? raw.activeCastMatchId : '',
     activeCastUpdatedAt: typeof raw?.activeCastUpdatedAt === 'string' ? raw.activeCastUpdatedAt : '',
+    activeAd: parseActiveAdTakeover(raw?.activeAd),
+    activeAdUpdatedAt: typeof raw?.activeAdUpdatedAt === 'string' ? raw.activeAdUpdatedAt : '',
+    statusCast: raw?.statusCast === true,
+    statusCastUpdatedAt: typeof raw?.statusCastUpdatedAt === 'string' ? raw.statusCastUpdatedAt : '',
+    finalistsReveal: parseFinalistsReveal(raw?.finalistsReveal),
+    finalistsRevealUpdatedAt:
+      typeof raw?.finalistsRevealUpdatedAt === 'string' ? raw.finalistsRevealUpdatedAt : '',
+    championCelebration: parseChampionCelebration(raw?.championCelebration),
+    championCelebrationUpdatedAt:
+      typeof raw?.championCelebrationUpdatedAt === 'string'
+        ? raw.championCelebrationUpdatedAt
+        : '',
   };
 }
+
+const senderPendingCount = new Map<string, number>();
 
 export async function broadcastLedConfig(
   channelTargetId: string,
   config: Partial<LedDisplayConfig>
 ): Promise<void> {
+  // 1. Instant same-tab & same-browser cross-tab delivery (0ms, immune to WebSocket delays)
+  notifyLocalLedConfigListeners(channelTargetId, config);
+
+  if (typeof window !== 'undefined' && 'BroadcastChannel' in window) {
+    try {
+      const bc = new BroadcastChannel(`ssc-led-config-${channelTargetId}`);
+      bc.postMessage(config);
+      bc.close();
+    } catch {
+      // ignore BroadcastChannel failures
+    }
+  }
+
+  if (typeof window !== 'undefined') {
+    try {
+      window.localStorage.setItem(
+        `ssc_led_cfg_${channelTargetId}`,
+        JSON.stringify({ nonce: `${Date.now()}-${Math.random()}`, payload: config })
+      );
+    } catch {
+      // ignore quota/private mode errors
+    }
+  }
+
+  // 2. Cross-device Supabase Realtime broadcast (never tears down active receiver channels)
   const client = getSupabaseClient();
   if (!client) return;
+
+  const existingEntry = activeLedConfigChannels.get(channelTargetId);
+  if (existingEntry) {
+    if (!existingEntry.isSubscribed) {
+      await new Promise<void>((resolve) => {
+        const timer = window.setTimeout(resolve, 2600);
+        existingEntry.readyWaiters.push(() => {
+          window.clearTimeout(timer);
+          resolve();
+        });
+      });
+    }
+    try {
+      await existingEntry.channel.send({
+        type: 'broadcast',
+        event: 'led_config',
+        payload: config,
+      });
+    } catch {
+      // ignore send errors
+    }
+    return;
+  }
+
+  const prevCount = senderPendingCount.get(channelTargetId) ?? 0;
+  senderPendingCount.set(channelTargetId, prevCount + 1);
+
   const channel = client.channel(`led-config-${channelTargetId}`);
   await new Promise<void>((resolve) => {
     let settled = false;
     const finish = () => {
       if (settled) return;
       settled = true;
-      void client.removeChannel(channel);
+      const nextCount = Math.max(0, (senderPendingCount.get(channelTargetId) ?? 1) - 1);
+      if (nextCount === 0) {
+        senderPendingCount.delete(channelTargetId);
+        // Only remove if no active receiver subscribed while we were sending
+        if (!activeLedConfigChannels.has(channelTargetId)) {
+          void client.removeChannel(channel);
+        }
+      } else {
+        senderPendingCount.set(channelTargetId, nextCount);
+      }
       resolve();
     };
-    const timeout = window.setTimeout(finish, 900);
+    const timeout = window.setTimeout(finish, 2800);
+    const channelState = (channel as unknown as { state?: string }).state;
+    if (channelState === 'joined') {
+      void channel
+        .send({
+          type: 'broadcast',
+          event: 'led_config',
+          payload: config,
+        })
+        .finally(() => {
+          window.clearTimeout(timeout);
+          window.setTimeout(finish, 120);
+        });
+      return;
+    }
     channel.subscribe((status) => {
       if (status === 'SUBSCRIBED') {
         void channel
@@ -183,6 +509,9 @@ export async function broadcastLedConfig(
             window.clearTimeout(timeout);
             window.setTimeout(finish, 120);
           });
+      } else if (status === 'CHANNEL_ERROR' || status === 'TIMED_OUT' || status === 'CLOSED') {
+        window.clearTimeout(timeout);
+        finish();
       }
     });
   });
@@ -192,10 +521,26 @@ export async function persistTournamentLedConfig(
   tournamentId: string,
   rulesJson: Record<string, unknown> | null | undefined,
   config: Partial<LedDisplayConfig>
-): Promise<void> {
+): Promise<Record<string, unknown> | null> {
   const client = getSupabaseClient();
-  if (!client) return;
-  const existing = (rulesJson?.ledDisplay as Partial<LedDisplayConfig> | undefined) ?? {};
+  if (!client) return null;
+
+  // Read freshest rules_json from DB so concurrent updates (e.g. knockout or brand logo) are never clobbered
+  let baseRules: Record<string, unknown> = rulesJson ?? {};
+  try {
+    const { data } = await client
+      .from('tournaments')
+      .select('rules_json')
+      .eq('id', tournamentId)
+      .single();
+    if (data?.rules_json && typeof data.rules_json === 'object') {
+      baseRules = data.rules_json as Record<string, unknown>;
+    }
+  } catch {
+    // fallback to provided rulesJson
+  }
+
+  const existing = (baseRules.ledDisplay as Partial<LedDisplayConfig> | undefined) ?? {};
   const cleaned: Partial<LedDisplayConfig> = { ...existing };
   if (config.screenType !== undefined) cleaned.screenType = config.screenType;
   if (config.scale !== undefined) cleaned.scale = config.scale;
@@ -208,11 +553,297 @@ export async function persistTournamentLedConfig(
     cleaned.activeCastMatchId = config.activeCastMatchId;
     cleaned.activeCastUpdatedAt = config.activeCastUpdatedAt ?? new Date().toISOString();
   }
+  if (config.activeAd !== undefined) {
+    cleaned.activeAd = config.activeAd;
+    cleaned.activeAdUpdatedAt = config.activeAdUpdatedAt ?? new Date().toISOString();
+  }
+  if (config.statusCast !== undefined) {
+    cleaned.statusCast = config.statusCast;
+    cleaned.statusCastUpdatedAt = config.statusCastUpdatedAt ?? new Date().toISOString();
+  }
+  if (config.finalistsReveal !== undefined) {
+    cleaned.finalistsReveal = config.finalistsReveal;
+    cleaned.finalistsRevealUpdatedAt =
+      config.finalistsRevealUpdatedAt ?? new Date().toISOString();
+  }
+  if (config.championCelebration !== undefined) {
+    cleaned.championCelebration = config.championCelebration;
+    cleaned.championCelebrationUpdatedAt =
+      config.championCelebrationUpdatedAt ?? new Date().toISOString();
+  }
   const nextRules: Record<string, unknown> = {
-    ...(rulesJson ?? {}),
+    ...baseRules,
     ledDisplay: cleaned,
   };
-  await client.from('tournaments').update({ rules_json: nextRules }).eq('id', tournamentId);
+  const { error } = await client
+    .from('tournaments')
+    .update({ rules_json: nextRules })
+    .eq('id', tournamentId);
+  if (error) {
+    throw error;
+  }
+  return nextRules;
+}
+
+async function resolveFallbackMatchIdForTournament(tournamentId: string): Promise<string | null> {
+  const client = getSupabaseClient();
+  if (!client) return null;
+  const { data } = await client
+    .from('matches')
+    .select('id')
+    .eq('tournament_id', tournamentId)
+    .order('updated_at', { ascending: false })
+    .limit(1)
+    .maybeSingle();
+  return (data as { id?: string } | null)?.id ?? null;
+}
+
+export async function triggerStatusCast(params: {
+  tournamentId: string;
+  matchId?: string | null;
+  rulesJson?: Record<string, unknown> | null;
+}): Promise<{ nextRules: Record<string, unknown> | null; updatedAt: string }> {
+  const updatedAt = new Date().toISOString();
+  const payload: Partial<LedDisplayConfig> = {
+    statusCast: true,
+    statusCastUpdatedAt: updatedAt,
+  };
+  await broadcastLedConfig(params.tournamentId, payload);
+  if (params.matchId) {
+    void broadcastLedConfig(params.matchId, payload);
+  }
+  const client = getSupabaseClient();
+  if (!client) return { nextRules: null, updatedAt };
+  const targetMatchId =
+    params.matchId ?? (await resolveFallbackMatchIdForTournament(params.tournamentId));
+  const [nextRules] = await Promise.all([
+    persistTournamentLedConfig(params.tournamentId, params.rulesJson, payload).catch(() => null),
+    targetMatchId
+      ? client.from('match_events').insert({
+          tournament_id: params.tournamentId,
+          match_id: targetMatchId,
+          event_type: 'overlay_layout_change',
+          title: 'Tournament Status Cast',
+          subtitle: 'Live on Big Screen',
+          payload: { statusCast: true, updatedAt },
+        })
+      : Promise.resolve(null),
+  ]);
+  return { nextRules, updatedAt };
+}
+
+export async function cancelStatusCast(params: {
+  tournamentId: string;
+  matchId?: string | null;
+  rulesJson?: Record<string, unknown> | null;
+}): Promise<{ nextRules: Record<string, unknown> | null; updatedAt: string }> {
+  const updatedAt = new Date().toISOString();
+  const payload: Partial<LedDisplayConfig> = {
+    statusCast: false,
+    statusCastUpdatedAt: updatedAt,
+  };
+  await broadcastLedConfig(params.tournamentId, payload);
+  if (params.matchId) {
+    void broadcastLedConfig(params.matchId, payload);
+  }
+  const client = getSupabaseClient();
+  if (!client) return { nextRules: null, updatedAt };
+  const targetMatchId =
+    params.matchId ?? (await resolveFallbackMatchIdForTournament(params.tournamentId));
+  const [nextRules] = await Promise.all([
+    persistTournamentLedConfig(params.tournamentId, params.rulesJson, payload).catch(() => null),
+    targetMatchId
+      ? client.from('match_events').insert({
+          tournament_id: params.tournamentId,
+          match_id: targetMatchId,
+          event_type: 'overlay_layout_change',
+          title: 'Tournament Status Closed',
+          subtitle: '',
+          payload: { statusCast: false, updatedAt },
+        })
+      : Promise.resolve(null),
+  ]);
+  return { nextRules, updatedAt };
+}
+
+export async function broadcastFinalistsReveal(params: {
+  tournamentId: string;
+  finalists: FinalistsRevealState;
+  rulesJson?: Record<string, unknown> | null;
+}): Promise<{ nextRules: Record<string, unknown> | null; updatedAt: string }> {
+  const updatedAt = params.finalists.announcedAt || new Date().toISOString();
+  const payload: Partial<LedDisplayConfig> = {
+    finalistsReveal: params.finalists,
+    finalistsRevealUpdatedAt: updatedAt,
+  };
+  await broadcastLedConfig(params.tournamentId, payload);
+  void broadcastLedConfig(params.finalists.matchId, payload);
+  const client = getSupabaseClient();
+  if (!client) return { nextRules: null, updatedAt };
+  const [nextRules] = await Promise.all([
+    persistTournamentLedConfig(params.tournamentId, params.rulesJson, payload).catch(() => null),
+    client.from('match_events').insert({
+      tournament_id: params.tournamentId,
+      match_id: params.finalists.matchId,
+      event_type: 'overlay_layout_change',
+      title: 'Grand Finalists Confirmed',
+      subtitle: `${params.finalists.teamAName} vs ${params.finalists.teamBName}`,
+      payload: { finalistsReveal: params.finalists, updatedAt },
+    }),
+  ]);
+  return { nextRules, updatedAt };
+}
+
+export async function dismissFinalistsReveal(params: {
+  tournamentId: string;
+  matchId?: string | null;
+  rulesJson?: Record<string, unknown> | null;
+}): Promise<{ nextRules: Record<string, unknown> | null; updatedAt: string }> {
+  const updatedAt = new Date().toISOString();
+  const payload: Partial<LedDisplayConfig> = {
+    finalistsReveal: null,
+    finalistsRevealUpdatedAt: updatedAt,
+  };
+  await broadcastLedConfig(params.tournamentId, payload);
+  if (params.matchId) void broadcastLedConfig(params.matchId, payload);
+  const client = getSupabaseClient();
+  if (!client) return { nextRules: null, updatedAt };
+  const targetMatchId =
+    params.matchId ?? (await resolveFallbackMatchIdForTournament(params.tournamentId));
+  const [nextRules] = await Promise.all([
+    persistTournamentLedConfig(params.tournamentId, params.rulesJson, payload).catch(() => null),
+    targetMatchId
+      ? client.from('match_events').insert({
+          tournament_id: params.tournamentId,
+          match_id: targetMatchId,
+          event_type: 'overlay_layout_change',
+          title: 'Finalists Banner Dismissed',
+          subtitle: '',
+          payload: { finalistsReveal: null, updatedAt },
+        })
+      : Promise.resolve(null),
+  ]);
+  return { nextRules, updatedAt };
+}
+
+export async function broadcastChampionCelebration(params: {
+  tournamentId: string;
+  celebration: ChampionCelebrationState;
+  rulesJson?: Record<string, unknown> | null;
+}): Promise<{ nextRules: Record<string, unknown> | null; updatedAt: string }> {
+  const updatedAt = params.celebration.celebratedAt || new Date().toISOString();
+  const payload: Partial<LedDisplayConfig> = {
+    championCelebration: params.celebration,
+    championCelebrationUpdatedAt: updatedAt,
+  };
+  await broadcastLedConfig(params.tournamentId, payload);
+  if (params.celebration.matchId) {
+    void broadcastLedConfig(params.celebration.matchId, payload);
+  }
+  const client = getSupabaseClient();
+  if (!client) return { nextRules: null, updatedAt };
+  const targetMatchId =
+    params.celebration.matchId || (await resolveFallbackMatchIdForTournament(params.tournamentId));
+  const [nextRules] = await Promise.all([
+    persistTournamentLedConfig(params.tournamentId, params.rulesJson, payload).catch(() => null),
+    targetMatchId
+      ? client.from('match_events').insert({
+          tournament_id: params.tournamentId,
+          match_id: targetMatchId,
+          event_type: 'overlay_layout_change',
+          title: `${params.celebration.teamName} — Champions!`,
+          subtitle: params.celebration.resultSummary,
+          payload: { championCelebration: params.celebration, updatedAt },
+        })
+      : Promise.resolve(null),
+  ]);
+  return { nextRules, updatedAt };
+}
+
+export async function dismissChampionCelebration(params: {
+  tournamentId: string;
+  matchId?: string | null;
+  rulesJson?: Record<string, unknown> | null;
+}): Promise<{ nextRules: Record<string, unknown> | null; updatedAt: string }> {
+  const updatedAt = new Date().toISOString();
+  const payload: Partial<LedDisplayConfig> = {
+    championCelebration: null,
+    championCelebrationUpdatedAt: updatedAt,
+  };
+  await broadcastLedConfig(params.tournamentId, payload);
+  if (params.matchId) void broadcastLedConfig(params.matchId, payload);
+  const client = getSupabaseClient();
+  if (!client) return { nextRules: null, updatedAt };
+  const targetMatchId =
+    params.matchId ?? (await resolveFallbackMatchIdForTournament(params.tournamentId));
+  const [nextRules] = await Promise.all([
+    persistTournamentLedConfig(params.tournamentId, params.rulesJson, payload).catch(() => null),
+    targetMatchId
+      ? client.from('match_events').insert({
+          tournament_id: params.tournamentId,
+          match_id: targetMatchId,
+          event_type: 'overlay_layout_change',
+          title: 'Champion Celebration Dismissed',
+          subtitle: '',
+          payload: { championCelebration: null, updatedAt },
+        })
+      : Promise.resolve(null),
+  ]);
+  return { nextRules, updatedAt };
+}
+
+export async function pinMatchToTournamentCast(params: {
+  tournamentId: string;
+  matchId: string;
+  rulesJson?: Record<string, unknown> | null;
+  config: Partial<LedDisplayConfig>;
+}): Promise<{ nextRules: Record<string, unknown> | null; pinnedAt: string }> {
+  const client = getSupabaseClient();
+  const pinnedAt = params.config.activeCastUpdatedAt ?? new Date().toISOString();
+  const fullCfg: Partial<LedDisplayConfig> = {
+    ...params.config,
+    activeCastMatchId: params.matchId,
+    activeCastUpdatedAt: pinnedAt,
+  };
+
+  // Broadcast immediately across tabs & Supabase Realtime
+  void broadcastLedConfig(params.matchId, fullCfg);
+  void broadcastLedConfig(params.tournamentId, fullCfg);
+
+  if (!client) {
+    return { nextRules: null, pinnedAt };
+  }
+
+  // Persist cast pin to match_events (allowed for BOTH Admins & Authorized Scorers, AND in supabase_realtime!)
+  const eventPromise = client.from('match_events').insert({
+    tournament_id: params.tournamentId,
+    match_id: params.matchId,
+    event_type: 'overlay_layout_change',
+    title: 'Cast to Big Screen',
+    subtitle: params.config.layout ?? '',
+    payload: {
+      castPin: true,
+      layout: params.config.layout,
+      screenType: params.config.screenType,
+      scale: params.config.scale,
+      soundEnabled: params.config.soundEnabled,
+      soundVolume: params.config.soundVolume,
+      fromMatchStart: Boolean(params.config.fromMatchStart),
+      pinnedAt,
+    },
+  });
+
+  const tournamentPromise = persistTournamentLedConfig(
+    params.tournamentId,
+    params.rulesJson,
+    fullCfg
+  ).catch(() => null);
+
+  const [{ error: eventErr }, nextRules] = await Promise.all([eventPromise, tournamentPromise]);
+  if (eventErr && !nextRules) {
+    throw eventErr;
+  }
+  return { nextRules, pinnedAt };
 }
 
 export async function persistTournamentBrandLogo(
@@ -255,12 +886,12 @@ export function buildLedScreenUrl(
 
 export function buildTournamentCastUrl(
   tournamentId: string,
-  screenType: LedScreenType = 'p4',
-  scale: LedDisplayScale = 'normal'
+  _screenType?: LedScreenType,
+  _scale?: LedDisplayScale
 ): string {
   const base = import.meta.env.BASE_URL || '/';
   const normalizedBase = base.endsWith('/') ? base : `${base}/`;
-  const params = new URLSearchParams({ cast: tournamentId, screen: screenType, size: scale });
+  const params = new URLSearchParams({ cast: tournamentId });
   if (typeof window === 'undefined') {
     return `${normalizedBase}?${params.toString()}`;
   }
@@ -270,27 +901,219 @@ export function buildTournamentCastUrl(
 export interface CastResolutionResult {
   tournament: Tournament;
   activeMatchId: string | null;
-  savedConfig: Required<LedDisplayConfig>;
+  savedConfig: Required<Omit<LedDisplayConfig, 'layout' | 'fromMatchStart'>>;
 }
 
 export async function resolveTournamentCastMatchId(
   tournamentId: string
 ): Promise<CastResolutionResult> {
   const client = requireClient();
-  const [{ data: tData, error: tErr }, { data: mData, error: mErr }] = await Promise.all([
-    client.from('tournaments').select('*').eq('id', tournamentId).single(),
-    client
-      .from('matches')
-      .select('*')
-      .eq('tournament_id', tournamentId)
-      .order('match_number', { ascending: true }),
-  ]);
+  const [{ data: tData, error: tErr }, { data: mData, error: mErr }, { data: evtData }] =
+    await Promise.all([
+      client.from('tournaments').select('*').eq('id', tournamentId).single(),
+      client
+        .from('matches')
+        .select('*')
+        .eq('tournament_id', tournamentId)
+        .order('match_number', { ascending: true }),
+      client
+        .from('match_events')
+        .select('match_id, created_at, payload')
+        .eq('tournament_id', tournamentId)
+        .eq('event_type', 'overlay_layout_change')
+        .order('created_at', { ascending: false })
+        .limit(25),
+    ]);
   if (tErr) throw tErr;
   if (mErr) throw mErr;
 
   const tournament = tData as Tournament;
   const matches = (mData ?? []) as Match[];
-  const savedConfig = parseTournamentLedConfig(tournament.rules_json);
+  const baseSavedConfig = parseTournamentLedConfig(tournament.rules_json);
+
+  // Check newest castPin event and newest adTakeover event in match_events (works for both Scorer and Admin)
+  let latestCastEvent: {
+    matchId: string;
+    pinnedAtMs: number;
+    pinnedAtIso: string;
+    payload: Record<string, unknown>;
+  } | null = null;
+  let latestAdEvent: {
+    ad: ActiveAdTakeover | null;
+    updatedAtMs: number;
+    updatedAtIso: string;
+  } | null = null;
+
+  let latestStatusEvent: {
+    active: boolean;
+    updatedAtMs: number;
+    updatedAtIso: string;
+  } | null = null;
+  let latestFinalistsEvent: {
+    finalists: FinalistsRevealState | null;
+    updatedAtMs: number;
+    updatedAtIso: string;
+  } | null = null;
+  let latestChampionEvent: {
+    celebration: ChampionCelebrationState | null;
+    updatedAtMs: number;
+    updatedAtIso: string;
+  } | null = null;
+
+  for (const row of (evtData ?? []) as Array<{
+    match_id: string;
+    created_at: string;
+    payload: Record<string, unknown> | null;
+  }>) {
+    if (!latestCastEvent && row.payload?.castPin === true) {
+      const iso =
+        typeof row.payload.pinnedAt === 'string' ? row.payload.pinnedAt : row.created_at;
+      const ms = new Date(iso).getTime();
+      if (!Number.isNaN(ms)) {
+        latestCastEvent = {
+          matchId: row.match_id,
+          pinnedAtMs: ms,
+          pinnedAtIso: iso,
+          payload: row.payload,
+        };
+      }
+    }
+    if (!latestAdEvent && typeof row.payload?.adTakeover === 'boolean') {
+      const iso =
+        typeof row.payload.updatedAt === 'string' ? row.payload.updatedAt : row.created_at;
+      const ms = new Date(iso).getTime();
+      if (!Number.isNaN(ms)) {
+        latestAdEvent = {
+          ad: row.payload.adTakeover ? parseActiveAdTakeover(row.payload.activeAd) : null,
+          updatedAtMs: ms,
+          updatedAtIso: iso,
+        };
+      }
+    }
+    if (!latestStatusEvent && typeof row.payload?.statusCast === 'boolean') {
+      const iso =
+        typeof row.payload.updatedAt === 'string' ? row.payload.updatedAt : row.created_at;
+      const ms = new Date(iso).getTime();
+      if (!Number.isNaN(ms)) {
+        latestStatusEvent = {
+          active: row.payload.statusCast,
+          updatedAtMs: ms,
+          updatedAtIso: iso,
+        };
+      }
+    }
+    if (!latestFinalistsEvent && row.payload && 'finalistsReveal' in row.payload) {
+      const iso =
+        typeof row.payload.updatedAt === 'string' ? row.payload.updatedAt : row.created_at;
+      const ms = new Date(iso).getTime();
+      if (!Number.isNaN(ms)) {
+        latestFinalistsEvent = {
+          finalists: parseFinalistsReveal(row.payload.finalistsReveal),
+          updatedAtMs: ms,
+          updatedAtIso: iso,
+        };
+      }
+    }
+    if (!latestChampionEvent && row.payload && 'championCelebration' in row.payload) {
+      const iso =
+        typeof row.payload.updatedAt === 'string' ? row.payload.updatedAt : row.created_at;
+      const ms = new Date(iso).getTime();
+      if (!Number.isNaN(ms)) {
+        latestChampionEvent = {
+          celebration: parseChampionCelebration(row.payload.championCelebration),
+          updatedAtMs: ms,
+          updatedAtIso: iso,
+        };
+      }
+    }
+    if (
+      latestCastEvent &&
+      latestAdEvent &&
+      latestStatusEvent &&
+      latestFinalistsEvent &&
+      latestChampionEvent
+    ) {
+      break;
+    }
+  }
+
+  const rulesPinMs = baseSavedConfig.activeCastUpdatedAt
+    ? new Date(baseSavedConfig.activeCastUpdatedAt).getTime()
+    : 0;
+
+  // Choose newest explicit pin across match_events and tournaments.rules_json
+  let effectivePinMatchId = baseSavedConfig.activeCastMatchId;
+  let effectivePinMs = Number.isNaN(rulesPinMs) ? 0 : rulesPinMs;
+  const savedConfig = { ...baseSavedConfig };
+
+  if (latestCastEvent && latestCastEvent.pinnedAtMs >= effectivePinMs) {
+    effectivePinMatchId = latestCastEvent.matchId;
+    effectivePinMs = latestCastEvent.pinnedAtMs;
+    savedConfig.activeCastMatchId = latestCastEvent.matchId;
+    savedConfig.activeCastUpdatedAt = latestCastEvent.pinnedAtIso;
+    if (
+      latestCastEvent.payload.screenType === 'p4' ||
+      latestCastEvent.payload.screenType === 'tv'
+    ) {
+      savedConfig.screenType = latestCastEvent.payload.screenType;
+    }
+    if (latestCastEvent.payload.scale === 'normal' || latestCastEvent.payload.scale === 'xl') {
+      savedConfig.scale = latestCastEvent.payload.scale;
+    }
+    if (typeof latestCastEvent.payload.soundEnabled === 'boolean') {
+      savedConfig.soundEnabled = latestCastEvent.payload.soundEnabled;
+    }
+    if (
+      typeof latestCastEvent.payload.soundVolume === 'number' &&
+      Number.isFinite(latestCastEvent.payload.soundVolume)
+    ) {
+      savedConfig.soundVolume = Math.max(
+        0,
+        Math.min(100, Math.round(latestCastEvent.payload.soundVolume))
+      );
+    }
+  }
+
+  const rulesAdMs = baseSavedConfig.activeAdUpdatedAt
+    ? new Date(baseSavedConfig.activeAdUpdatedAt).getTime()
+    : 0;
+  if (latestAdEvent && latestAdEvent.updatedAtMs >= (Number.isNaN(rulesAdMs) ? 0 : rulesAdMs)) {
+    savedConfig.activeAd = latestAdEvent.ad;
+    savedConfig.activeAdUpdatedAt = latestAdEvent.updatedAtIso;
+  }
+
+  const rulesStatusMs = baseSavedConfig.statusCastUpdatedAt
+    ? new Date(baseSavedConfig.statusCastUpdatedAt).getTime()
+    : 0;
+  if (
+    latestStatusEvent &&
+    latestStatusEvent.updatedAtMs >= (Number.isNaN(rulesStatusMs) ? 0 : rulesStatusMs)
+  ) {
+    savedConfig.statusCast = latestStatusEvent.active;
+    savedConfig.statusCastUpdatedAt = latestStatusEvent.updatedAtIso;
+  }
+
+  const rulesFinalistsMs = baseSavedConfig.finalistsRevealUpdatedAt
+    ? new Date(baseSavedConfig.finalistsRevealUpdatedAt).getTime()
+    : 0;
+  if (
+    latestFinalistsEvent &&
+    latestFinalistsEvent.updatedAtMs >= (Number.isNaN(rulesFinalistsMs) ? 0 : rulesFinalistsMs)
+  ) {
+    savedConfig.finalistsReveal = latestFinalistsEvent.finalists;
+    savedConfig.finalistsRevealUpdatedAt = latestFinalistsEvent.updatedAtIso;
+  }
+
+  const rulesChampMs = baseSavedConfig.championCelebrationUpdatedAt
+    ? new Date(baseSavedConfig.championCelebrationUpdatedAt).getTime()
+    : 0;
+  if (
+    latestChampionEvent &&
+    latestChampionEvent.updatedAtMs >= (Number.isNaN(rulesChampMs) ? 0 : rulesChampMs)
+  ) {
+    savedConfig.championCelebration = latestChampionEvent.celebration;
+    savedConfig.championCelebrationUpdatedAt = latestChampionEvent.updatedAtIso;
+  }
 
   const liveMatches = matches.filter(
     (m) => m.status === 'live' || m.status === 'innings_break'
@@ -304,26 +1127,48 @@ export async function resolveTournamentCastMatchId(
         )[0]
       : null;
 
-  const pinnedMatch = savedConfig.activeCastMatchId
-    ? matches.find((m) => m.id === savedConfig.activeCastMatchId) ?? null
+  const pinnedMatch = effectivePinMatchId
+    ? matches.find((m) => m.id === effectivePinMatchId) ?? null
     : null;
 
   let activeMatchId: string | null = null;
 
-  if (liveMatch) {
-    if (
-      pinnedMatch &&
-      pinnedMatch.id !== liveMatch.id &&
-      savedConfig.activeCastUpdatedAt &&
-      new Date(savedConfig.activeCastUpdatedAt).getTime() >
-        new Date(liveMatch.updated_at).getTime()
-    ) {
-      activeMatchId = pinnedMatch.id;
-    } else {
-      activeMatchId = liveMatch.id;
+  if (pinnedMatch) {
+    const isCompletedPin =
+      pinnedMatch.status === 'completed' || pinnedMatch.status === 'abandoned';
+    let liveActivityMs = liveMatch
+      ? Math.max(
+          liveMatch.started_at ? new Date(liveMatch.started_at).getTime() || 0 : 0,
+          liveMatch.updated_at ? new Date(liveMatch.updated_at).getTime() || 0 : 0
+        )
+      : 0;
+
+    if (liveMatch && liveMatch.id !== pinnedMatch.id && isCompletedPin) {
+      const { data: latestDel } = await client
+        .from('match_deliveries')
+        .select('created_at')
+        .eq('match_id', liveMatch.id)
+        .eq('is_undone', false)
+        .order('created_at', { ascending: false })
+        .limit(1)
+        .maybeSingle();
+      const delMs = latestDel?.created_at
+        ? new Date(latestDel.created_at as string).getTime() || 0
+        : 0;
+      liveActivityMs = Math.max(liveActivityMs, delMs);
     }
-  } else if (pinnedMatch) {
-    activeMatchId = pinnedMatch.id;
+
+    if (
+      liveMatch &&
+      liveMatch.id !== pinnedMatch.id &&
+      (liveActivityMs >= effectivePinMs - 5_000 || (isCompletedPin && effectivePinMs === 0))
+    ) {
+      activeMatchId = liveMatch.id;
+    } else {
+      activeMatchId = pinnedMatch.id;
+    }
+  } else if (liveMatch) {
+    activeMatchId = liveMatch.id;
   } else {
     const completed = matches
       .filter((m) => m.status === 'completed')
