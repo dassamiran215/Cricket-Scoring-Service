@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import {
+  Award,
   BarChart3,
   Cast,
   Check,
@@ -19,13 +20,17 @@ import {
   broadcastLedConfig,
   buildLedScreenUrl,
   buildTournamentCastUrl,
+  cancelAwardsCast,
+  cancelStatsCast,
   cancelStatusCast,
   dismissChampionCelebration,
   dismissFinalistsReveal,
   dismissMatchIntroBanner,
+  parseAwardsCast,
   parseChampionCelebration,
   parseFinalistsReveal,
   parseMatchIntroBanner,
+  parseStatsCastTab,
   parseTournamentLedConfig,
   persistTournamentLedConfig,
   pinMatchToTournamentCast,
@@ -33,11 +38,13 @@ import {
   triggerStatusCast,
   updateMatchLedLayout,
   type ActiveAdTakeover,
+  type AwardsCastState,
   type ChampionCelebrationState,
   type FinalistsRevealState,
   type LedDisplayScale,
   type LedScreenType,
   type MatchIntroBannerState,
+  type StatsCastTab,
 } from '../services/publicDisplayService';
 import type { Match, OverlayLayout, Team, Tournament } from '../types/database';
 import { PushAdModal } from './PushAdModal';
@@ -125,6 +132,7 @@ export function LedRemoteControl({
   const [showPushAdModal, setShowPushAdModal] = useState(false);
   const [cancellingAd, setCancellingAd] = useState(false);
   const [statusCast, setStatusCast] = useState<boolean>(saved.statusCast);
+  const [statsCastTab, setStatsCastTab] = useState<StatsCastTab | null>(saved.statsCastTab);
   const [finalistsReveal, setFinalistsReveal] = useState<FinalistsRevealState | null>(
     saved.finalistsReveal
   );
@@ -132,9 +140,12 @@ export function LedRemoteControl({
     useState<ChampionCelebrationState | null>(saved.championCelebration);
   const [matchIntroBanner, setMatchIntroBanner] =
     useState<MatchIntroBannerState | null>(saved.matchIntroBanner);
+  const [awardsCast, setAwardsCast] = useState<AwardsCastState | null>(saved.awardsCast);
   const [castingStatusBusy, setCastingStatusBusy] = useState(false);
+  const [cancellingStatsCast, setCancellingStatsCast] = useState(false);
   const [goingLiveBusy, setGoingLiveBusy] = useState(false);
   const [dismissingOverlay, setDismissingOverlay] = useState<'finalists' | 'champion' | null>(null);
+  const [dismissingAwards, setDismissingAwards] = useState(false);
 
   useEffect(() => {
     const nextSaved = parseTournamentLedConfig(tournament.rules_json);
@@ -150,9 +161,11 @@ export function LedRemoteControl({
     setCastingNow(nextSaved.activeCastMatchId === match.id);
     setActiveAd(nextSaved.activeAd);
     setStatusCast(nextSaved.statusCast);
+    setStatsCastTab(nextSaved.statsCastTab);
     setFinalistsReveal(nextSaved.finalistsReveal);
     setChampionCelebration(nextSaved.championCelebration);
     setMatchIntroBanner(nextSaved.matchIntroBanner);
+    setAwardsCast(nextSaved.awardsCast);
   }, [match.id, match.status, match.active_overlay_layout, tournament.rules_json]);
 
   useEffect(() => {
@@ -163,6 +176,9 @@ export function LedRemoteControl({
       if (typeof cfg.statusCast === 'boolean') {
         setStatusCast(cfg.statusCast);
       }
+      if ('statsCastTab' in cfg) {
+        setStatsCastTab(parseStatsCastTab(cfg.statsCastTab));
+      }
       if ('finalistsReveal' in cfg) {
         setFinalistsReveal(parseFinalistsReveal(cfg.finalistsReveal));
       }
@@ -171,6 +187,9 @@ export function LedRemoteControl({
       }
       if ('matchIntroBanner' in cfg) {
         setMatchIntroBanner(parseMatchIntroBanner(cfg.matchIntroBanner));
+      }
+      if ('awardsCast' in cfg) {
+        setAwardsCast(parseAwardsCast(cfg.awardsCast));
       }
     });
     return () => unsub();
@@ -260,10 +279,7 @@ export function LedRemoteControl({
     setBusyMode(mode);
     setLedLayout(mode);
     setCastingNow(true);
-    const clearingIntro = isIntroBannerShowing;
-    if (clearingIntro) {
-      setMatchIntroBanner(null);
-    }
+    setMatchIntroBanner(null);
     try {
       await updateMatchLedLayout(match.id, mode);
       const { nextRules } = await pinMatchToTournamentCast({
@@ -276,7 +292,7 @@ export function LedRemoteControl({
           soundEnabled,
           soundVolume,
           layout: mode,
-          ...(clearingIntro ? { matchIntroBanner: null } : {}),
+          matchIntroBanner: null,
         },
       });
       if (nextRules) {
@@ -298,6 +314,7 @@ export function LedRemoteControl({
     setStatusNotice(null);
     setBusyCast(true);
     setCastingNow(true);
+    setMatchIntroBanner(null);
     try {
       await updateMatchLedLayout(match.id, ledLayout);
       const { nextRules } = await pinMatchToTournamentCast({
@@ -310,6 +327,7 @@ export function LedRemoteControl({
           soundEnabled,
           soundVolume,
           layout: ledLayout,
+          matchIntroBanner: null,
         },
       });
       if (nextRules) {
@@ -612,6 +630,7 @@ export function LedRemoteControl({
                     rulesJson: tournament.rules_json,
                   });
                   setStatusCast(true);
+                  setStatsCastTab(null);
                   if (nextRules) onTournamentRulesUpdated?.(tournament.id, nextRules);
                 }
               } catch (err) {
@@ -639,6 +658,35 @@ export function LedRemoteControl({
                 ? 'Cancel Status'
                 : 'Cast Status'}
           </button>
+          {statsCastTab && (
+            <button
+              type="button"
+              disabled={cancellingStatsCast}
+              onClick={async () => {
+                setCancellingStatsCast(true);
+                setStatusError(null);
+                try {
+                  const { nextRules } = await cancelStatsCast({
+                    tournamentId: tournament.id,
+                    matchId: match.id,
+                    rulesJson: tournament.rules_json,
+                  });
+                  setStatsCastTab(null);
+                  if (nextRules) onTournamentRulesUpdated?.(tournament.id, nextRules);
+                } catch (err) {
+                  setStatusError(
+                    err instanceof Error ? err.message : 'Unable to stop Stats cast.'
+                  );
+                } finally {
+                  setCancellingStatsCast(false);
+                }
+              }}
+              className="inline-flex min-h-[34px] items-center gap-1.5 rounded-lg bg-emerald-500 px-3 text-xs font-extrabold text-slate-950 hover:bg-emerald-400 disabled:opacity-60 whitespace-nowrap"
+            >
+              <Square className="h-3 w-3 fill-current" />
+              {cancellingStatsCast ? 'Stopping...' : `Stop Stats (${statsCastTab.toUpperCase()})`}
+            </button>
+          )}
 
           {finalistsReveal && (
             <button
@@ -687,6 +735,31 @@ export function LedRemoteControl({
             >
               <Trophy className="h-3.5 w-3.5" />
               {dismissingOverlay === 'champion' ? 'Stopping...' : 'End Celebration'}
+            </button>
+          )}
+
+          {awardsCast && (
+            <button
+              type="button"
+              disabled={dismissingAwards}
+              onClick={async () => {
+                setDismissingAwards(true);
+                try {
+                  const { nextRules } = await cancelAwardsCast({
+                    tournamentId: tournament.id,
+                    matchId: match.id,
+                    rulesJson: tournament.rules_json,
+                  });
+                  setAwardsCast(null);
+                  if (nextRules) onTournamentRulesUpdated?.(tournament.id, nextRules);
+                } finally {
+                  setDismissingAwards(false);
+                }
+              }}
+              className="inline-flex min-h-[34px] items-center gap-1.5 rounded-lg bg-amber-400 px-3 text-xs font-extrabold text-slate-950 transition hover:bg-amber-300 disabled:opacity-60 whitespace-nowrap"
+            >
+              <Award className="h-3.5 w-3.5" />
+              {dismissingAwards ? 'Hiding...' : 'Hide Awards'}
             </button>
           )}
 

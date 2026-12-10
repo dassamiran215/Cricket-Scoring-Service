@@ -1,21 +1,45 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
-import { Award, BarChart3, Cast, Megaphone, Square, Trophy, Tv } from 'lucide-react';
+import {
+  Award,
+  BarChart3,
+  Cast,
+  Eye,
+  EyeOff,
+  Flame,
+  Megaphone,
+  Monitor,
+  Sparkles,
+  Square,
+  Trophy,
+  Tv,
+} from 'lucide-react';
 import { isKnockoutTournament } from '../engine/knockoutEngine';
 import {
   buildTournamentCastUrl,
+  cancelAwardsCast,
+  cancelStatsCast,
   cancelStatusCast,
   loadTournamentStats,
+  parseAwardsCast,
+  parseStatsCastTab,
   resolveTournamentCastMatchId,
   subscribeLedConfig,
+  triggerAwardsCast,
+  triggerStatsCast,
   triggerStatusCast,
   type ActiveAdTakeover,
+  type AwardsCastKind,
+  type AwardShowcaseEntry,
+  type AwardsCastState,
   type LedDisplayScale,
   type LedScreenType,
+  type StatsCastTab,
   type TournamentStatsBundle,
 } from '../services/publicDisplayService';
 import type { Tournament } from '../types/database';
 import { BatBallLoader } from './BatBallLoader';
 import { KnockoutBracketView } from './KnockoutBracketView';
+import { CastDisplayView } from './LedDisplayView';
 import { TeamCrest } from './TeamCrest';
 
 interface TournamentStatsViewProps {
@@ -46,13 +70,18 @@ export function TournamentStatsView({
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
-  const [tab, setTab] = useState<'points' | 'batting' | 'bowling' | 'potm'>('points');
+  const [tab, setTab] = useState<StatsCastTab>('points');
   const [batSort, setBatSort] = useState<BatSortKey>('runs');
   const [bowlSort, setBowlSort] = useState<BowlSortKey>('wickets');
   const [statusCast, setStatusCast] = useState(false);
+  const [statsCastTab, setStatsCastTab] = useState<StatsCastTab | null>(null);
   const [statusScreenType, setStatusScreenType] = useState<LedScreenType>('p4');
   const [statusScale, setStatusScale] = useState<LedDisplayScale>('normal');
   const [castingStatusBusy, setCastingStatusBusy] = useState(false);
+  const [castingStatsBusy, setCastingStatsBusy] = useState(false);
+  const [awardsCast, setAwardsCast] = useState<AwardsCastState | null>(null);
+  const [castingAwardsBusy, setCastingAwardsBusy] = useState(false);
+  const [showInlineCast, setShowInlineCast] = useState(false);
 
   const activeTournamentId = selectedTournamentId || tournaments[0]?.id || null;
 
@@ -80,6 +109,8 @@ export function TournamentStatsView({
   useEffect(() => {
     if (!activeTournamentId) {
       setStatusCast(false);
+      setStatsCastTab(null);
+      setAwardsCast(null);
       return;
     }
     let cancelled = false;
@@ -87,6 +118,8 @@ export function TournamentStatsView({
       .then((res) => {
         if (cancelled) return;
         setStatusCast(res.savedConfig.statusCast);
+        setStatsCastTab(res.savedConfig.statsCastTab);
+        setAwardsCast(res.savedConfig.awardsCast);
         setStatusScreenType(res.savedConfig.screenType);
         setStatusScale(res.savedConfig.scale);
       })
@@ -95,6 +128,12 @@ export function TournamentStatsView({
     const unsub = subscribeLedConfig(activeTournamentId, (cfg) => {
       if (typeof cfg.statusCast === 'boolean') {
         setStatusCast(cfg.statusCast);
+      }
+      if ('statsCastTab' in cfg) {
+        setStatsCastTab(parseStatsCastTab(cfg.statsCastTab));
+      }
+      if ('awardsCast' in cfg) {
+        setAwardsCast(parseAwardsCast(cfg.awardsCast));
       }
       if (cfg.screenType === 'p4' || cfg.screenType === 'tv') {
         setStatusScreenType(cfg.screenType);
@@ -122,7 +161,7 @@ export function TournamentStatsView({
       case 'sr':
         return list.sort((a, b) => b.strikeRate - a.strikeRate || b.runs - a.runs);
       default:
-        return list.sort((a, b) => b.runs - a.runs || b.strikeRate - b.strikeRate);
+        return list.sort((a, b) => b.runs - a.runs || b.strikeRate - a.strikeRate);
     }
   }, [stats, batSort]);
 
@@ -157,34 +196,207 @@ export function TournamentStatsView({
 
   const activeTournamentObj = tournaments.find((t) => t.id === activeTournamentId) ?? stats?.tournament ?? null;
   const isKnockout = isKnockoutTournament(activeTournamentObj);
+  const activeTabShortLabel =
+    tab === 'points'
+      ? isKnockout
+        ? 'Bracket'
+        : 'Points Table'
+      : tab === 'batting'
+        ? 'Batting Leaders'
+        : tab === 'bowling'
+          ? 'Bowling Leaders'
+          : 'POTM';
+
+  const targetMatchIdForCast =
+    stats?.tournamentMatches.find((m) => m.status === 'live' || m.status === 'innings_break')?.id ||
+    stats?.tournamentMatches[0]?.id;
 
   const handleToggleStatusCast = async () => {
     if (!activeTournamentObj || castingStatusBusy) return;
-    const targetMatchId =
-      stats?.tournamentMatches.find((m) => m.status === 'live' || m.status === 'innings_break')?.id ||
-      stats?.tournamentMatches[0]?.id;
     setCastingStatusBusy(true);
     setError(null);
     try {
       if (statusCast) {
         await cancelStatusCast({
           tournamentId: activeTournamentObj.id,
-          matchId: targetMatchId,
+          matchId: targetMatchIdForCast,
           rulesJson: activeTournamentObj.rules_json,
         });
         setStatusCast(false);
       } else {
         await triggerStatusCast({
           tournamentId: activeTournamentObj.id,
-          matchId: targetMatchId,
+          matchId: targetMatchIdForCast,
           rulesJson: activeTournamentObj.rules_json,
         });
         setStatusCast(true);
+        setStatsCastTab(null);
       }
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Unable to update Status cast on LED screen.');
     } finally {
       setCastingStatusBusy(false);
+    }
+  };
+
+  const handleCastActiveTab = async () => {
+    if (!activeTournamentObj || castingStatsBusy) return;
+    setCastingStatsBusy(true);
+    setError(null);
+    try {
+      if (statsCastTab === tab) {
+        await cancelStatsCast({
+          tournamentId: activeTournamentObj.id,
+          matchId: targetMatchIdForCast,
+          rulesJson: activeTournamentObj.rules_json,
+        });
+        setStatsCastTab(null);
+      } else {
+        await triggerStatsCast({
+          tournamentId: activeTournamentObj.id,
+          tab,
+          matchId: targetMatchIdForCast,
+          rulesJson: activeTournamentObj.rules_json,
+        });
+        setStatsCastTab(tab);
+        setStatusCast(false);
+      }
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Unable to cast Stats tab to stadium screen.');
+    } finally {
+      setCastingStatsBusy(false);
+    }
+  };
+
+  const handleStopAnyStatsCast = async () => {
+    if (!activeTournamentObj || castingStatsBusy) return;
+    setCastingStatsBusy(true);
+    setError(null);
+    try {
+      await cancelStatsCast({
+        tournamentId: activeTournamentObj.id,
+        matchId: targetMatchIdForCast,
+        rulesJson: activeTournamentObj.rules_json,
+      });
+      setStatsCastTab(null);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Unable to stop Stats cast.');
+    } finally {
+      setCastingStatsBusy(false);
+    }
+  };
+
+  const toShowcaseFromMvp = (row: NonNullable<TournamentStatsBundle['manOfTheSeries']>): AwardShowcaseEntry => {
+    const parts: string[] = [];
+    if (row.runs > 0) parts.push(`${row.runs} Runs`);
+    if (row.wickets > 0) parts.push(`${row.wickets} Wkts`);
+    if (row.fieldingDismissals > 0) parts.push(`${row.fieldingDismissals} Catches`);
+    if (row.motmAwards > 0) parts.push(`${row.motmAwards} MOTM`);
+    return {
+      playerId: row.player.id,
+      playerName: row.player.full_name,
+      teamId: row.team.id,
+      teamName: row.team.name,
+      teamShortCode: row.team.short_code,
+      teamLogoUrl: row.team.logo_url || '',
+      teamColor: row.team.primary_color || '#f59e0b',
+      photoUrl: row.player.photo_url || '',
+      headlineStat: `${row.impactPoints} Impact Pts`,
+      subStat: parts.join(' · ') || row.team.name,
+      impactPoints: row.impactPoints,
+    };
+  };
+
+  const toShowcaseFromBat = (row: NonNullable<TournamentStatsBundle['orangeCap']>): AwardShowcaseEntry => ({
+    playerId: row.player.id,
+    playerName: row.player.full_name,
+    teamId: row.team.id,
+    teamName: row.team.name,
+    teamShortCode: row.team.short_code,
+    teamLogoUrl: row.team.logo_url || '',
+    teamColor: row.team.primary_color || '#f97316',
+    photoUrl: row.player.photo_url || '',
+    headlineStat: `${row.runs} Runs`,
+    subStat: `${row.innings} Inns · SR ${row.strikeRate.toFixed(1)} · HS ${row.highestScore}${row.highestNotOut ? '*' : ''}`,
+  });
+
+  const toShowcaseFromBowl = (row: NonNullable<TournamentStatsBundle['purpleCap']>): AwardShowcaseEntry => ({
+    playerId: row.player.id,
+    playerName: row.player.full_name,
+    teamId: row.team.id,
+    teamName: row.team.name,
+    teamShortCode: row.team.short_code,
+    teamLogoUrl: row.team.logo_url || '',
+    teamColor: row.team.primary_color || '#a855f7',
+    photoUrl: row.player.photo_url || '',
+    headlineStat: `${row.wickets} Wickets`,
+    subStat: `Best ${row.bestWickets}/${row.bestRuns} · Econ ${row.economy.toFixed(2)}`,
+  });
+
+  const handleToggleAwardsCast = async (params: {
+    kind: AwardsCastKind;
+    title: string;
+    subtitle: string;
+    primary: AwardShowcaseEntry;
+    entries?: AwardShowcaseEntry[];
+    matchId?: string;
+  }) => {
+    if (!activeTournamentObj || castingAwardsBusy) return;
+    setCastingAwardsBusy(true);
+    setError(null);
+    const isSameActive =
+      awardsCast &&
+      awardsCast.kind === params.kind &&
+      (params.kind !== 'motm' || awardsCast.matchId === params.matchId);
+    try {
+      if (isSameActive) {
+        await cancelAwardsCast({
+          tournamentId: activeTournamentObj.id,
+          matchId: targetMatchIdForCast,
+          rulesJson: activeTournamentObj.rules_json,
+        });
+        setAwardsCast(null);
+      } else {
+        const res = await triggerAwardsCast({
+          tournamentId: activeTournamentObj.id,
+          matchId: targetMatchIdForCast,
+          rulesJson: activeTournamentObj.rules_json,
+          awardsCast: {
+            kind: params.kind,
+            title: params.title,
+            subtitle: params.subtitle,
+            matchId: params.matchId,
+            primary: params.primary,
+            entries: params.entries,
+            castedAt: new Date().toISOString(),
+          },
+        });
+        setAwardsCast(res.awardsCast);
+        setStatusCast(false);
+        setStatsCastTab(null);
+      }
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Unable to cast award to Big Screen.');
+    } finally {
+      setCastingAwardsBusy(false);
+    }
+  };
+
+  const handleStopAwardsCast = async () => {
+    if (!activeTournamentObj || castingAwardsBusy) return;
+    setCastingAwardsBusy(true);
+    setError(null);
+    try {
+      await cancelAwardsCast({
+        tournamentId: activeTournamentObj.id,
+        matchId: targetMatchIdForCast,
+        rulesJson: activeTournamentObj.rules_json,
+      });
+      setAwardsCast(null);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Unable to hide award overlay.');
+    } finally {
+      setCastingAwardsBusy(false);
     }
   };
 
@@ -207,6 +419,40 @@ export function TournamentStatsView({
             <>
               <button
                 type="button"
+                disabled={castingStatsBusy}
+                onClick={() => void handleCastActiveTab()}
+                className={`inline-flex min-h-[42px] items-center gap-1.5 rounded-lg px-3.5 text-xs font-extrabold transition disabled:opacity-60 whitespace-nowrap ${
+                  statsCastTab === tab
+                    ? 'bg-emerald-500 text-slate-950 hover:bg-emerald-400'
+                    : 'bg-amber-400 text-slate-950 hover:bg-amber-300'
+                }`}
+              >
+                {statsCastTab === tab ? (
+                  <Square className="h-3 w-3 fill-current" />
+                ) : (
+                  <Cast className="h-3.5 w-3.5" />
+                )}
+                {castingStatsBusy
+                  ? 'Updating...'
+                  : statsCastTab === tab
+                    ? `Stop Casting (${activeTabShortLabel})`
+                    : statsCastTab
+                      ? `Switch Screen to ${activeTabShortLabel}`
+                      : `Cast ${activeTabShortLabel} to Screen`}
+              </button>
+              {statsCastTab && statsCastTab !== tab && (
+                <button
+                  type="button"
+                  disabled={castingStatsBusy}
+                  onClick={() => void handleStopAnyStatsCast()}
+                  className="inline-flex min-h-[42px] items-center gap-1.5 rounded-lg bg-emerald-500 px-3 text-xs font-extrabold text-slate-950 hover:bg-emerald-400 disabled:opacity-60 whitespace-nowrap"
+                >
+                  <Square className="h-3 w-3 fill-current" />
+                  Stop Stats Cast
+                </button>
+              )}
+              <button
+                type="button"
                 disabled={castingStatusBusy}
                 onClick={() => void handleToggleStatusCast()}
                 className={`inline-flex min-h-[42px] items-center gap-1.5 rounded-lg px-3.5 text-xs font-extrabold transition disabled:opacity-60 whitespace-nowrap ${
@@ -224,16 +470,29 @@ export function TournamentStatsView({
                   ? 'Updating...'
                   : statusCast
                     ? 'Cancel Status Cast'
-                    : 'Cast Status to LED'}
+                    : 'Cast Status'}
+              </button>
+              <button
+                type="button"
+                onClick={() => setShowInlineCast((prev) => !prev)}
+                className={`inline-flex min-h-[42px] items-center gap-1.5 rounded-lg px-3.5 text-xs font-bold transition whitespace-nowrap ${
+                  showInlineCast
+                    ? 'border border-amber-400 bg-amber-400/20 text-amber-200 hover:bg-amber-400/30'
+                    : 'border border-amber-400/50 bg-amber-400/10 text-amber-200 hover:bg-amber-400/20'
+                }`}
+              >
+                {showInlineCast ? <EyeOff className="h-3.5 w-3.5" /> : <Eye className="h-3.5 w-3.5" />}
+                {showInlineCast ? 'Hide Cast View' : 'Show Cast Here'}
               </button>
               <a
                 href={buildTournamentCastUrl(activeTournamentObj.id, statusScreenType, statusScale)}
                 target="_blank"
                 rel="noopener noreferrer"
-                className="inline-flex min-h-[42px] items-center gap-1.5 rounded-lg border border-amber-400/50 bg-amber-400/15 px-3 text-xs font-bold text-amber-200 hover:bg-amber-400/25 whitespace-nowrap"
+                className="inline-flex min-h-[42px] items-center gap-1.5 rounded-lg border border-slate-700 bg-slate-900 px-3 text-xs font-bold text-slate-200 hover:border-amber-400/50 hover:text-white whitespace-nowrap"
+                title="Open Stadium Cast Screen in a separate tab"
               >
                 <Tv className="h-3.5 w-3.5" />
-                Open Cast Screen
+                Pop Out
               </a>
               {canManageAds && onOpenPushAd && (
                 <button
@@ -271,6 +530,295 @@ export function TournamentStatsView({
           </select>
         </div>
       </div>
+
+      {/* Same-Page Live Stadium Cast Monitor */}
+      {showInlineCast && activeTournamentObj && (
+        <section className="space-y-2.5 rounded-xl border border-amber-400/35 bg-[#090f1c] p-3 sm:p-4">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-2">
+              <Tv className="h-4 w-4 text-amber-400" />
+              <p className="text-xs font-bold uppercase tracking-wider text-amber-300">
+                Same-Screen Stadium Cast Monitor
+              </p>
+              <span className="text-xs text-slate-400">
+                {awardsCast
+                  ? `Casting: ${awardsCast.title}`
+                  : statsCastTab
+                    ? `Casting: ${
+                        statsCastTab === 'points'
+                          ? isKnockout
+                            ? 'Knockout Bracket'
+                            : 'Points Table'
+                          : statsCastTab === 'batting'
+                            ? 'Batting Leaders'
+                            : statsCastTab === 'bowling'
+                              ? 'Bowling Leaders'
+                              : 'Player of the Match'
+                      }`
+                    : statusCast
+                      ? 'Casting: Tournament Status'
+                      : 'Live Display Feed'}
+              </span>
+            </div>
+            <div className="flex items-center gap-2">
+              <a
+                href={buildTournamentCastUrl(activeTournamentObj.id, statusScreenType, statusScale)}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="inline-flex min-h-[34px] items-center gap-1.5 rounded-lg border border-slate-700 bg-slate-950 px-3 text-xs font-semibold text-slate-200 hover:border-amber-400/50 hover:text-white"
+              >
+                <Tv className="h-3.5 w-3.5" />
+                Open Fullscreen Tab
+              </a>
+              <button
+                type="button"
+                onClick={() => setShowInlineCast(false)}
+                className="inline-flex min-h-[34px] items-center gap-1.5 rounded-lg border border-slate-700 bg-slate-950 px-3 text-xs font-semibold text-slate-300 hover:text-white"
+              >
+                <EyeOff className="h-3.5 w-3.5" />
+                Hide
+              </button>
+            </div>
+          </div>
+          <div className="transform-gpu relative aspect-video w-full overflow-hidden rounded-xl border border-slate-800 bg-black shadow-2xl">
+            <CastDisplayView
+              tournamentId={activeTournamentObj.id}
+              initialScreenType={statusScreenType}
+              initialScale={statusScale}
+              embedded
+            />
+          </div>
+        </section>
+      )}
+
+      {/* Auto-Selected Tournament Honors (Man of the Series, Orange Cap, Purple Cap) */}
+      {stats && (stats.manOfTheSeries || stats.orangeCap || stats.purpleCap) && (
+        <section className="space-y-3 rounded-xl border border-amber-400/30 bg-[#0d1422] p-4 sm:p-5">
+          <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-800/80 pb-3">
+            <div>
+              <div className="flex items-center gap-2">
+                <Trophy className="h-4 w-4 text-amber-400" />
+                <h2 className="font-display text-base font-bold text-white">
+                  {stats.tournament.status === 'completed'
+                    ? 'Official Tournament Awards (Auto-Selected)'
+                    : 'Tournament Cap & MVP Leaders (Auto-Calculated)'}
+                </h2>
+              </div>
+              <p className="text-xs text-slate-400">
+                Automatically ranks Man of the Series, Orange Cap (top runs), and Purple Cap (top wickets) across all matches.
+              </p>
+            </div>
+            <div className="flex flex-wrap items-center gap-2">
+              {stats.manOfTheSeries && (
+                <button
+                  type="button"
+                  disabled={castingAwardsBusy}
+                  onClick={() => {
+                    const mvpEntry = stats.manOfTheSeries ? toShowcaseFromMvp(stats.manOfTheSeries) : null;
+                    const orangeEntry = stats.orangeCap ? toShowcaseFromBat(stats.orangeCap) : null;
+                    const purpleEntry = stats.purpleCap ? toShowcaseFromBowl(stats.purpleCap) : null;
+                    if (!mvpEntry) return;
+                    const entries = [mvpEntry, orangeEntry, purpleEntry].filter(
+                      (e): e is AwardShowcaseEntry => Boolean(e)
+                    );
+                    void handleToggleAwardsCast({
+                      kind: 'tournament_awards',
+                      title: `${stats.tournament.name} · Tournament Honors`,
+                      subtitle: stats.tournament.status === 'completed' ? 'Final Season Awards' : 'Season Award Leaders',
+                      primary: mvpEntry,
+                      entries,
+                    });
+                  }}
+                  className={`inline-flex min-h-[36px] items-center gap-1.5 rounded-lg px-3.5 text-xs font-extrabold transition disabled:opacity-60 whitespace-nowrap ${
+                    awardsCast?.kind === 'tournament_awards'
+                      ? 'bg-emerald-500 text-slate-950 hover:bg-emerald-400'
+                      : 'bg-amber-400 text-slate-950 hover:bg-amber-300'
+                  }`}
+                >
+                  {awardsCast?.kind === 'tournament_awards' ? (
+                    <Square className="h-3 w-3 fill-current" />
+                  ) : (
+                    <Monitor className="h-3.5 w-3.5" />
+                  )}
+                  {awardsCast?.kind === 'tournament_awards'
+                    ? 'Stop Awards Podium'
+                    : 'Show All Awards on Screen'}
+                </button>
+              )}
+              {awardsCast && (
+                <button
+                  type="button"
+                  disabled={castingAwardsBusy}
+                  onClick={() => void handleStopAwardsCast()}
+                  className="inline-flex min-h-[36px] items-center gap-1.5 rounded-lg border border-emerald-400/50 bg-emerald-500/15 px-3 text-xs font-bold text-emerald-200 hover:bg-emerald-500/25 disabled:opacity-60"
+                >
+                  <Square className="h-3 w-3 fill-current" />
+                  Hide Award Cast
+                </button>
+              )}
+            </div>
+          </div>
+
+          <div className="grid gap-3 md:grid-cols-3">
+            {/* Man of the Series */}
+            {stats.manOfTheSeries && (
+              <div className="flex flex-col justify-between gap-3 rounded-xl border border-amber-400/40 bg-gradient-to-br from-amber-500/12 via-slate-950 to-slate-950 p-4">
+                <div className="flex items-start gap-3">
+                  <TeamCrest
+                    name={stats.manOfTheSeries.team.name}
+                    shortCode={stats.manOfTheSeries.team.short_code}
+                    logoUrl={stats.manOfTheSeries.team.logo_url}
+                    primaryColor={stats.manOfTheSeries.team.primary_color}
+                    size="md"
+                  />
+                  <div className="min-w-0 flex-1">
+                    <span className="inline-flex items-center gap-1 text-[10px] font-black uppercase tracking-wider text-amber-300">
+                      <Sparkles className="h-3 w-3" />
+                      Man of the Series
+                    </span>
+                    <p className="mt-0.5 truncate font-display text-lg font-extrabold text-white">
+                      {stats.manOfTheSeries.player.full_name}
+                    </p>
+                    <p className="text-xs font-semibold text-slate-300">
+                      {stats.manOfTheSeries.team.name}
+                    </p>
+                    <p className="mt-1.5 font-mono-num text-xs font-bold text-amber-300">
+                      {stats.manOfTheSeries.impactPoints} MVP Pts · {stats.manOfTheSeries.runs}R ·{' '}
+                      {stats.manOfTheSeries.wickets}W
+                    </p>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  disabled={castingAwardsBusy}
+                  onClick={() => {
+                    if (!stats.manOfTheSeries) return;
+                    void handleToggleAwardsCast({
+                      kind: 'man_of_series',
+                      title: 'Man of the Series',
+                      subtitle: stats.tournament.name,
+                      primary: toShowcaseFromMvp(stats.manOfTheSeries),
+                    });
+                  }}
+                  className={`inline-flex min-h-[34px] w-full items-center justify-center gap-1.5 rounded-lg text-xs font-extrabold transition disabled:opacity-60 ${
+                    awardsCast?.kind === 'man_of_series'
+                      ? 'bg-emerald-500 text-slate-950 hover:bg-emerald-400'
+                      : 'border border-amber-400/50 bg-amber-400/15 text-amber-200 hover:bg-amber-400/25'
+                  }`}
+                >
+                  <Monitor className="h-3.5 w-3.5" />
+                  {awardsCast?.kind === 'man_of_series' ? 'Stop Casting' : 'Show on Big Screen'}
+                </button>
+              </div>
+            )}
+
+            {/* Orange Cap */}
+            {stats.orangeCap && (
+              <div className="flex flex-col justify-between gap-3 rounded-xl border border-orange-400/40 bg-gradient-to-br from-orange-500/12 via-slate-950 to-slate-950 p-4">
+                <div className="flex items-start gap-3">
+                  <TeamCrest
+                    name={stats.orangeCap.team.name}
+                    shortCode={stats.orangeCap.team.short_code}
+                    logoUrl={stats.orangeCap.team.logo_url}
+                    primaryColor={stats.orangeCap.team.primary_color}
+                    size="md"
+                  />
+                  <div className="min-w-0 flex-1">
+                    <span className="inline-flex items-center gap-1 text-[10px] font-black uppercase tracking-wider text-orange-300">
+                      <Flame className="h-3 w-3" />
+                      Orange Cap · Top Scorer
+                    </span>
+                    <p className="mt-0.5 truncate font-display text-lg font-extrabold text-white">
+                      {stats.orangeCap.player.full_name}
+                    </p>
+                    <p className="text-xs font-semibold text-slate-300">
+                      {stats.orangeCap.team.name}
+                    </p>
+                    <p className="mt-1.5 font-mono-num text-xs font-bold text-orange-300">
+                      {stats.orangeCap.runs} Runs · SR {stats.orangeCap.strikeRate.toFixed(1)} · HS{' '}
+                      {stats.orangeCap.highestScore}
+                      {stats.orangeCap.highestNotOut ? '*' : ''}
+                    </p>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  disabled={castingAwardsBusy}
+                  onClick={() => {
+                    if (!stats.orangeCap) return;
+                    void handleToggleAwardsCast({
+                      kind: 'orange_cap',
+                      title: 'Orange Cap · Leading Run Scorer',
+                      subtitle: stats.tournament.name,
+                      primary: toShowcaseFromBat(stats.orangeCap),
+                    });
+                  }}
+                  className={`inline-flex min-h-[34px] w-full items-center justify-center gap-1.5 rounded-lg text-xs font-extrabold transition disabled:opacity-60 ${
+                    awardsCast?.kind === 'orange_cap'
+                      ? 'bg-emerald-500 text-slate-950 hover:bg-emerald-400'
+                      : 'border border-orange-400/50 bg-orange-500/15 text-orange-200 hover:bg-orange-500/25'
+                  }`}
+                >
+                  <Monitor className="h-3.5 w-3.5" />
+                  {awardsCast?.kind === 'orange_cap' ? 'Stop Casting' : 'Show on Big Screen'}
+                </button>
+              </div>
+            )}
+
+            {/* Purple Cap */}
+            {stats.purpleCap && (
+              <div className="flex flex-col justify-between gap-3 rounded-xl border border-purple-400/40 bg-gradient-to-br from-purple-500/12 via-slate-950 to-slate-950 p-4">
+                <div className="flex items-start gap-3">
+                  <TeamCrest
+                    name={stats.purpleCap.team.name}
+                    shortCode={stats.purpleCap.team.short_code}
+                    logoUrl={stats.purpleCap.team.logo_url}
+                    primaryColor={stats.purpleCap.team.primary_color}
+                    size="md"
+                  />
+                  <div className="min-w-0 flex-1">
+                    <span className="inline-flex items-center gap-1 text-[10px] font-black uppercase tracking-wider text-purple-300">
+                      <Award className="h-3 w-3" />
+                      Purple Cap · Top Wickets
+                    </span>
+                    <p className="mt-0.5 truncate font-display text-lg font-extrabold text-white">
+                      {stats.purpleCap.player.full_name}
+                    </p>
+                    <p className="text-xs font-semibold text-slate-300">
+                      {stats.purpleCap.team.name}
+                    </p>
+                    <p className="mt-1.5 font-mono-num text-xs font-bold text-purple-300">
+                      {stats.purpleCap.wickets} Wickets · Best {stats.purpleCap.bestWickets}/
+                      {stats.purpleCap.bestRuns} · Econ {stats.purpleCap.economy.toFixed(2)}
+                    </p>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  disabled={castingAwardsBusy}
+                  onClick={() => {
+                    if (!stats.purpleCap) return;
+                    void handleToggleAwardsCast({
+                      kind: 'purple_cap',
+                      title: 'Purple Cap · Leading Wicket Taker',
+                      subtitle: stats.tournament.name,
+                      primary: toShowcaseFromBowl(stats.purpleCap),
+                    });
+                  }}
+                  className={`inline-flex min-h-[34px] w-full items-center justify-center gap-1.5 rounded-lg text-xs font-extrabold transition disabled:opacity-60 ${
+                    awardsCast?.kind === 'purple_cap'
+                      ? 'bg-emerald-500 text-slate-950 hover:bg-emerald-400'
+                      : 'border border-purple-400/50 bg-purple-500/15 text-purple-200 hover:bg-purple-500/25'
+                  }`}
+                >
+                  <Monitor className="h-3.5 w-3.5" />
+                  {awardsCast?.kind === 'purple_cap' ? 'Stop Casting' : 'Show on Big Screen'}
+                </button>
+              </div>
+            )}
+          </div>
+        </section>
+      )}
 
       {/* Section Tabs */}
       <div className="flex flex-wrap gap-2">
@@ -575,29 +1123,67 @@ export function TournamentStatsView({
         </section>
       ) : (
         <section className="grid gap-4 sm:grid-cols-2 lg:grid-cols-3">
-          {stats.potmAwards.map((award) => (
-            <div
-              key={award.matchId}
-              className="flex items-start gap-3.5 rounded-xl border border-slate-800 bg-[#0d1422] p-5"
-            >
-              <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-lg bg-amber-400/15 text-amber-300">
-                <Award className="h-5 w-5" />
+          {stats.potmAwards.map((award) => {
+            const isThisMotmCasting =
+              awardsCast?.kind === 'motm' && awardsCast.matchId === award.matchId;
+            return (
+              <div
+                key={award.matchId}
+                className="flex flex-col justify-between gap-3 rounded-xl border border-slate-800 bg-[#0d1422] p-5"
+              >
+                <div className="flex items-start gap-3.5">
+                  <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-lg bg-amber-400/15 text-amber-300">
+                    <Award className="h-5 w-5" />
+                  </div>
+                  <div className="min-w-0">
+                    <p className="text-xs text-slate-400">
+                      Match <span className="font-mono-num">{award.matchNumber}</span> ·{' '}
+                      {award.stage.replace('_', ' ')}
+                    </p>
+                    <p className="mt-1 truncate font-display text-base font-bold text-white">
+                      {award.player.full_name}
+                    </p>
+                    <p className="text-xs font-semibold text-amber-400">{award.team.name}</p>
+                    {award.resultSummary && (
+                      <p className="mt-1.5 text-xs text-slate-400">{award.resultSummary}</p>
+                    )}
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  disabled={castingAwardsBusy}
+                  onClick={() =>
+                    void handleToggleAwardsCast({
+                      kind: 'motm',
+                      title: 'Man of the Match',
+                      subtitle: `Match ${award.matchNumber} · ${award.resultSummary || award.stage.replace('_', ' ')}`,
+                      matchId: award.matchId,
+                      primary: {
+                        playerId: award.player.id,
+                        playerName: award.player.full_name,
+                        teamId: award.team.id,
+                        teamName: award.team.name,
+                        teamShortCode: award.team.short_code,
+                        teamLogoUrl: award.team.logo_url || '',
+                        teamColor: award.team.primary_color || '#f59e0b',
+                        photoUrl: award.player.photo_url || '',
+                        headlineStat: award.player.role || 'Man of the Match',
+                        subStat: `Match ${award.matchNumber} · ${award.team.name}`,
+                      },
+                    })
+                  }
+                  className={`inline-flex min-h-[34px] w-full items-center justify-center gap-1.5 rounded-lg text-xs font-extrabold transition disabled:opacity-60 ${
+                    isThisMotmCasting
+                      ? 'bg-emerald-500 text-slate-950 hover:bg-emerald-400'
+                      : 'border border-amber-400/45 bg-amber-400/10 text-amber-200 hover:bg-amber-400/20'
+                  }`}
+                >
+                  <Monitor className="h-3.5 w-3.5" />
+                  {isThisMotmCasting ? 'Stop Casting' : 'Show MOTM on Big Screen'}
+                </button>
               </div>
-              <div className="min-w-0">
-                <p className="text-xs text-slate-400">
-                  Match <span className="font-mono-num">{award.matchNumber}</span> ·{' '}
-                  {award.stage.replace('_', ' ')}
-                </p>
-                <p className="mt-1 truncate font-display text-base font-bold text-white">
-                  {award.player.full_name}
-                </p>
-                <p className="text-xs font-semibold text-amber-400">{award.team.name}</p>
-                {award.resultSummary && (
-                  <p className="mt-1.5 text-xs text-slate-400">{award.resultSummary}</p>
-                )}
-              </div>
-            </div>
-          ))}
+            );
+          })}
           {stats.potmAwards.length === 0 && (
             <div className="rounded-xl border border-slate-800 bg-[#0d1422] p-10 text-center sm:col-span-2 lg:col-span-3">
               <Trophy className="mx-auto h-8 w-8 text-slate-600" />

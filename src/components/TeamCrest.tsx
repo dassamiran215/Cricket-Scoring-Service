@@ -6,13 +6,15 @@ interface TeamCrestProps {
   shortCode: string;
   logoUrl?: string;
   primaryColor?: string;
-  size?: 'sm' | 'md' | 'lg';
+  size?: 'sm' | 'md' | 'lg' | 'xl' | 'hero';
 }
 
 const SIZE_CLASSES = {
   sm: 'h-8 w-8 text-[11px]',
   md: 'h-10 w-10 text-xs',
   lg: 'h-12 w-12 text-sm',
+  xl: 'h-20 w-20 text-lg',
+  hero: 'h-24 w-24 text-xl sm:h-28 sm:w-28 sm:text-2xl',
 };
 
 export function TeamCrest({

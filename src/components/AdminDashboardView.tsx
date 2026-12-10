@@ -54,13 +54,18 @@ import {
   buildTournamentCastUrl,
   buildWheelLedScreenUrl,
   cancelStatusCast,
+  DEFAULT_KUTKI_BANNER_PATH,
   dismissChampionCelebration,
   dismissFinalistsReveal,
   parseChampionCelebration,
   parseFinalistsReveal,
   parseTournamentLedConfig,
+  persistCustomNoBallSound,
+  persistTournamentBanner,
   persistTournamentBrandLogo,
   persistTournamentLedConfig,
+  persistTransitionVideo,
+  resolveEffectiveTournamentBannerUrl,
   subscribeLedConfig,
   triggerStatusCast,
   type ActiveAdTakeover,
@@ -69,6 +74,7 @@ import {
   type LedDisplayScale,
   type LedScreenType,
 } from '../services/publicDisplayService';
+import { previewNoBallSirenSound } from '../services/ledSoundEngine';
 import {
   createTournament,
   deleteTournament,
@@ -83,12 +89,15 @@ import {
 } from '../services/tournamentService';
 import {
   ACCEPTED_AD_FILE_INPUT,
+  ACCEPTED_SOUND_FILE_INPUT,
+  ACCEPTED_TRANSITION_VIDEO_INPUT,
   deleteAdMedia,
   formatAdFileSize,
   listAdMedia,
   pushAdTakeover,
   renameAdMedia,
   uploadAdMedia,
+  uploadTournamentMediaAsset,
 } from '../services/adMediaService';
 import type {
   AdMediaItem,
@@ -155,6 +164,16 @@ export function AdminDashboardView({
   const [ledSoundVolume, setLedSoundVolume] = useState<number>(40);
   const [brandLogoInput, setBrandLogoInput] = useState<string>('');
   const [savingBrandLogo, setSavingBrandLogo] = useState(false);
+  const [bannerUrlInput, setBannerUrlInput] = useState<string>('');
+  const [savingBanner, setSavingBanner] = useState(false);
+  const [noBallSoundInput, setNoBallSoundInput] = useState<string>('');
+  const [savingNoBallSound, setSavingNoBallSound] = useState(false);
+  const [noBallUploadProgress, setNoBallUploadProgress] = useState<number | null>(null);
+  const [noBallFeedback, setNoBallFeedback] = useState<string | null>(null);
+  const [transitionVideoInput, setTransitionVideoInput] = useState<string>('');
+  const [savingTransitionVideo, setSavingTransitionVideo] = useState(false);
+  const [transitionUploadProgress, setTransitionUploadProgress] = useState<number | null>(null);
+  const [transitionFeedback, setTransitionFeedback] = useState<string | null>(null);
   const [remoteMatch, setRemoteMatch] = useState<MatchWithTeams | null>(null);
   const [copiedCastLink, setCopiedCastLink] = useState(false);
 
@@ -192,6 +211,7 @@ export function AdminDashboardView({
   const [tPlayersPerSide, setTPlayersPerSide] = useState(11);
   const [tFormatMode, setTFormatMode] = useState<TournamentFormatMode>('knockout');
   const [tRulesSummary, setTRulesSummary] = useState('');
+  const [tBannerUrl, setTBannerUrl] = useState('');
 
   // Enroll team form
   const [teamToEnroll, setTeamToEnroll] = useState('');
@@ -286,9 +306,23 @@ export function AdminDashboardView({
       setLedSoundEnabled(savedLed.soundEnabled);
       setLedSoundVolume(savedLed.soundVolume);
       setBrandLogoInput(savedLed.brandLogoUrl);
+      const rawLedObj = activeTournament.rules_json?.ledDisplay as
+        | { tournamentBannerUrl?: string }
+        | undefined;
+      if (typeof rawLedObj?.tournamentBannerUrl === 'string') {
+        setBannerUrlInput(rawLedObj.tournamentBannerUrl);
+      } else if (/kutki/i.test(activeTournament.name)) {
+        setBannerUrlInput(DEFAULT_KUTKI_BANNER_PATH);
+      } else {
+        setBannerUrlInput('');
+      }
       setLedStatusCast(savedLed.statusCast);
       setFinalistsReveal(savedLed.finalistsReveal);
       setChampionCelebration(savedLed.championCelebration);
+      setNoBallSoundInput(savedLed.noBallSoundUrl);
+      setTransitionVideoInput(savedLed.transitionVideoUrl);
+      setNoBallFeedback(null);
+      setTransitionFeedback(null);
     }
   }, [activeTournament]);
 
@@ -415,6 +449,213 @@ export function AdminDashboardView({
     reader.readAsDataURL(file);
   };
 
+  const readCompressedBannerFile = (
+    file: File,
+    onDone: (compressedOrDataUrl: string) => void
+  ) => {
+    const reader = new FileReader();
+    reader.onload = () => {
+      const dataUrl = typeof reader.result === 'string' ? reader.result : '';
+      if (!dataUrl) return;
+      if (file.type === 'image/svg+xml') {
+        onDone(dataUrl);
+        return;
+      }
+      const img = new window.Image();
+      img.onload = () => {
+        const maxW = 1600;
+        const maxH = 900;
+        const scale = Math.min(1, maxW / img.width, maxH / img.height);
+        const w = Math.max(1, Math.round(img.width * scale));
+        const h = Math.max(1, Math.round(img.height * scale));
+        const canvas = document.createElement('canvas');
+        canvas.width = w;
+        canvas.height = h;
+        const ctx = canvas.getContext('2d');
+        if (!ctx) return;
+        ctx.drawImage(img, 0, 0, w, h);
+        const jpg = canvas.toDataURL('image/jpeg', 0.86);
+        onDone(jpg.length <= 920_000 ? jpg : canvas.toDataURL('image/jpeg', 0.72));
+      };
+      img.src = dataUrl;
+    };
+    reader.readAsDataURL(file);
+  };
+
+  const handleSaveTournamentBanner = async (rawBanner: string) => {
+    if (!activeTournament || !isAdmin) return;
+    setSavingBanner(true);
+    setError(null);
+    try {
+      const nextRules = await persistTournamentBanner(
+        activeTournament.id,
+        activeTournament.rules_json,
+        rawBanner
+      );
+      const saved = parseTournamentLedConfig(nextRules);
+      setBannerUrlInput(saved.tournamentBannerUrl);
+      setTournaments((prev) =>
+        prev.map((t) => (t.id === activeTournament.id ? { ...t, rules_json: nextRules } : t))
+      );
+      const cfg = {
+        screenType: ledScreenType,
+        scale: ledScale,
+        soundEnabled: ledSoundEnabled,
+        soundVolume: ledSoundVolume,
+        tournamentBannerUrl: saved.tournamentBannerUrl,
+        tournamentBannerUpdatedAt: saved.tournamentBannerUpdatedAt,
+      };
+      void broadcastLedConfig(activeTournament.id, cfg);
+      for (const m of matches) {
+        void broadcastLedConfig(m.id, cfg);
+      }
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to save tournament banner.');
+    } finally {
+      setSavingBanner(false);
+    }
+  };
+
+  const handleUploadActiveBannerFile = (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+    readCompressedBannerFile(file, (compressed) => {
+      void handleSaveTournamentBanner(compressed);
+    });
+  };
+
+  const handleUploadNewTournamentBannerFile = (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+    readCompressedBannerFile(file, (compressed) => {
+      setTBannerUrl(compressed);
+    });
+  };
+
+  const handleSaveNoBallSound = async (rawUrl: string) => {
+    if (!activeTournament || !isAdmin) return;
+    setSavingNoBallSound(true);
+    setNoBallFeedback(null);
+    setError(null);
+    try {
+      const nextRules = await persistCustomNoBallSound(
+        activeTournament.id,
+        activeTournament.rules_json,
+        rawUrl
+      );
+      const saved = parseTournamentLedConfig(nextRules);
+      setNoBallSoundInput(saved.noBallSoundUrl);
+      setTournaments((prev) =>
+        prev.map((t) => (t.id === activeTournament.id ? { ...t, rules_json: nextRules } : t))
+      );
+      const cfg = {
+        screenType: ledScreenType,
+        scale: ledScale,
+        soundEnabled: ledSoundEnabled,
+        soundVolume: ledSoundVolume,
+        noBallSoundUrl: saved.noBallSoundUrl,
+        noBallSoundUpdatedAt: saved.noBallSoundUpdatedAt,
+      };
+      void broadcastLedConfig(activeTournament.id, cfg);
+      for (const m of matches) {
+        void broadcastLedConfig(m.id, cfg);
+      }
+      setNoBallFeedback(
+        saved.noBallSoundUrl ? 'Custom No-Ball siren saved to Big Screen.' : 'Reset to built-in stadium No-Ball siren.'
+      );
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to save custom No-Ball sound.');
+    } finally {
+      setSavingNoBallSound(false);
+    }
+  };
+
+  const handleUploadNoBallSoundFile = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file || !activeTournament || !isAdmin) return;
+    setNoBallFeedback(null);
+    setError(null);
+    setNoBallUploadProgress(5);
+    try {
+      const { publicUrl } = await uploadTournamentMediaAsset({
+        tournamentId: activeTournament.id,
+        folder: 'sounds',
+        file,
+        onProgress: (pct) => setNoBallUploadProgress(pct),
+      });
+      await handleSaveNoBallSound(publicUrl);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to upload No-Ball siren audio.');
+    } finally {
+      setNoBallUploadProgress(null);
+    }
+  };
+
+  const handleSaveTransitionVideo = async (rawUrl: string) => {
+    if (!activeTournament || !isAdmin) return;
+    setSavingTransitionVideo(true);
+    setTransitionFeedback(null);
+    setError(null);
+    try {
+      const nextRules = await persistTransitionVideo(
+        activeTournament.id,
+        activeTournament.rules_json,
+        rawUrl
+      );
+      const saved = parseTournamentLedConfig(nextRules);
+      setTransitionVideoInput(saved.transitionVideoUrl);
+      setTournaments((prev) =>
+        prev.map((t) => (t.id === activeTournament.id ? { ...t, rules_json: nextRules } : t))
+      );
+      const cfg = {
+        screenType: ledScreenType,
+        scale: ledScale,
+        soundEnabled: ledSoundEnabled,
+        soundVolume: ledSoundVolume,
+        transitionVideoUrl: saved.transitionVideoUrl,
+        transitionVideoUpdatedAt: saved.transitionVideoUpdatedAt,
+      };
+      void broadcastLedConfig(activeTournament.id, cfg);
+      for (const m of matches) {
+        void broadcastLedConfig(m.id, cfg);
+      }
+      setTransitionFeedback(
+        saved.transitionVideoUrl
+          ? 'Custom transition video synced to Big Screen.'
+          : 'Reset to built-in stadium broadcast wipe.'
+      );
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to save transition video.');
+    } finally {
+      setSavingTransitionVideo(false);
+    }
+  };
+
+  const handleUploadTransitionVideoFile = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file || !activeTournament || !isAdmin) return;
+    setTransitionFeedback(null);
+    setError(null);
+    setTransitionUploadProgress(5);
+    try {
+      const { publicUrl } = await uploadTournamentMediaAsset({
+        tournamentId: activeTournament.id,
+        folder: 'transitions',
+        file,
+        onProgress: (pct) => setTransitionUploadProgress(pct),
+      });
+      await handleSaveTransitionVideo(publicUrl);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to upload transition video.');
+    } finally {
+      setTransitionUploadProgress(null);
+    }
+  };
+
   const handleUploadAdFile = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     e.target.value = '';
@@ -509,8 +750,10 @@ export function AdminDashboardView({
         pointsNoResult: 1,
         formatMode: tFormatMode,
         rulesSummary: tRulesSummary,
+        bannerUrl: tBannerUrl.trim() ? tBannerUrl.trim() : undefined,
       });
       setTName('');
+      setTBannerUrl('');
       setShowNewTournament(false);
       await loadTournamentsAndTeams();
       onSelectTournament(created.id);
@@ -776,14 +1019,20 @@ export function AdminDashboardView({
           matches: currentMatches,
         });
         currentT = res.tournament;
-        if (res.createdMatch) {
+        const extraMatches = [res.createdMatch, res.extraCreatedMatch].filter(
+          (m): m is NonNullable<typeof m> => Boolean(m)
+        );
+        if (extraMatches.length > 0) {
           currentMatches = [
             ...currentMatches,
-            {
-              ...res.createdMatch,
-              team_a: enrolledTeamsById[res.createdMatch.team_a_id],
-              team_b: enrolledTeamsById[res.createdMatch.team_b_id],
-            } as MatchWithTeams,
+            ...extraMatches.map(
+              (cm) =>
+                ({
+                  ...cm,
+                  team_a: enrolledTeamsById[cm.team_a_id],
+                  team_b: enrolledTeamsById[cm.team_b_id],
+                }) as MatchWithTeams
+            ),
           ];
         }
         if (res.draw.status === 'completed') break;
@@ -1016,6 +1265,47 @@ export function AdminDashboardView({
             />
           </div>
 
+          <div className="sm:col-span-2 lg:col-span-4">
+            <label className="mb-1 block text-xs font-medium text-slate-300">
+              Tournament Banner (Auto-shows on Big Screen when idle between matches)
+            </label>
+            <div className="flex flex-wrap items-center gap-2.5">
+              {tBannerUrl && (
+                <img
+                  src={resolveEffectiveTournamentBannerUrl(null, tBannerUrl)}
+                  alt="Tournament banner preview"
+                  className="h-10 w-20 rounded-md border border-slate-700 object-cover"
+                />
+              )}
+              <label className="inline-flex min-h-[42px] cursor-pointer items-center gap-1.5 rounded-lg border border-slate-700 bg-slate-950 px-3 text-xs font-bold text-sky-300 hover:border-sky-400">
+                <Upload className="h-3.5 w-3.5" />
+                Upload Banner Image
+                <input
+                  type="file"
+                  accept="image/png,image/jpeg,image/webp,image/svg+xml"
+                  onChange={handleUploadNewTournamentBannerFile}
+                  className="sr-only"
+                />
+              </label>
+              <input
+                type="text"
+                value={tBannerUrl}
+                onChange={(e) => setTBannerUrl(e.target.value)}
+                placeholder="Optional https:// banner URL or upload 16:9 image..."
+                className="min-h-[42px] min-w-[220px] flex-1 rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-white placeholder-slate-500 focus:border-amber-400 focus:outline-none"
+              />
+              {tBannerUrl && (
+                <button
+                  type="button"
+                  onClick={() => setTBannerUrl('')}
+                  className="min-h-[42px] rounded-lg border border-slate-700 px-3 text-xs font-semibold text-slate-400 hover:text-red-300"
+                >
+                  Clear
+                </button>
+              )}
+            </div>
+          </div>
+
           <div className="flex justify-end sm:col-span-2 lg:col-span-4">
             <button
               type="submit"
@@ -1126,6 +1416,235 @@ export function AdminDashboardView({
                     className="min-h-[34px] rounded-md bg-amber-400 px-2.5 text-[11px] font-bold text-slate-950 hover:bg-amber-300 disabled:opacity-50"
                   >
                     {savingBrandLogo ? '...' : 'Save'}
+                  </button>
+                </div>
+              </div>
+            )}
+
+            {isAdmin && (
+              <div className="space-y-2 rounded-lg border border-slate-800 bg-slate-950/70 p-3">
+                <div className="flex items-center justify-between gap-2">
+                  <div>
+                    <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-slate-200">
+                      <ImageIcon className="h-3.5 w-3.5 text-sky-400" />
+                      Tournament Idle Banner
+                    </span>
+                    <p className="text-[10px] text-slate-400">
+                      Auto-shows after 6s idle between matches; hides when match/mode starts.
+                    </p>
+                  </div>
+                  <div className="flex items-center gap-1.5">
+                    <label className="inline-flex min-h-[28px] cursor-pointer items-center gap-1 rounded-md border border-slate-700 bg-slate-900 px-2 text-[11px] font-bold text-sky-300 hover:border-sky-400">
+                      <Upload className="h-3 w-3" />
+                      Upload
+                      <input
+                        type="file"
+                        accept="image/png,image/jpeg,image/webp,image/svg+xml"
+                        onChange={handleUploadActiveBannerFile}
+                        className="sr-only"
+                      />
+                    </label>
+                    {bannerUrlInput && (
+                      <button
+                        type="button"
+                        disabled={savingBanner}
+                        onClick={() => void handleSaveTournamentBanner('')}
+                        className="min-h-[28px] rounded-md border border-slate-700 px-2 text-[11px] font-semibold text-slate-400 hover:text-red-300"
+                      >
+                        Remove
+                      </button>
+                    )}
+                    {!bannerUrlInput && /kutki/i.test(activeTournament.name) && (
+                      <button
+                        type="button"
+                        disabled={savingBanner}
+                        onClick={() => void handleSaveTournamentBanner(DEFAULT_KUTKI_BANNER_PATH)}
+                        className="min-h-[28px] rounded-md border border-sky-500/40 bg-sky-500/10 px-2 text-[11px] font-semibold text-sky-300 hover:bg-sky-500/20"
+                      >
+                        Use Kutki Banner
+                      </button>
+                    )}
+                  </div>
+                </div>
+                {resolveEffectiveTournamentBannerUrl(activeTournament, bannerUrlInput) && (
+                  <div className="overflow-hidden rounded-md border border-slate-800 bg-black">
+                    <img
+                      src={resolveEffectiveTournamentBannerUrl(activeTournament, bannerUrlInput)}
+                      alt={`${activeTournament.name} banner`}
+                      className="h-24 w-full object-cover"
+                    />
+                  </div>
+                )}
+                <div className="flex items-center gap-2">
+                  <input
+                    type="text"
+                    value={bannerUrlInput}
+                    onChange={(e) => setBannerUrlInput(e.target.value)}
+                    placeholder="Paste banner https:// URL or upload..."
+                    className="min-h-[34px] min-w-0 flex-1 rounded-md border border-slate-700 bg-slate-950 px-2 text-[11px] text-white placeholder-slate-500 focus:border-amber-400 focus:outline-none"
+                  />
+                  <button
+                    type="button"
+                    disabled={savingBanner}
+                    onClick={() => void handleSaveTournamentBanner(bannerUrlInput)}
+                    className="min-h-[34px] rounded-md bg-amber-400 px-2.5 text-[11px] font-bold text-slate-950 hover:bg-amber-300 disabled:opacity-50"
+                  >
+                    {savingBanner ? '...' : 'Save'}
+                  </button>
+                </div>
+              </div>
+            )}
+
+            {isAdmin && (
+              <div className="space-y-2 rounded-lg border border-slate-800 bg-slate-950/70 p-3">
+                <div className="flex items-center justify-between gap-2">
+                  <div>
+                    <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-slate-200">
+                      <Volume2 className="h-3.5 w-3.5 text-orange-400" />
+                      No-Ball Siren Sound
+                    </span>
+                    <p className="text-[10px] text-slate-400">
+                      Loud siren plays on Big Screen on No-Ball. Upload MP3/WAV/OGG to customize.
+                    </p>
+                  </div>
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <button
+                      type="button"
+                      onClick={() => previewNoBallSirenSound(noBallSoundInput)}
+                      className="inline-flex min-h-[28px] items-center gap-1 rounded-md border border-orange-400/45 bg-orange-500/15 px-2 text-[11px] font-bold text-orange-200 hover:bg-orange-500/25"
+                    >
+                      <Play className="h-3 w-3" />
+                      Test Siren
+                    </button>
+                    <label
+                      className={`inline-flex min-h-[28px] cursor-pointer items-center gap-1 rounded-md border border-slate-700 bg-slate-900 px-2 text-[11px] font-bold text-sky-300 hover:border-sky-400 ${
+                        noBallUploadProgress !== null ? 'pointer-events-none opacity-60' : ''
+                      }`}
+                    >
+                      <Upload className="h-3 w-3" />
+                      {noBallUploadProgress !== null ? `${noBallUploadProgress}%` : 'Upload'}
+                      <input
+                        type="file"
+                        accept={ACCEPTED_SOUND_FILE_INPUT}
+                        disabled={noBallUploadProgress !== null}
+                        onChange={(ev) => void handleUploadNoBallSoundFile(ev)}
+                        className="sr-only"
+                      />
+                    </label>
+                    {noBallSoundInput && (
+                      <button
+                        type="button"
+                        disabled={savingNoBallSound}
+                        onClick={() => void handleSaveNoBallSound('')}
+                        className="min-h-[28px] rounded-md border border-slate-700 px-2 text-[11px] font-semibold text-slate-400 hover:text-red-300"
+                      >
+                        Default
+                      </button>
+                    )}
+                  </div>
+                </div>
+                {noBallFeedback && (
+                  <p className="text-[11px] font-semibold text-emerald-300">{noBallFeedback}</p>
+                )}
+                <div className="flex items-center gap-2">
+                  <input
+                    type="text"
+                    value={noBallSoundInput}
+                    onChange={(e) => setNoBallSoundInput(e.target.value)}
+                    placeholder="Default: Built-in Stadium Siren + No Ball (or paste audio URL)"
+                    className="min-h-[34px] min-w-0 flex-1 rounded-md border border-slate-700 bg-slate-950 px-2 text-[11px] text-white placeholder-slate-500 focus:border-amber-400 focus:outline-none"
+                  />
+                  <button
+                    type="button"
+                    disabled={savingNoBallSound}
+                    onClick={() => void handleSaveNoBallSound(noBallSoundInput)}
+                    className="min-h-[34px] rounded-md bg-amber-400 px-2.5 text-[11px] font-bold text-slate-950 hover:bg-amber-300 disabled:opacity-50"
+                  >
+                    {savingNoBallSound ? '...' : 'Save'}
+                  </button>
+                </div>
+              </div>
+            )}
+
+            {isAdmin && (
+              <div className="space-y-2 rounded-lg border border-slate-800 bg-slate-950/70 p-3">
+                <div className="flex items-center justify-between gap-2">
+                  <div>
+                    <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-slate-200">
+                      <Film className="h-3.5 w-3.5 text-amber-400" />
+                      Screen Transition Stinger
+                    </span>
+                    <p className="text-[10px] text-slate-400">
+                      Full-screen wipe on every screen change. Upload MP4/WebM/MOV or use built-in.
+                    </p>
+                  </div>
+                  <div className="flex items-center gap-1.5">
+                    <label
+                      className={`inline-flex min-h-[28px] cursor-pointer items-center gap-1 rounded-md border border-slate-700 bg-slate-900 px-2 text-[11px] font-bold text-sky-300 hover:border-sky-400 ${
+                        transitionUploadProgress !== null ? 'pointer-events-none opacity-60' : ''
+                      }`}
+                    >
+                      <Upload className="h-3 w-3" />
+                      {transitionUploadProgress !== null
+                        ? `${transitionUploadProgress}%`
+                        : 'Upload Video'}
+                      <input
+                        type="file"
+                        accept={ACCEPTED_TRANSITION_VIDEO_INPUT}
+                        disabled={transitionUploadProgress !== null}
+                        onChange={(ev) => void handleUploadTransitionVideoFile(ev)}
+                        className="sr-only"
+                      />
+                    </label>
+                    {transitionVideoInput && (
+                      <button
+                        type="button"
+                        disabled={savingTransitionVideo}
+                        onClick={() => void handleSaveTransitionVideo('')}
+                        className="min-h-[28px] rounded-md border border-slate-700 px-2 text-[11px] font-semibold text-slate-400 hover:text-red-300"
+                      >
+                        Built-in
+                      </button>
+                    )}
+                  </div>
+                </div>
+                {transitionUploadProgress !== null && (
+                  <div className="h-1.5 w-full overflow-hidden rounded-full bg-slate-800">
+                    <div
+                      className="h-full rounded-full bg-amber-400 transition-all duration-150"
+                      style={{ width: `${transitionUploadProgress}%` }}
+                    />
+                  </div>
+                )}
+                {transitionVideoInput && (
+                  <div className="overflow-hidden rounded-md border border-slate-800 bg-black">
+                    <video
+                      src={transitionVideoInput}
+                      controls
+                      muted
+                      playsInline
+                      className="h-24 w-full object-cover"
+                    />
+                  </div>
+                )}
+                {transitionFeedback && (
+                  <p className="text-[11px] font-semibold text-emerald-300">{transitionFeedback}</p>
+                )}
+                <div className="flex items-center gap-2">
+                  <input
+                    type="text"
+                    value={transitionVideoInput}
+                    onChange={(e) => setTransitionVideoInput(e.target.value)}
+                    placeholder="Default: Built-in Stadium Wipe (or paste MP4/WebM URL)"
+                    className="min-h-[34px] min-w-0 flex-1 rounded-md border border-slate-700 bg-slate-950 px-2 text-[11px] text-white placeholder-slate-500 focus:border-amber-400 focus:outline-none"
+                  />
+                  <button
+                    type="button"
+                    disabled={savingTransitionVideo}
+                    onClick={() => void handleSaveTransitionVideo(transitionVideoInput)}
+                    className="min-h-[34px] rounded-md bg-amber-400 px-2.5 text-[11px] font-bold text-slate-950 hover:bg-amber-300 disabled:opacity-50"
+                  >
+                    {savingTransitionVideo ? '...' : 'Save'}
                   </button>
                 </div>
               </div>

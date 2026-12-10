@@ -303,6 +303,7 @@ export function applyWheelSpinStep(
 ): {
   nextDraw: KnockoutWheelDrawState;
   completedPair: { teamAId: string; teamBId: string } | null;
+  autoPairedFinalTwo: { teamAId: string; teamBId: string } | null;
   pickedTeamId: string;
   pickKind: 'bye' | 'team_a' | 'team_b';
 } {
@@ -322,6 +323,26 @@ export function applyWheelSpinStep(
   if (draw.byeTeamIds.length < draw.pendingByesCount) {
     const nextByes = [...draw.byeTeamIds, pickedTeamId];
     const doneByes = nextByes.length >= draw.pendingByesCount;
+    if (doneByes && nextRemaining.length === 2) {
+      const autoPair = { teamAId: nextRemaining[0], teamBId: nextRemaining[1] };
+      return {
+        nextDraw: {
+          ...draw,
+          remainingTeamIds: [],
+          byeTeamIds: nextByes,
+          pairedMatches: [...draw.pairedMatches, { ...autoPair, matchId: null }],
+          lastPickedTeamId: pickedTeamId,
+          lastPickKind: 'bye',
+          spinNonce: nextNonce,
+          status: 'completed',
+        },
+        completedPair: null,
+        autoPairedFinalTwo: autoPair,
+        pickedTeamId,
+        pickKind: 'bye',
+      };
+    }
+
     const nextStatus =
       doneByes && nextRemaining.length === 0
         ? 'completed'
@@ -340,6 +361,7 @@ export function applyWheelSpinStep(
         status: nextStatus,
       },
       completedPair: null,
+      autoPairedFinalTwo: null,
       pickedTeamId,
       pickKind: 'bye',
     };
@@ -357,6 +379,7 @@ export function applyWheelSpinStep(
         status: 'spinning_pairs',
       },
       completedPair: null,
+      autoPairedFinalTwo: null,
       pickedTeamId,
       pickKind: 'team_a',
     };
@@ -365,12 +388,21 @@ export function applyWheelSpinStep(
   const teamAId = draw.pendingTeamAId;
   const teamBId = pickedTeamId;
   const nextPairs = [...draw.pairedMatches, { teamAId, teamBId, matchId: null }];
-  const isNowCompleted = nextRemaining.length === 0;
+  let finalRemaining = nextRemaining;
+  let autoPairedFinalTwo: { teamAId: string; teamBId: string } | null = null;
+
+  if (finalRemaining.length === 2) {
+    autoPairedFinalTwo = { teamAId: finalRemaining[0], teamBId: finalRemaining[1] };
+    nextPairs.push({ ...autoPairedFinalTwo, matchId: null });
+    finalRemaining = [];
+  }
+
+  const isNowCompleted = finalRemaining.length === 0;
 
   return {
     nextDraw: {
       ...draw,
-      remainingTeamIds: nextRemaining,
+      remainingTeamIds: finalRemaining,
       pendingTeamAId: null,
       pairedMatches: nextPairs,
       lastPickedTeamId: pickedTeamId,
@@ -379,6 +411,7 @@ export function applyWheelSpinStep(
       status: isNowCompleted ? 'completed' : 'spinning_pairs',
     },
     completedPair: { teamAId, teamBId },
+    autoPairedFinalTwo,
     pickedTeamId,
     pickKind: 'team_b',
   };

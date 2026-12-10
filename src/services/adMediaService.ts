@@ -245,6 +245,185 @@ export async function uploadAdMedia(params: {
   return inserted as AdMediaItem;
 }
 
+export const ACCEPTED_SOUND_FILE_INPUT =
+  '.mp3,.wav,.ogg,.m4a,.aac,.webm,audio/mpeg,audio/wav,audio/ogg,audio/mp4,audio/aac,audio/webm';
+export const ACCEPTED_TRANSITION_VIDEO_INPUT =
+  '.mp4,.m4v,.mov,.webm,video/mp4,video/quicktime,video/x-m4v,video/webm';
+
+const MAX_DATA_URL_AUDIO_FALLBACK_BYTES = 950 * 1024;
+
+function readFileAsDataUrl(file: File): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => {
+      if (typeof reader.result === 'string') resolve(reader.result);
+      else reject(new Error('Could not read uploaded audio file.'));
+    };
+    reader.onerror = () => reject(new Error('Failed to read uploaded audio file.'));
+    reader.readAsDataURL(file);
+  });
+}
+
+function detectAssetMimeType(
+  file: File,
+  folder: 'transitions' | 'sounds'
+): string {
+  const ext = file.name.split('.').pop()?.toLowerCase() ?? '';
+  const mime = (file.type || '').toLowerCase();
+
+  if (folder === 'transitions') {
+    if (ext === 'mp4' || ext === 'm4v' || ext === 'mov' || ext === 'webm' || mime.startsWith('video/')) {
+      return (
+        mime ||
+        (ext === 'mov'
+          ? 'video/quicktime'
+          : ext === 'webm'
+            ? 'video/webm'
+            : ext === 'm4v'
+              ? 'video/x-m4v'
+              : 'video/mp4')
+      );
+    }
+    throw new Error('Unsupported video format. Please upload MP4, M4V, MOV, or WebM.');
+  }
+
+  if (
+    ext === 'mp3' ||
+    ext === 'wav' ||
+    ext === 'ogg' ||
+    ext === 'm4a' ||
+    ext === 'aac' ||
+    ext === 'webm' ||
+    mime.startsWith('audio/')
+  ) {
+    return (
+      mime ||
+      (ext === 'wav'
+        ? 'audio/wav'
+        : ext === 'ogg'
+          ? 'audio/ogg'
+          : ext === 'm4a' || ext === 'aac'
+            ? 'audio/mp4'
+            : ext === 'webm'
+              ? 'audio/webm'
+              : 'audio/mpeg')
+    );
+  }
+  throw new Error('Unsupported audio format. Please upload MP3, WAV, OGG, M4A, or WebM audio.');
+}
+
+export async function uploadTournamentMediaAsset(params: {
+  tournamentId: string;
+  folder: 'transitions' | 'sounds';
+  file: File;
+  onProgress?: (percent: number) => void;
+}): Promise<{ publicUrl: string; usedDataUrlFallback: boolean }> {
+  const client = requireClient();
+  const { tournamentId, folder, file, onProgress } = params;
+
+  const maxBytes = folder === 'sounds' ? 25 * 1024 * 1024 : 120 * 1024 * 1024;
+  if (file.size > maxBytes) {
+    throw new Error(
+      folder === 'sounds'
+        ? 'Sound file exceeds the 25 MB limit.'
+        : 'Transition video exceeds the 120 MB limit.'
+    );
+  }
+
+  const mimeType = detectAssetMimeType(file, folder);
+  const {
+    data: { session },
+  } = await client.auth.getSession();
+  const accessToken = session?.access_token;
+  if (!accessToken) {
+    throw new Error('Admin login session required to upload media assets.');
+  }
+
+  const rawBaseName = file.name.replace(/\.[^/.]+$/, '').trim() || folder;
+  const ext = (file.name.split('.').pop() || 'bin').toLowerCase().replace(/[^a-z0-9]/g, '');
+  const safeSlug =
+    rawBaseName
+      .toLowerCase()
+      .replace(/[^a-z0-9]+/g, '-')
+      .replace(/^-+|-+$/g, '')
+      .slice(0, 48) || folder;
+
+  const storagePath = `${tournamentId}/${folder}/${Date.now()}-${Math.random().toString(36).slice(2, 8)}-${safeSlug}.${ext}`;
+  const encodedPath = storagePath
+    .split('/')
+    .map((segment) => encodeURIComponent(segment))
+    .join('/');
+  const uploadUrl = `${supabaseUrl.replace(/\/+$/, '')}/storage/v1/object/${AD_MEDIA_BUCKET}/${encodedPath}`;
+
+  onProgress?.(5);
+
+  try {
+    await new Promise<void>((resolve, reject) => {
+      const xhr = new XMLHttpRequest();
+      xhr.open('POST', uploadUrl, true);
+      xhr.setRequestHeader('Authorization', `Bearer ${accessToken}`);
+      xhr.setRequestHeader('apikey', supabaseAnonKey);
+      xhr.setRequestHeader('x-upsert', 'false');
+      xhr.setRequestHeader('Content-Type', mimeType);
+
+      xhr.upload.onprogress = (evt) => {
+        if (evt.lengthComputable && evt.total > 0) {
+          const pct = Math.max(8, Math.min(96, Math.round((evt.loaded / evt.total) * 95)));
+          onProgress?.(pct);
+        }
+      };
+
+      xhr.onload = () => {
+        if (xhr.status >= 200 && xhr.status < 300) {
+          onProgress?.(100);
+          resolve();
+        } else {
+          let msg = `Storage upload failed (${xhr.status})`;
+          try {
+            const parsed = JSON.parse(xhr.responseText) as { message?: string; error?: string };
+            msg = parsed.message || parsed.error || msg;
+          } catch {
+            // ignore non-json body
+          }
+          reject(new Error(msg));
+        }
+      };
+
+      xhr.onerror = () => {
+        reject(new Error('Network error while uploading file to backend storage.'));
+      };
+
+      xhr.send(file);
+    });
+
+    const { data: pubData } = client.storage.from(AD_MEDIA_BUCKET).getPublicUrl(storagePath);
+    return { publicUrl: pubData.publicUrl, usedDataUrlFallback: false };
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    const isMimeOrBucketErr = /mime|allowed|invalid|bucket/i.test(msg);
+    if (
+      folder === 'sounds' &&
+      isMimeOrBucketErr &&
+      file.size <= MAX_DATA_URL_AUDIO_FALLBACK_BYTES
+    ) {
+      const dataUrl = await readFileAsDataUrl(file);
+      onProgress?.(100);
+      return { publicUrl: dataUrl, usedDataUrlFallback: true };
+    }
+    if (folder === 'sounds' && /mime/i.test(msg)) {
+      throw new Error(
+        'Bucket does not allow audio MIME types yet (files >950 KB need supabase/migrations/006_media_audio_and_realtime.sql run in SQL Editor).'
+      );
+    }
+    if (/bucket.*not found/i.test(msg)) {
+      throw new Error(
+        'Storage bucket "ad-media" not found. Run supabase/migrations/005_ad_media_storage.sql and 006_media_audio_and_realtime.sql in Supabase SQL Editor.'
+      );
+    }
+    throw err;
+  }
+}
+
 export async function renameAdMedia(adId: string, newTitle: string): Promise<AdMediaItem> {
   const client = requireClient();
   const trimmed = newTitle.trim();

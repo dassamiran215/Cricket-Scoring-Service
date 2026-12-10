@@ -6,10 +6,13 @@ import {
   type ComputedInningsState,
   type DeliveryInput,
   type InningsRules,
+  type PlayerMatchPerformanceInput,
 } from '../engine/cricketEngine';
 import { computeKnockoutProgress, isKnockoutTournament } from '../engine/knockoutEngine';
 import { getSupabaseClient } from '../lib/supabase';
 import type {
+  BattingScorecardRow,
+  BowlingScorecardRow,
   Match,
   MatchDelivery,
   MatchEventType,
@@ -1396,4 +1399,64 @@ export async function recomputeTournamentStandings(tournament: Tournament): Prom
       .upsert(upsertRows, { onConflict: 'tournament_id,team_id' });
     if (error) throw error;
   }
+}
+
+export async function loadMatchMotmPerformances(
+  matchId: string,
+  playersById: Record<string, Player>
+): Promise<PlayerMatchPerformanceInput[]> {
+  const client = requireClient();
+  const [{ data: batRows, error: batErr }, { data: bowlRows, error: bowlErr }] = await Promise.all([
+    client.from('batting_scorecards').select('*').eq('match_id', matchId),
+    client.from('bowling_scorecards').select('*').eq('match_id', matchId),
+  ]);
+
+  if (batErr) throw batErr;
+  if (bowlErr) throw bowlErr;
+
+  const performances: PlayerMatchPerformanceInput[] = [];
+  const fielderCounts = new Map<string, number>();
+
+  for (const row of (batRows ?? []) as BattingScorecardRow[]) {
+    if (row.fielder_id) {
+      fielderCounts.set(row.fielder_id, (fielderCounts.get(row.fielder_id) ?? 0) + 1);
+    }
+    const played = row.balls_faced > 0 || row.runs > 0 || row.is_out || row.is_retired_hurt;
+    if (!played) continue;
+    const player = playersById[row.player_id];
+    performances.push({
+      playerId: row.player_id,
+      teamId: player?.team_id ?? '',
+      runs: row.runs,
+      ballsFaced: row.balls_faced,
+      fours: row.fours,
+      sixes: row.sixes,
+      isNotOut: !row.is_out,
+    });
+  }
+
+  for (const row of (bowlRows ?? []) as BowlingScorecardRow[]) {
+    const bowled = row.legal_balls > 0 || row.runs_conceded > 0 || row.wickets > 0;
+    if (!bowled) continue;
+    const player = playersById[row.player_id];
+    performances.push({
+      playerId: row.player_id,
+      teamId: player?.team_id ?? '',
+      wickets: row.wickets,
+      maidens: row.maidens,
+      legalBallsBowled: row.legal_balls,
+      runsConceded: row.runs_conceded,
+    });
+  }
+
+  for (const [fielderId, count] of fielderCounts.entries()) {
+    const player = playersById[fielderId];
+    performances.push({
+      playerId: fielderId,
+      teamId: player?.team_id ?? '',
+      fieldingDismissals: count,
+    });
+  }
+
+  return performances;
 }

@@ -395,6 +395,8 @@ export async function saveMatchSetupAndStart(
       fromMatchStart: true,
       statusCast: false,
       statusCastUpdatedAt: startedAtIso,
+      statsCastTab: null,
+      statsCastUpdatedAt: startedAtIso,
       finalistsReveal: null,
       finalistsRevealUpdatedAt: startedAtIso,
       championCelebration: null,
@@ -403,8 +405,10 @@ export async function saveMatchSetupAndStart(
       matchIntroBannerUpdatedAt: startedAtIso,
     };
 
-    void broadcastLedConfig(match.tournament_id, startLedCfg);
-    void broadcastLedConfig(match.id, startLedCfg);
+    await Promise.all([
+      broadcastLedConfig(match.tournament_id, startLedCfg),
+      broadcastLedConfig(match.id, startLedCfg),
+    ]).catch(() => {});
 
     await Promise.all([
       persistTournamentLedConfig(match.tournament_id, tRules, {
@@ -412,6 +416,8 @@ export async function saveMatchSetupAndStart(
         activeCastUpdatedAt: startedAtIso,
         statusCast: false,
         statusCastUpdatedAt: startedAtIso,
+        statsCastTab: null,
+        statsCastUpdatedAt: startedAtIso,
         finalistsReveal: null,
         finalistsRevealUpdatedAt: startedAtIso,
         championCelebration: null,
@@ -445,6 +451,7 @@ export async function saveMatchSetupAndStart(
             soundVolume: savedCfg.soundVolume,
             pinnedAt: startedAtIso,
             statusCast: false,
+            statsCastTab: null,
             finalistsReveal: null,
             championCelebration: null,
             matchIntroBanner: introBannerPayload,
@@ -484,6 +491,8 @@ export async function saveMatchSetupAndStart(
       fromMatchStart: true,
       statusCast: false,
       statusCastUpdatedAt: startedAtIso,
+      statsCastTab: null,
+      statsCastUpdatedAt: startedAtIso,
       finalistsReveal: null,
       finalistsRevealUpdatedAt: startedAtIso,
       championCelebration: null,
@@ -491,8 +500,10 @@ export async function saveMatchSetupAndStart(
       matchIntroBanner: introBannerPayload,
       matchIntroBannerUpdatedAt: startedAtIso,
     };
-    void broadcastLedConfig(match.tournament_id, fallbackCfg);
-    void broadcastLedConfig(match.id, fallbackCfg);
+    await Promise.all([
+      broadcastLedConfig(match.tournament_id, fallbackCfg),
+      broadcastLedConfig(match.id, fallbackCfg),
+    ]).catch(() => {});
 
     await client.from('match_events').insert([
       {
@@ -516,6 +527,7 @@ export async function saveMatchSetupAndStart(
           layout: 'tv',
           pinnedAt: startedAtIso,
           statusCast: false,
+          statsCastTab: null,
           finalistsReveal: null,
           championCelebration: null,
           matchIntroBanner: introBannerPayload,

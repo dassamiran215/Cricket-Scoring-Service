@@ -42,6 +42,29 @@ export function sanitizeHttpUrl(raw: string | undefined | null): string {
   throw new Error('Logo must be a valid PNG/JPG upload or an https:// / http:// image URL.');
 }
 
+export function sanitizeTournamentBannerUrl(raw: string | undefined | null): string {
+  const trimmed = (raw ?? '').trim();
+  if (!trimmed) return '';
+  if (/^\/?assets\/[a-zA-Z0-9_./-]+$/.test(trimmed)) {
+    return trimmed.replace(/^\/+/, '');
+  }
+  if (/^data:image\/(png|jpeg|jpg|webp|svg\+xml);base64,[a-zA-Z0-9+/=]+$/.test(trimmed)) {
+    if (trimmed.length > 980_000) {
+      throw new Error('Banner file is too large after compression. Use a smaller PNG/JPG/WebP.');
+    }
+    return trimmed;
+  }
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol === 'https:' || parsed.protocol === 'http:') {
+      return parsed.toString();
+    }
+  } catch {
+    // invalid URL
+  }
+  throw new Error('Banner must be a valid https:// URL or uploaded PNG/JPG/WebP/SVG image.');
+}
+
 export const FORMAT_PRESETS: Record<
   MatchFormat,
   { label: string; overs: number; maxPerBowler: number }
@@ -142,6 +165,7 @@ export interface CreateTournamentInput {
   pointsNoResult: number;
   formatMode?: 'league' | 'knockout';
   rulesSummary?: string;
+  bannerUrl?: string;
 }
 
 export async function createTournament(input: CreateTournamentInput): Promise<Tournament> {
@@ -149,9 +173,19 @@ export async function createTournament(input: CreateTournamentInput): Promise<To
   const userId = await getCurrentSessionUserId(client);
 
   const formatMode = input.formatMode ?? 'league';
+  const safeBannerUrl =
+    input.bannerUrl !== undefined ? sanitizeTournamentBannerUrl(input.bannerUrl) : undefined;
   const rulesJson: Record<string, unknown> = {
     ...(input.rulesSummary ? { notes: input.rulesSummary.trim() } : {}),
     formatMode,
+    ...(safeBannerUrl !== undefined
+      ? {
+          ledDisplay: {
+            tournamentBannerUrl: safeBannerUrl,
+            tournamentBannerUpdatedAt: new Date().toISOString(),
+          },
+        }
+      : {}),
     ...(formatMode === 'knockout'
       ? {
           knockout: {

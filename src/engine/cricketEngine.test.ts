@@ -1,8 +1,10 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
+  computeAutoMotm,
   computeMatchResult,
   computeNetRunRate,
+  computeSeriesMvpRanking,
   computeSuperOverResult,
   editDeliveryAndRecalculate,
   replayInnings,
@@ -386,4 +388,96 @@ test('5-over chase continues until target crossed or all 30 balls bowled, winnin
   assert.equal(shortChaseResult.winnerTeamId, 't1');
   assert.equal(shortChaseResult.summaryText, 'Borah Brothers won by 15 runs');
 });
+
+test('auto MOTM picks all-round / winning-side impact leader deterministically', () => {
+  const result = computeAutoMotm({
+    winnerTeamId: 't1',
+    performances: [
+      {
+        playerId: 'p-bat-loser',
+        teamId: 't2',
+        runs: 34,
+        ballsFaced: 18,
+        fours: 3,
+        sixes: 2,
+        isNotOut: false,
+      },
+      {
+        playerId: 'p-allrounder-winner',
+        teamId: 't1',
+        runs: 28,
+        ballsFaced: 12,
+        fours: 2,
+        sixes: 2,
+        isNotOut: true,
+        wickets: 2,
+        maidens: 0,
+        legalBallsBowled: 12,
+        runsConceded: 8,
+        fieldingDismissals: 1,
+      },
+      {
+        playerId: 'p-bowler-winner',
+        teamId: 't1',
+        wickets: 2,
+        maidens: 1,
+        legalBallsBowled: 12,
+        runsConceded: 7,
+      },
+    ],
+  });
+
+  assert.equal(result.recommended?.playerId, 'p-allrounder-winner');
+  assert.equal(result.ranked.length, 3);
+  assert.ok(result.ranked[0].impactPoints > result.ranked[1].impactPoints);
+  assert.ok(result.ranked[1].impactPoints > result.ranked[2].impactPoints);
+});
+
+test('series MVP ranking aggregates match stats and rewards MOTM awards', () => {
+  const ranked = computeSeriesMvpRanking([
+    {
+      playerId: 'p1',
+      teamId: 't1',
+      runs: 45,
+      ballsFaced: 20,
+      fours: 4,
+      sixes: 3,
+      notOut: true,
+      wickets: 1,
+      legalBallsBowled: 12,
+      runsConceded: 14,
+      motmAwards: 1,
+    },
+    {
+      playerId: 'p1',
+      teamId: 't1',
+      runs: 32,
+      ballsFaced: 15,
+      fours: 3,
+      sixes: 2,
+      wickets: 2,
+      legalBallsBowled: 12,
+      runsConceded: 10,
+      fieldingDismissals: 1,
+      motmAwards: 1,
+    },
+    {
+      playerId: 'p2',
+      teamId: 't2',
+      runs: 82,
+      ballsFaced: 40,
+      fours: 8,
+      sixes: 4,
+      motmAwards: 0,
+    },
+  ]);
+
+  assert.equal(ranked.length, 2);
+  assert.equal(ranked[0].playerId, 'p1');
+  assert.equal(ranked[0].runs, 77);
+  assert.equal(ranked[0].wickets, 3);
+  assert.equal(ranked[0].motmAwards, 2);
+  assert.ok(ranked[0].impactPoints > ranked[1].impactPoints);
+});
+
 

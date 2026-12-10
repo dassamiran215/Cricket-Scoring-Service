@@ -45,8 +45,19 @@ let ambienceStarting = false;
 let ambienceEnabledState = true;
 let ambienceVolumeState = 40;
 let adAudioSilencedState = false;
+let wheelAmbienceDuckedState = false;
+let customNoBallSoundUrl = '';
 let surgeUntilMs = 0;
 let surgeRestoreTimer: number | null = null;
+
+export function setCustomNoBallSoundUrl(url: string): void {
+  const cleaned = url.trim();
+  if (cleaned === customNoBallSoundUrl) return;
+  customNoBallSoundUrl = cleaned;
+  if (cleaned && sharedCtx) {
+    void fetchAndDecodeAudio(sharedCtx, cleaned);
+  }
+}
 
 type AudioBlockedListener = (blocked: boolean) => void;
 const audioBlockedListeners = new Set<AudioBlockedListener>();
@@ -115,6 +126,16 @@ function computeBaselineCrowdGain(volume: number): number {
   if (clamped <= 0) return 0.0001;
   const norm = clamped / 100;
   return 0.12 + Math.pow(norm, 1.05) * 0.78;
+}
+
+function computeEffectiveCrowdGain(volume: number): number {
+  const base = computeBaselineCrowdGain(volume);
+  return wheelAmbienceDuckedState ? Math.max(0.005, base * 0.14) : base;
+}
+
+function computeEffectiveFallbackVolume(volume: number): number {
+  const base = Math.max(0.05, Math.min(1, volume / 100));
+  return wheelAmbienceDuckedState ? Math.max(0.01, base * 0.14) : base;
 }
 
 function buildSeamlessCrowdLoop(ctx: AudioContext, buf: AudioBuffer): AudioBuffer {
@@ -267,7 +288,7 @@ function startFallbackBgAudio() {
     el.loop = true;
     fallbackBgAudio = el;
   }
-  fallbackBgAudio.volume = Math.max(0.05, Math.min(1, ambienceVolumeState / 100));
+  fallbackBgAudio.volume = computeEffectiveFallbackVolume(ambienceVolumeState);
   void fallbackBgAudio
     .play()
     .then(() => {
@@ -344,7 +365,7 @@ async function ensureAmbienceRunning(ctx: AudioContext): Promise<AmbienceNodes |
     const masterGain = ctx.createGain();
     masterGain.gain.setValueAtTime(0.0001, ctx.currentTime);
     masterGain.gain.setTargetAtTime(
-      computeBaselineCrowdGain(ambienceVolumeState),
+      computeEffectiveCrowdGain(ambienceVolumeState),
       ctx.currentTime,
       0.25
     );
@@ -399,13 +420,13 @@ export function setStadiumAmbience(params: { enabled: boolean; volume: number })
   }
 
   if (fallbackBgAudio) {
-    fallbackBgAudio.volume = Math.max(0.05, Math.min(1, ambienceVolumeState / 100));
+    fallbackBgAudio.volume = computeEffectiveFallbackVolume(ambienceVolumeState);
   }
 
   if (ambienceNodes && ambienceNodes.masterGain.context === ctx) {
     if (Date.now() >= surgeUntilMs) {
       ambienceNodes.masterGain.gain.setTargetAtTime(
-        computeBaselineCrowdGain(ambienceVolumeState),
+        computeEffectiveCrowdGain(ambienceVolumeState),
         ctx.currentTime,
         0.2
       );
@@ -414,6 +435,21 @@ export function setStadiumAmbience(params: { enabled: boolean; volume: number })
   } else {
     void ensureAmbienceRunning(ctx);
   }
+}
+
+export function setWheelAmbienceDuck(ducked: boolean): void {
+  wheelAmbienceDuckedState = ducked;
+  if (fallbackBgAudio) {
+    fallbackBgAudio.volume = computeEffectiveFallbackVolume(ambienceVolumeState);
+  }
+  const ctx = getAudioContext();
+  if (!ctx || !ambienceNodes || ambienceNodes.masterGain.context !== ctx) return;
+  ambienceNodes.masterGain.gain.cancelScheduledValues(ctx.currentTime);
+  ambienceNodes.masterGain.gain.setTargetAtTime(
+    computeEffectiveCrowdGain(ambienceVolumeState),
+    ctx.currentTime,
+    ducked ? 0.1 : 0.35
+  );
 }
 
 export function setAdAudioSilenced(silenced: boolean): void {
@@ -478,7 +514,7 @@ function scheduleCrowdGainModulation(
         return;
       }
       ambienceNodes.masterGain.gain.setTargetAtTime(
-        computeBaselineCrowdGain(ambienceVolumeState),
+        computeEffectiveCrowdGain(ambienceVolumeState),
         sharedCtx.currentTime,
         0.45
       );
@@ -583,13 +619,28 @@ export function playBroadcastSound(event: BroadcastSoundEvent, volume = ambience
         break;
       }
       case 'no_ball': {
-        // Slightly duck crowd temporarily so the "No ball" call is crystal clear
-        scheduleCrowdGainModulation(ctx, Math.max(0.02, baseCrowd * 0.35), 1400);
-        const nbBuf = await fetchAndDecodeAudio(ctx, TRACK_URLS.noBall);
-        if (nbBuf) {
-          playDecodedBuffer(ctx, nbBuf, Math.min(1.25, eventGain * 1.05));
+        // Strongly duck crowd temporarily so the stadium siren + No-Ball alert cuts through loud and clear
+        scheduleCrowdGainModulation(ctx, Math.max(0.005, baseCrowd * 0.12), 2300);
+
+        const activeCustomUrl = customNoBallSoundUrl.trim();
+        if (activeCustomUrl) {
+          const customBuf = await fetchAndDecodeAudio(ctx, activeCustomUrl);
+          if (customBuf) {
+            playDecodedBuffer(ctx, customBuf, Math.min(1.55, Math.max(1.15, eventGain * 1.32)));
+          } else {
+            playHtmlAudioFallback([activeCustomUrl], 1);
+          }
         } else {
-          playHtmlAudioFallback([TRACK_URLS.noBall], Math.min(1, eventGain));
+          // Loud dual-oscillator rising/falling stadium No-Ball siren + crisp voice call
+          playSynthesizedNoBallSiren(ctx, Math.min(1.55, Math.max(1.12, eventGain * 1.28)));
+          const nbBuf = await fetchAndDecodeAudio(ctx, TRACK_URLS.noBall);
+          if (nbBuf) {
+            playDecodedBuffer(ctx, nbBuf, Math.min(1.3, eventGain * 1.1), 0.24);
+          } else {
+            window.setTimeout(() => {
+              playHtmlAudioFallback([TRACK_URLS.noBall], Math.min(1, eventGain));
+            }, 240);
+          }
         }
         break;
       }
@@ -660,10 +711,10 @@ function resolveWheelEffectLevel(options?: {
     return null;
   }
   const rawVol =
-    options?.volume ?? (respectMute ? ambienceVolumeState : Math.max(55, ambienceVolumeState));
+    options?.volume ?? (respectMute ? Math.max(65, ambienceVolumeState) : Math.max(82, ambienceVolumeState));
   const clamped = Math.max(0, Math.min(100, rawVol));
   if (clamped <= 0) return null;
-  return 0.35 + (clamped / 100) * 0.65;
+  return 0.72 + (clamped / 100) * 0.96;
 }
 
 export function playWheelTickSound(
@@ -679,41 +730,41 @@ export function playWheelTickSound(
   const out = getMasterOutput(ctx);
   const now = ctx.currentTime;
 
-  // 1. Snappy mechanical peg-flapper click (wood/acrylic clack)
+  // 1. Louder snappy mechanical peg-flapper click (wood/acrylic clack)
   const osc = ctx.createOscillator();
   const oscGain = ctx.createGain();
   osc.type = 'triangle';
-  const startFreq = 760 + s * 420;
+  const startFreq = 780 + s * 440;
   osc.frequency.setValueAtTime(startFreq, now);
-  osc.frequency.exponentialRampToValueAtTime(190, now + 0.022);
+  osc.frequency.exponentialRampToValueAtTime(175, now + 0.026);
 
-  const clickGain = level * (0.28 + s * 0.14);
+  const clickGain = level * (0.48 + s * 0.24);
   oscGain.gain.setValueAtTime(0.0001, now);
   oscGain.gain.linearRampToValueAtTime(clickGain, now + 0.002);
-  oscGain.gain.exponentialRampToValueAtTime(0.0001, now + 0.024);
+  oscGain.gain.exponentialRampToValueAtTime(0.0001, now + 0.028);
 
   osc.connect(oscGain);
   oscGain.connect(out);
   osc.start(now);
-  osc.stop(now + 0.028);
+  osc.stop(now + 0.032);
 
   // 2. Micro noise snap for authentic mechanical ratchet crispness
   const noiseSrc = ctx.createBufferSource();
-  noiseSrc.buffer = getNoiseBurstBuffer(ctx, 0.018);
+  noiseSrc.buffer = getNoiseBurstBuffer(ctx, 0.02);
   const bp = ctx.createBiquadFilter();
   bp.type = 'bandpass';
-  bp.frequency.setValueAtTime(1450 + s * 950, now);
-  bp.Q.setValueAtTime(2.2, now);
+  bp.frequency.setValueAtTime(1450 + s * 980, now);
+  bp.Q.setValueAtTime(2.0, now);
 
   const noiseGain = ctx.createGain();
-  noiseGain.gain.setValueAtTime(level * 0.24, now);
-  noiseGain.gain.exponentialRampToValueAtTime(0.0001, now + 0.016);
+  noiseGain.gain.setValueAtTime(level * 0.42, now);
+  noiseGain.gain.exponentialRampToValueAtTime(0.0001, now + 0.018);
 
   noiseSrc.connect(bp);
   bp.connect(noiseGain);
   noiseGain.connect(out);
   noiseSrc.start(now);
-  noiseSrc.stop(now + 0.02);
+  noiseSrc.stop(now + 0.022);
 }
 
 export function playWheelSelectTing(options?: {
@@ -729,9 +780,9 @@ export function playWheelSelectTing(options?: {
     const out = getMasterOutput(ctx);
     const now = ctx.currentTime;
     const partials = [
-      { freq: 1318.51, gain: 0.38, decay: 1.15 }, // E6 bell
-      { freq: 1975.53, gain: 0.24, decay: 0.95 }, // B6 chime
-      { freq: 2637.02, gain: 0.14, decay: 0.72 }, // E7 shimmer
+      { freq: 1318.51, gain: 0.56, decay: 1.2 }, // E6 bell
+      { freq: 1975.53, gain: 0.36, decay: 1.0 }, // B6 chime
+      { freq: 2637.02, gain: 0.22, decay: 0.78 }, // E7 shimmer
     ];
 
     for (const p of partials) {
@@ -786,12 +837,12 @@ export function playCrackerCelebrationSound(options?: {
       boomOsc.frequency.setValueAtTime(145 - idx * 6, t0);
       boomOsc.frequency.exponentialRampToValueAtTime(36, t0 + 0.16);
       boomGain.gain.setValueAtTime(0.0001, t0);
-      boomGain.gain.linearRampToValueAtTime(level * 0.34, t0 + 0.008);
-      boomGain.gain.exponentialRampToValueAtTime(0.0001, t0 + 0.18);
+      boomGain.gain.linearRampToValueAtTime(level * 0.48, t0 + 0.008);
+      boomGain.gain.exponentialRampToValueAtTime(0.0001, t0 + 0.19);
       boomOsc.connect(boomGain);
       boomGain.connect(out);
       boomOsc.start(t0);
-      boomOsc.stop(t0 + 0.2);
+      boomOsc.stop(t0 + 0.21);
 
       // Sharp crackle burst + fizzle tail
       const crackSrc = ctx.createBufferSource();
@@ -801,8 +852,8 @@ export function playCrackerCelebrationSound(options?: {
       hp.frequency.setValueAtTime(1900 + (idx % 3) * 700, t0);
       const crackGain = ctx.createGain();
       crackGain.gain.setValueAtTime(0.0001, t0);
-      crackGain.gain.linearRampToValueAtTime(level * 0.32, t0 + 0.006);
-      crackGain.gain.exponentialRampToValueAtTime(level * 0.08, t0 + 0.07);
+      crackGain.gain.linearRampToValueAtTime(level * 0.46, t0 + 0.006);
+      crackGain.gain.exponentialRampToValueAtTime(level * 0.12, t0 + 0.07);
       crackGain.gain.exponentialRampToValueAtTime(0.0001, t0 + 0.23);
       crackSrc.connect(hp);
       hp.connect(crackGain);
@@ -819,7 +870,7 @@ export function playCrackerCelebrationSound(options?: {
         bp.type = 'bandpass';
         bp.frequency.setValueAtTime(3200 + m * 650, tm);
         const popG = ctx.createGain();
-        popG.gain.setValueAtTime(level * 0.18, tm);
+        popG.gain.setValueAtTime(level * 0.28, tm);
         popG.gain.exponentialRampToValueAtTime(0.0001, tm + 0.022);
         popSrc.connect(bp);
         bp.connect(popG);
@@ -835,4 +886,140 @@ export function playCrackerCelebrationSound(options?: {
   } else {
     fire();
   }
+}
+
+function playSynthesizedNoBallSiren(ctx: AudioContext, level: number): void {
+  const out = getMasterOutput(ctx);
+  const now = ctx.currentTime;
+
+  // 3 punchy rising/falling stadium alarm sweeps over ~1.45s
+  const pulses = [
+    { start: 0, dur: 0.44 },
+    { start: 0.49, dur: 0.44 },
+    { start: 0.98, dur: 0.5 },
+  ];
+
+  const bp = ctx.createBiquadFilter();
+  bp.type = 'bandpass';
+  bp.frequency.setValueAtTime(1150, now);
+  bp.Q.setValueAtTime(1.15, now);
+  bp.connect(out);
+
+  for (const p of pulses) {
+    const t0 = now + p.start;
+    const tPeak = t0 + p.dur * 0.56;
+    const tEnd = t0 + p.dur;
+
+    const oscMain = ctx.createOscillator();
+    oscMain.type = 'sawtooth';
+    oscMain.frequency.setValueAtTime(510, t0);
+    oscMain.frequency.exponentialRampToValueAtTime(980, tPeak);
+    oscMain.frequency.exponentialRampToValueAtTime(590, tEnd);
+
+    const oscSub = ctx.createOscillator();
+    oscSub.type = 'triangle';
+    oscSub.frequency.setValueAtTime(255, t0);
+    oscSub.frequency.exponentialRampToValueAtTime(490, tPeak);
+    oscSub.frequency.exponentialRampToValueAtTime(295, tEnd);
+
+    const env = ctx.createGain();
+    env.gain.setValueAtTime(0.0001, t0);
+    env.gain.linearRampToValueAtTime(Math.min(0.95, level * 0.62), t0 + 0.035);
+    env.gain.setValueAtTime(Math.min(0.95, level * 0.58), tEnd - 0.05);
+    env.gain.exponentialRampToValueAtTime(0.0001, tEnd);
+
+    oscMain.connect(env);
+    oscSub.connect(env);
+    env.connect(bp);
+
+    oscMain.start(t0);
+    oscSub.start(t0);
+    oscMain.stop(tEnd + 0.02);
+    oscSub.stop(tEnd + 0.02);
+  }
+}
+
+export function previewNoBallSirenSound(
+  urlOverride?: string,
+  volume = Math.max(85, ambienceVolumeState)
+): void {
+  const ctx = getAudioContext();
+  if (!ctx) return;
+
+  const fire = async () => {
+    const clampedVol = Math.max(25, Math.min(100, volume));
+    const gainLevel = 0.72 + (clampedVol / 100) * 0.68;
+    const customUrl = (urlOverride ?? customNoBallSoundUrl).trim();
+    if (customUrl) {
+      const buf = await fetchAndDecodeAudio(ctx, customUrl);
+      if (buf) {
+        playDecodedBuffer(ctx, buf, Math.min(1.5, gainLevel));
+      } else {
+        playHtmlAudioFallback([customUrl], Math.min(1, clampedVol / 100));
+      }
+      return;
+    }
+
+    playSynthesizedNoBallSiren(ctx, gainLevel);
+    const nbBuf = await fetchAndDecodeAudio(ctx, TRACK_URLS.noBall);
+    if (nbBuf) {
+      playDecodedBuffer(ctx, nbBuf, Math.min(1.25, gainLevel * 0.9), 0.24);
+    } else {
+      window.setTimeout(() => {
+        playHtmlAudioFallback([TRACK_URLS.noBall], 0.95);
+      }, 240);
+    }
+  };
+
+  if (ctx.state === 'suspended') {
+    void ctx.resume().then(() => void fire()).catch(() => {});
+  } else {
+    void fire();
+  }
+}
+
+export function playBroadcastTransitionSfx(volume = ambienceVolumeState): void {
+  if (!ambienceEnabledState || adAudioSilencedState || volume <= 0) return;
+  const ctx = getAudioContext();
+  if (!ctx || ctx.state !== 'running') return;
+
+  const out = getMasterOutput(ctx);
+  const now = ctx.currentTime;
+  const level = 0.35 + (Math.max(0, Math.min(100, volume)) / 100) * 0.55;
+
+  // Crisp broadcast whoosh sweep
+  const noiseSrc = ctx.createBufferSource();
+  noiseSrc.buffer = getNoiseBurstBuffer(ctx, 0.42);
+  const filter = ctx.createBiquadFilter();
+  filter.type = 'bandpass';
+  filter.Q.setValueAtTime(2.6, now);
+  filter.frequency.setValueAtTime(260, now);
+  filter.frequency.exponentialRampToValueAtTime(2800, now + 0.19);
+  filter.frequency.exponentialRampToValueAtTime(620, now + 0.4);
+
+  const noiseGain = ctx.createGain();
+  noiseGain.gain.setValueAtTime(0.0001, now);
+  noiseGain.gain.linearRampToValueAtTime(level * 0.45, now + 0.14);
+  noiseGain.gain.exponentialRampToValueAtTime(0.0001, now + 0.42);
+
+  noiseSrc.connect(filter);
+  filter.connect(noiseGain);
+  noiseGain.connect(out);
+  noiseSrc.start(now);
+  noiseSrc.stop(now + 0.44);
+
+  // Subtle low sub punch
+  const subOsc = ctx.createOscillator();
+  const subGain = ctx.createGain();
+  subOsc.type = 'sine';
+  subOsc.frequency.setValueAtTime(140, now + 0.04);
+  subOsc.frequency.exponentialRampToValueAtTime(42, now + 0.24);
+  subGain.gain.setValueAtTime(0.0001, now + 0.04);
+  subGain.gain.linearRampToValueAtTime(level * 0.38, now + 0.06);
+  subGain.gain.exponentialRampToValueAtTime(0.0001, now + 0.26);
+
+  subOsc.connect(subGain);
+  subGain.connect(out);
+  subOsc.start(now + 0.04);
+  subOsc.stop(now + 0.28);
 }

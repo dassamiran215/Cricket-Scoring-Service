@@ -115,14 +115,20 @@ test('lottery wheel step-by-step assigns Lucky Byes first, then random pairs for
   assert.equal(draw.status, 'spinning_byes');
 
   const pairs: { teamAId: string; teamBId: string }[] = [];
+  let spinSteps = 0;
   while (draw.status !== 'completed') {
     const res = applyWheelSpinStep(draw, 0);
+    spinSteps += 1;
     draw = res.nextDraw;
     if (res.completedPair) {
       pairs.push(res.completedPair);
     }
+    if (res.autoPairedFinalTwo) {
+      pairs.push(res.autoPairedFinalTwo);
+    }
   }
 
+  assert.equal(spinSteps, 4); // 2 byes + 2 spins for Match 1 -> last 2 teams auto-paired!
   assert.equal(draw.byeTeamIds.length, 2);
   assert.equal(pairs.length, 2);
   assert.equal(draw.remainingTeamIds.length, 0);
@@ -131,6 +137,26 @@ test('lottery wheel step-by-step assigns Lucky Byes first, then random pairs for
     ...pairs.flatMap((p) => [p.teamAId, p.teamBId]),
   ]);
   assert.equal(allPlaced.size, 6);
+});
+
+test('8-team wheel draw automatically pairs the final 2 remaining teams without extra spins', () => {
+  const pool = ['t1', 't2', 't3', 't4', 't5', 't6', 't7', 't8'];
+  let draw = createInitialWheelDraw({ roundNumber: 2, poolTeamIds: pool });
+  let spinSteps = 0;
+  let finalAutoPair: { teamAId: string; teamBId: string } | null = null;
+  while (draw.status !== 'completed') {
+    const res = applyWheelSpinStep(draw, 0);
+    spinSteps += 1;
+    draw = res.nextDraw;
+    if (res.autoPairedFinalTwo) {
+      finalAutoPair = res.autoPairedFinalTwo;
+    }
+  }
+
+  assert.equal(spinSteps, 6); // 3 matches spun (6 spins) -> final 2 teams paired automatically as Match 4
+  assert.equal(draw.pairedMatches.length, 4);
+  assert.ok(finalAutoPair);
+  assert.deepEqual(finalAutoPair, { teamAId: 't7', teamBId: 't8' });
 });
 
 test('rolling Round 1 allows starting with 2 teams and locks additions once Round 2 starts', () => {

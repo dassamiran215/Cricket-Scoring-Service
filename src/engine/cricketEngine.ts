@@ -890,3 +890,298 @@ export function computeNetRunRate(params: {
   const againstRate = ballsBowled > 0 ? (runsConceded * 6) / ballsBowled : 0;
   return Math.round((forRate - againstRate + Number.EPSILON) * 10000) / 10000;
 }
+
+export interface PlayerMatchPerformanceInput {
+  playerId: string;
+  teamId: string;
+  runs?: number;
+  ballsFaced?: number;
+  fours?: number;
+  sixes?: number;
+  isNotOut?: boolean;
+  wickets?: number;
+  maidens?: number;
+  legalBallsBowled?: number;
+  runsConceded?: number;
+  fieldingDismissals?: number;
+}
+
+export interface AutoMotmCandidate {
+  playerId: string;
+  teamId: string;
+  impactPoints: number;
+  runs: number;
+  ballsFaced: number;
+  fours: number;
+  sixes: number;
+  wickets: number;
+  runsConceded: number;
+  legalBallsBowled: number;
+  fieldingDismissals: number;
+}
+
+export function computePlayerMatchImpactPoints(
+  stat: {
+    runs: number;
+    ballsFaced: number;
+    fours: number;
+    sixes: number;
+    notOutInnings: number;
+    wickets: number;
+    maidens: number;
+    legalBallsBowled: number;
+    runsConceded: number;
+    fieldingDismissals: number;
+  },
+  isWinningSide: boolean
+): number {
+  let pts = 0;
+
+  // Batting contribution
+  pts += stat.runs;
+  pts += stat.fours * 1;
+  pts += stat.sixes * 2;
+  if (stat.runs >= 100) pts += 24;
+  else if (stat.runs >= 50) pts += 16;
+  else if (stat.runs >= 30) pts += 8;
+  if (stat.notOutInnings > 0 && stat.runs >= 12) pts += 4;
+  if (stat.ballsFaced >= 6) {
+    const sr = (stat.runs * 100) / stat.ballsFaced;
+    if (sr >= 180) pts += 10;
+    else if (sr >= 140) pts += 6;
+    else if (sr < 80) pts -= 4;
+  }
+
+  // Bowling contribution
+  pts += stat.wickets * 25;
+  pts += stat.maidens * 10;
+  if (stat.wickets >= 4) pts += 14;
+  else if (stat.wickets >= 3) pts += 9;
+  else if (stat.wickets >= 2) pts += 4;
+  if (stat.legalBallsBowled >= 6) {
+    const econ = (stat.runsConceded * 6) / stat.legalBallsBowled;
+    if (econ <= 5) pts += 12;
+    else if (econ <= 7.5) pts += 6;
+    else if (econ >= 12) pts -= 5;
+  }
+
+  // Fielding & Winning side bonus
+  pts += stat.fieldingDismissals * 10;
+  if (isWinningSide) pts += 12;
+
+  return Math.round(pts * 10) / 10;
+}
+
+export function computeAutoMotm(params: {
+  performances: PlayerMatchPerformanceInput[];
+  winnerTeamId: string | null;
+}): {
+  recommended: AutoMotmCandidate | null;
+  ranked: AutoMotmCandidate[];
+} {
+  const agg = new Map<
+    string,
+    {
+      teamId: string;
+      runs: number;
+      ballsFaced: number;
+      fours: number;
+      sixes: number;
+      notOutInnings: number;
+      wickets: number;
+      maidens: number;
+      legalBallsBowled: number;
+      runsConceded: number;
+      fieldingDismissals: number;
+    }
+  >();
+
+  for (const row of params.performances) {
+    if (!row.playerId) continue;
+    const cur = agg.get(row.playerId) ?? {
+      teamId: row.teamId,
+      runs: 0,
+      ballsFaced: 0,
+      fours: 0,
+      sixes: 0,
+      notOutInnings: 0,
+      wickets: 0,
+      maidens: 0,
+      legalBallsBowled: 0,
+      runsConceded: 0,
+      fieldingDismissals: 0,
+    };
+    if (!cur.teamId && row.teamId) cur.teamId = row.teamId;
+    cur.runs += row.runs ?? 0;
+    cur.ballsFaced += row.ballsFaced ?? 0;
+    cur.fours += row.fours ?? 0;
+    cur.sixes += row.sixes ?? 0;
+    if (row.isNotOut) cur.notOutInnings += 1;
+    cur.wickets += row.wickets ?? 0;
+    cur.maidens += row.maidens ?? 0;
+    cur.legalBallsBowled += row.legalBallsBowled ?? 0;
+    cur.runsConceded += row.runsConceded ?? 0;
+    cur.fieldingDismissals += row.fieldingDismissals ?? 0;
+    agg.set(row.playerId, cur);
+  }
+
+  const ranked: AutoMotmCandidate[] = [];
+  for (const [playerId, st] of agg.entries()) {
+    const participated =
+      st.runs > 0 ||
+      st.ballsFaced > 0 ||
+      st.wickets > 0 ||
+      st.legalBallsBowled > 0 ||
+      st.fieldingDismissals > 0;
+    if (!participated) continue;
+    const isWinner = Boolean(params.winnerTeamId && st.teamId === params.winnerTeamId);
+    ranked.push({
+      playerId,
+      teamId: st.teamId,
+      impactPoints: computePlayerMatchImpactPoints(st, isWinner),
+      runs: st.runs,
+      ballsFaced: st.ballsFaced,
+      fours: st.fours,
+      sixes: st.sixes,
+      wickets: st.wickets,
+      runsConceded: st.runsConceded,
+      legalBallsBowled: st.legalBallsBowled,
+      fieldingDismissals: st.fieldingDismissals,
+    });
+  }
+
+  ranked.sort(
+    (a, b) =>
+      b.impactPoints - a.impactPoints ||
+      b.runs + b.wickets * 22 - (a.runs + a.wickets * 22) ||
+      b.runs - a.runs ||
+      b.wickets - a.wickets ||
+      a.runsConceded - b.runsConceded
+  );
+
+  return {
+    recommended: ranked[0] ?? null,
+    ranked,
+  };
+}
+
+export interface SeriesMvpInputRow {
+  playerId: string;
+  teamId: string;
+  runs?: number;
+  ballsFaced?: number;
+  fours?: number;
+  sixes?: number;
+  notOut?: boolean;
+  wickets?: number;
+  maidens?: number;
+  legalBallsBowled?: number;
+  runsConceded?: number;
+  fieldingDismissals?: number;
+  motmAwards?: number;
+}
+
+export interface SeriesMvpCandidate {
+  playerId: string;
+  teamId: string;
+  impactPoints: number;
+  runs: number;
+  ballsFaced: number;
+  fours: number;
+  sixes: number;
+  wickets: number;
+  maidens: number;
+  legalBallsBowled: number;
+  runsConceded: number;
+  fieldingDismissals: number;
+  motmAwards: number;
+}
+
+export function computeSeriesMvpRanking(rows: SeriesMvpInputRow[]): SeriesMvpCandidate[] {
+  const agg = new Map<string, Omit<SeriesMvpCandidate, 'impactPoints' | 'playerId'> & { notOuts: number }>();
+
+  for (const r of rows) {
+    if (!r.playerId) continue;
+    const cur = agg.get(r.playerId) ?? {
+      teamId: r.teamId,
+      runs: 0,
+      ballsFaced: 0,
+      fours: 0,
+      sixes: 0,
+      notOuts: 0,
+      wickets: 0,
+      maidens: 0,
+      legalBallsBowled: 0,
+      runsConceded: 0,
+      fieldingDismissals: 0,
+      motmAwards: 0,
+    };
+    if (!cur.teamId && r.teamId) cur.teamId = r.teamId;
+    cur.runs += r.runs ?? 0;
+    cur.ballsFaced += r.ballsFaced ?? 0;
+    cur.fours += r.fours ?? 0;
+    cur.sixes += r.sixes ?? 0;
+    if (r.notOut) cur.notOuts += 1;
+    cur.wickets += r.wickets ?? 0;
+    cur.maidens += r.maidens ?? 0;
+    cur.legalBallsBowled += r.legalBallsBowled ?? 0;
+    cur.runsConceded += r.runsConceded ?? 0;
+    cur.fieldingDismissals += r.fieldingDismissals ?? 0;
+    cur.motmAwards += r.motmAwards ?? 0;
+    agg.set(r.playerId, cur);
+  }
+
+  const ranked: SeriesMvpCandidate[] = [];
+  for (const [playerId, st] of agg.entries()) {
+    const participated =
+      st.runs > 0 ||
+      st.ballsFaced > 0 ||
+      st.wickets > 0 ||
+      st.legalBallsBowled > 0 ||
+      st.fieldingDismissals > 0 ||
+      st.motmAwards > 0;
+    if (!participated) continue;
+
+    const basePts = computePlayerMatchImpactPoints(
+      {
+        runs: st.runs,
+        ballsFaced: st.ballsFaced,
+        fours: st.fours,
+        sixes: st.sixes,
+        notOutInnings: st.notOuts,
+        wickets: st.wickets,
+        maidens: st.maidens,
+        legalBallsBowled: st.legalBallsBowled,
+        runsConceded: st.runsConceded,
+        fieldingDismissals: st.fieldingDismissals,
+      },
+      false
+    );
+    const impactPoints = Math.round((basePts + st.motmAwards * 25) * 10) / 10;
+
+    ranked.push({
+      playerId,
+      teamId: st.teamId,
+      impactPoints,
+      runs: st.runs,
+      ballsFaced: st.ballsFaced,
+      fours: st.fours,
+      sixes: st.sixes,
+      wickets: st.wickets,
+      maidens: st.maidens,
+      legalBallsBowled: st.legalBallsBowled,
+      runsConceded: st.runsConceded,
+      fieldingDismissals: st.fieldingDismissals,
+      motmAwards: st.motmAwards,
+    });
+  }
+
+  ranked.sort(
+    (a, b) =>
+      b.impactPoints - a.impactPoints ||
+      b.motmAwards - a.motmAwards ||
+      b.runs + b.wickets * 22 - (a.runs + a.wickets * 22)
+  );
+  return ranked;
+}
+

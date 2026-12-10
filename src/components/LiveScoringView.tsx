@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ArrowLeft,
   ArrowLeftRight,
+  Award,
   BarChart3,
   Check,
   CheckCircle2,
@@ -19,9 +20,11 @@ import {
   VolumeX,
 } from 'lucide-react';
 import {
+  computeAutoMotm,
   computeMatchResult,
   computeSuperOverResult,
   replayInnings,
+  type AutoMotmCandidate,
   type DeliveryInput,
 } from '../engine/cricketEngine';
 import { isKnockoutTournament } from '../engine/knockoutEngine';
@@ -32,25 +35,32 @@ import {
   broadcastLedConfig,
   buildLedScreenUrl,
   buildTournamentCastUrl,
+  cancelAwardsCast,
+  cancelStatsCast,
   cancelStatusCast,
   dismissChampionCelebration,
   dismissFinalistsReveal,
   dismissMatchIntroBanner,
+  parseAwardsCast,
   parseChampionCelebration,
   parseFinalistsReveal,
   parseMatchIntroBanner,
+  parseStatsCastTab,
   parseTournamentLedConfig,
   persistTournamentLedConfig,
   pinMatchToTournamentCast,
   subscribeLedConfig,
+  triggerAwardsCast,
   triggerStatusCast,
   updateMatchLedLayout,
   type ActiveAdTakeover,
+  type AwardsCastState,
   type ChampionCelebrationState,
   type FinalistsRevealState,
   type LedDisplayScale,
   type LedScreenType,
   type MatchIntroBannerState,
+  type StatsCastTab,
 } from '../services/publicDisplayService';
 import { LedRemoteControl } from './LedRemoteControl';
 import { PushAdModal } from './PushAdModal';
@@ -60,6 +70,7 @@ import {
   endInningsManually,
   finalizeMatchAndStandings,
   loadLiveMatchBundle,
+  loadMatchMotmPerformances,
   recordDeliveryInDb,
   startSecondInnings,
   startSuperOverInnings1,
@@ -187,13 +198,20 @@ export function LiveScoringView({ matchId, onExit }: LiveScoringViewProps) {
   const [showPushAdModal, setShowPushAdModal] = useState(false);
   const [cancellingAd, setCancellingAd] = useState(false);
   const [statusCast, setStatusCast] = useState(false);
+  const [statsCastTab, setStatsCastTab] = useState<StatsCastTab | null>(null);
   const [finalistsReveal, setFinalistsReveal] = useState<FinalistsRevealState | null>(null);
   const [championCelebration, setChampionCelebration] =
     useState<ChampionCelebrationState | null>(null);
   const [matchIntroBanner, setMatchIntroBanner] = useState<MatchIntroBannerState | null>(null);
+  const [awardsCast, setAwardsCast] = useState<AwardsCastState | null>(null);
   const [castingStatusBusy, setCastingStatusBusy] = useState(false);
+  const [cancellingStatsCast, setCancellingStatsCast] = useState(false);
   const [goingLiveBusy, setGoingLiveBusy] = useState(false);
   const [dismissingOverlay, setDismissingOverlay] = useState<'finalists' | 'champion' | null>(null);
+  const [dismissingAwards, setDismissingAwards] = useState(false);
+  const [autoMotmCandidate, setAutoMotmCandidate] = useState<AutoMotmCandidate | null>(null);
+  const [castingMotmBusy, setCastingMotmBusy] = useState(false);
+  const manualPotmEditedRef = useRef<boolean>(false);
   const autoCastSyncedForMatchRef = useRef<string | null>(null);
 
   const loadData = useCallback(async () => {
@@ -211,9 +229,15 @@ export function LiveScoringView({ matchId, onExit }: LiveScoringViewProps) {
       setSoundVolume(savedLed.soundVolume);
       setActiveAd(savedLed.activeAd);
       setStatusCast(savedLed.statusCast);
+      setStatsCastTab(savedLed.statsCastTab);
       setFinalistsReveal(savedLed.finalistsReveal);
       setChampionCelebration(savedLed.championCelebration);
       setMatchIntroBanner(savedLed.matchIntroBanner);
+      setAwardsCast(savedLed.awardsCast);
+
+      if (data.match.player_of_match_id && !manualPotmEditedRef.current) {
+        setPotmId(data.match.player_of_match_id);
+      }
 
       if (data.activeInnings?.current_bowler_id) {
         setSelectedBowlerId(data.activeInnings.current_bowler_id);
@@ -240,6 +264,9 @@ export function LiveScoringView({ matchId, onExit }: LiveScoringViewProps) {
       if (typeof cfg.statusCast === 'boolean') {
         setStatusCast(cfg.statusCast);
       }
+      if ('statsCastTab' in cfg) {
+        setStatsCastTab(parseStatsCastTab(cfg.statsCastTab));
+      }
       if ('finalistsReveal' in cfg) {
         setFinalistsReveal(parseFinalistsReveal(cfg.finalistsReveal));
       }
@@ -248,6 +275,9 @@ export function LiveScoringView({ matchId, onExit }: LiveScoringViewProps) {
       }
       if ('matchIntroBanner' in cfg) {
         setMatchIntroBanner(parseMatchIntroBanner(cfg.matchIntroBanner));
+      }
+      if ('awardsCast' in cfg) {
+        setAwardsCast(parseAwardsCast(cfg.awardsCast));
       }
     });
     return () => unsub();
@@ -262,6 +292,7 @@ export function LiveScoringView({ matchId, onExit }: LiveScoringViewProps) {
         setLedLayout(targetLayout);
         void updateMatchLedLayout(bundle.match.id, targetLayout).catch(() => {});
       }
+      setMatchIntroBanner(null);
       autoCastSyncedForMatchRef.current = bundle.match.id;
       void pinMatchToTournamentCast({
         tournamentId: bundle.tournament.id,
@@ -273,6 +304,7 @@ export function LiveScoringView({ matchId, onExit }: LiveScoringViewProps) {
           soundEnabled,
           soundVolume,
           layout: targetLayout,
+          matchIntroBanner: null,
         },
       }).catch(() => {});
     },
@@ -406,6 +438,64 @@ export function LiveScoringView({ matchId, onExit }: LiveScoringViewProps) {
       }
     }
   }, [bundle, state?.isCompleted]);
+
+  // Auto-select Man of the Match across all innings as soon as the match finishes
+  useEffect(() => {
+    if (!bundle || !state || !bundle.activeInnings) return;
+    if (!state.isCompleted) return;
+    const innNum = bundle.activeInnings.innings_number;
+    const inn1 = bundle.inningsList.find((i) => i.innings_number === 1);
+    const isEndOfMatch =
+      (innNum === 2 && inn1 && state.totalRuns !== inn1.total_runs) ||
+      innNum === 4;
+    if (!isEndOfMatch) return;
+
+    const inn1WinnerCheck =
+      inn1
+        ? computeMatchResult({
+            team1Id: inn1.batting_team_id,
+            team1Name: inn1.batting_team_id === bundle.teamA.id ? bundle.teamA.name : bundle.teamB.name,
+            team1Runs: inn1.total_runs,
+            team2Id: bundle.activeInnings.batting_team_id,
+            team2Name:
+              bundle.activeInnings.batting_team_id === bundle.teamA.id
+                ? bundle.teamA.name
+                : bundle.teamB.name,
+            team2Runs: state.totalRuns,
+            team2Wickets: state.wickets,
+            playersPerSide: bundle.match.players_per_side,
+          })
+        : null;
+    const resolvedWinnerId =
+      innNum === 2
+        ? inn1WinnerCheck?.winnerTeamId ?? null
+        : tieBreakWinnerId || bundle.match.winner_team_id || null;
+
+    let cancelled = false;
+    void loadMatchMotmPerformances(bundle.match.id, bundle.playersById)
+      .then((performances) => {
+        if (cancelled) return;
+        const { recommended } = computeAutoMotm({
+          performances,
+          winnerTeamId: resolvedWinnerId,
+        });
+        setAutoMotmCandidate(recommended);
+        if (recommended && !manualPotmEditedRef.current && !bundle.match.player_of_match_id) {
+          setPotmId((prev) => prev || recommended.playerId);
+        }
+      })
+      .catch(() => {});
+
+    return () => {
+      cancelled = true;
+    };
+  }, [
+    bundle,
+    state?.isCompleted,
+    state?.totalRuns,
+    state?.wickets,
+    tieBreakWinnerId,
+  ]);
 
   // Realtime sync across multiple scoring/viewing devices
   useEffect(() => {
@@ -805,16 +895,18 @@ export function LiveScoringView({ matchId, onExit }: LiveScoringViewProps) {
             }
           : i
       );
+      const selectedMotmId = potmId || autoMotmCandidate?.playerId || null;
       await finalizeMatchAndStandings({
         tournament: bundle.tournament,
         match: bundle.match,
         teamA: bundle.teamA,
         teamB: bundle.teamB,
         inningsList: updatedInningsList,
-        playerOfMatchId: potmId || null,
+        playerOfMatchId: selectedMotmId,
         tieBreakerWinnerId: tieBreakWinnerId || null,
         tieBreakerReason: tieBreakReason,
       });
+      setMatchIntroBanner(null);
       void pinMatchToTournamentCast({
         tournamentId: bundle.tournament.id,
         matchId: bundle.match.id,
@@ -825,6 +917,7 @@ export function LiveScoringView({ matchId, onExit }: LiveScoringViewProps) {
           soundEnabled,
           soundVolume,
           layout: 'result',
+          matchIntroBanner: null,
         },
       }).catch(() => {});
       setLedLayout('result');
@@ -1007,9 +1100,7 @@ export function LiveScoringView({ matchId, onExit }: LiveScoringViewProps) {
                 type="button"
                 onClick={() => {
                   setLedLayout(mode.id);
-                  if (isIntroBannerShowing) {
-                    setMatchIntroBanner(null);
-                  }
+                  setMatchIntroBanner(null);
                   void pinMatchToTournamentCast({
                     tournamentId: tournament.id,
                     matchId: match.id,
@@ -1020,7 +1111,7 @@ export function LiveScoringView({ matchId, onExit }: LiveScoringViewProps) {
                       soundEnabled,
                       soundVolume,
                       layout: mode.id,
-                      ...(isIntroBannerShowing ? { matchIntroBanner: null } : {}),
+                      matchIntroBanner: null,
                     },
                   }).catch(() => {});
                   void updateMatchLedLayout(match.id, mode.id).catch((err) => {
@@ -1262,6 +1353,7 @@ export function LiveScoringView({ matchId, onExit }: LiveScoringViewProps) {
                     rulesJson: tournament.rules_json,
                   });
                   setStatusCast(true);
+                  setStatsCastTab(null);
                   if (nextRules) {
                     setBundle((prev) =>
                       prev ? { ...prev, tournament: { ...prev.tournament, rules_json: nextRules } } : null
@@ -1287,6 +1379,36 @@ export function LiveScoringView({ matchId, onExit }: LiveScoringViewProps) {
             )}
             {castingStatusBusy ? 'Updating...' : statusCast ? 'Cancel Status' : 'Cast Status'}
           </button>
+          {statsCastTab && (
+            <button
+              type="button"
+              disabled={cancellingStatsCast}
+              onClick={async () => {
+                setCancellingStatsCast(true);
+                try {
+                  const { nextRules } = await cancelStatsCast({
+                    tournamentId: tournament.id,
+                    matchId: match.id,
+                    rulesJson: tournament.rules_json,
+                  });
+                  setStatsCastTab(null);
+                  if (nextRules) {
+                    setBundle((prev) =>
+                      prev ? { ...prev, tournament: { ...prev.tournament, rules_json: nextRules } } : null
+                    );
+                  }
+                } catch (err) {
+                  setError(formatErrorMessage(err, 'Unable to stop Stats cast on LED screen.'));
+                } finally {
+                  setCancellingStatsCast(false);
+                }
+              }}
+              className="inline-flex min-h-[34px] items-center gap-1.5 rounded-lg bg-emerald-500 px-3 text-xs font-extrabold text-slate-950 hover:bg-emerald-400 disabled:opacity-60 whitespace-nowrap"
+            >
+              <Square className="h-3 w-3 fill-current" />
+              {cancellingStatsCast ? 'Stopping...' : `Stop Stats (${statsCastTab.toUpperCase()})`}
+            </button>
+          )}
           {finalistsReveal && (
             <button
               type="button"
@@ -1341,6 +1463,34 @@ export function LiveScoringView({ matchId, onExit }: LiveScoringViewProps) {
             >
               <Trophy className="h-3.5 w-3.5" />
               {dismissingOverlay === 'champion' ? 'Stopping...' : 'End Celebration'}
+            </button>
+          )}
+          {awardsCast && (
+            <button
+              type="button"
+              disabled={dismissingAwards}
+              onClick={async () => {
+                setDismissingAwards(true);
+                try {
+                  const { nextRules } = await cancelAwardsCast({
+                    tournamentId: tournament.id,
+                    matchId: match.id,
+                    rulesJson: tournament.rules_json,
+                  });
+                  setAwardsCast(null);
+                  if (nextRules) {
+                    setBundle((prev) =>
+                      prev ? { ...prev, tournament: { ...prev.tournament, rules_json: nextRules } } : null
+                    );
+                  }
+                } finally {
+                  setDismissingAwards(false);
+                }
+              }}
+              className="inline-flex min-h-[34px] items-center gap-1.5 rounded-lg bg-amber-400 px-3 text-xs font-extrabold text-slate-950 hover:bg-amber-300 disabled:opacity-60 whitespace-nowrap"
+            >
+              <Award className="h-3.5 w-3.5" />
+              {dismissingAwards ? 'Hiding...' : 'Hide Awards'}
             </button>
           )}
           <button
@@ -1907,19 +2057,152 @@ export function LiveScoringView({ matchId, onExit }: LiveScoringViewProps) {
               </div>
             )}
 
-            <div>
-              <label className="mb-1 block text-xs font-medium text-slate-300">
-                Player of the Match (Optional)
-              </label>
+            <div className="space-y-2">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <label className="flex items-center gap-2 text-xs font-medium text-slate-300">
+                  <span>Player of the Match</span>
+                  {autoMotmCandidate && potmId === autoMotmCandidate.playerId && (
+                    <span className="inline-flex items-center gap-1 rounded-md border border-emerald-400/40 bg-emerald-500/15 px-2 py-0.5 text-[10px] font-bold uppercase tracking-wider text-emerald-300">
+                      <Award className="h-3 w-3" />
+                      Auto-Selected
+                    </span>
+                  )}
+                </label>
+
+                {(potmId || autoMotmCandidate?.playerId) && (
+                  <button
+                    type="button"
+                    disabled={castingMotmBusy}
+                    onClick={async () => {
+                      const targetPlayerId = potmId || autoMotmCandidate?.playerId || '';
+                      const targetPlayer = playersById[targetPlayerId];
+                      if (!targetPlayer) return;
+                      const pTeam = targetPlayer.team_id === teamA.id ? teamA : teamB;
+                      setCastingMotmBusy(true);
+                      try {
+                        if (awardsCast?.kind === 'motm' && awardsCast.matchId === match.id) {
+                          const { nextRules } = await cancelAwardsCast({
+                            tournamentId: tournament.id,
+                            matchId: match.id,
+                            rulesJson: tournament.rules_json,
+                          });
+                          setAwardsCast(null);
+                          if (nextRules) {
+                            setBundle((prev) =>
+                              prev
+                                ? { ...prev, tournament: { ...prev.tournament, rules_json: nextRules } }
+                                : null
+                            );
+                          }
+                        } else {
+                          const statParts: string[] = [];
+                          if (autoMotmCandidate && autoMotmCandidate.playerId === targetPlayer.id) {
+                            if (autoMotmCandidate.runs > 0 || autoMotmCandidate.ballsFaced > 0) {
+                              statParts.push(
+                                `${autoMotmCandidate.runs} (${autoMotmCandidate.ballsFaced})`
+                              );
+                            }
+                            if (autoMotmCandidate.wickets > 0 || autoMotmCandidate.legalBallsBowled > 0) {
+                              statParts.push(
+                                `${autoMotmCandidate.wickets}/${autoMotmCandidate.runsConceded}`
+                              );
+                            }
+                            if (autoMotmCandidate.fieldingDismissals > 0) {
+                              statParts.push(`${autoMotmCandidate.fieldingDismissals} catches`);
+                            }
+                          }
+                          const { awardsCast: nextAwards, nextRules } = await triggerAwardsCast({
+                            tournamentId: tournament.id,
+                            matchId: match.id,
+                            rulesJson: tournament.rules_json,
+                            awardsCast: {
+                              kind: 'motm',
+                              title: 'Man of the Match',
+                              subtitle: `Match ${match.match_number} · ${chaseSummary?.summaryText ?? `${teamA.short_code} vs ${teamB.short_code}`}`,
+                              matchId: match.id,
+                              primary: {
+                                playerId: targetPlayer.id,
+                                playerName: targetPlayer.full_name,
+                                teamId: pTeam.id,
+                                teamName: pTeam.name,
+                                teamShortCode: pTeam.short_code,
+                                teamLogoUrl: pTeam.logo_url || '',
+                                teamColor: pTeam.primary_color || '#f59e0b',
+                                photoUrl: targetPlayer.photo_url || '',
+                                headlineStat: statParts[0] || targetPlayer.role || 'Match Winner',
+                                subStat: statParts.slice(1).join(' · ') || `${pTeam.name}`,
+                                impactPoints:
+                                  autoMotmCandidate?.playerId === targetPlayer.id
+                                    ? autoMotmCandidate.impactPoints
+                                    : undefined,
+                              },
+                              castedAt: new Date().toISOString(),
+                            },
+                          });
+                          setAwardsCast(nextAwards);
+                          if (nextRules) {
+                            setBundle((prev) =>
+                              prev
+                                ? { ...prev, tournament: { ...prev.tournament, rules_json: nextRules } }
+                                : null
+                            );
+                          }
+                        }
+                      } catch (err) {
+                        setError(formatErrorMessage(err, 'Unable to cast MOTM to Big Screen.'));
+                      } finally {
+                        setCastingMotmBusy(false);
+                      }
+                    }}
+                    className={`inline-flex min-h-[30px] items-center gap-1.5 rounded-lg px-2.5 text-[11px] font-bold transition disabled:opacity-60 ${
+                      awardsCast?.kind === 'motm' && awardsCast.matchId === match.id
+                        ? 'bg-emerald-500 text-slate-950 hover:bg-emerald-400'
+                        : 'border border-amber-400/50 bg-amber-400/15 text-amber-200 hover:bg-amber-400/25'
+                    }`}
+                  >
+                    <Monitor className="h-3.5 w-3.5" />
+                    {castingMotmBusy
+                      ? 'Updating...'
+                      : awardsCast?.kind === 'motm' && awardsCast.matchId === match.id
+                        ? 'Stop MOTM Cast'
+                        : 'Show MOTM on Big Screen'}
+                  </button>
+                )}
+              </div>
+
+              {autoMotmCandidate && playersById[autoMotmCandidate.playerId] && (
+                <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-emerald-400/25 bg-emerald-500/5 px-3 py-1.5 text-[11px] text-emerald-200">
+                  <span>
+                    Top Impact: <strong className="text-white">{playersById[autoMotmCandidate.playerId].full_name}</strong>
+                    {autoMotmCandidate.runs > 0 || autoMotmCandidate.ballsFaced > 0
+                      ? ` · ${autoMotmCandidate.runs}(${autoMotmCandidate.ballsFaced})`
+                      : ''}
+                    {autoMotmCandidate.wickets > 0 || autoMotmCandidate.legalBallsBowled > 0
+                      ? ` · ${autoMotmCandidate.wickets}/${autoMotmCandidate.runsConceded}`
+                      : ''}
+                    {autoMotmCandidate.fieldingDismissals > 0
+                      ? ` · ${autoMotmCandidate.fieldingDismissals} catches`
+                      : ''}
+                  </span>
+                  <span className="font-mono-num font-bold text-emerald-300">
+                    {autoMotmCandidate.impactPoints} pts
+                  </span>
+                </div>
+              )}
+
               <select
                 value={potmId}
-                onChange={(e) => setPotmId(e.target.value)}
+                onChange={(e) => {
+                  manualPotmEditedRef.current = true;
+                  setPotmId(e.target.value);
+                }}
                 className="min-h-[44px] w-full rounded-lg border border-slate-700 bg-slate-950 px-3 text-sm text-white"
               >
                 <option value="">Select Player of the Match...</option>
                 {[...bundle.teamAPlayers, ...bundle.teamBPlayers].map((p) => (
                   <option key={p.id} value={p.id}>
                     {p.full_name}
+                    {autoMotmCandidate?.playerId === p.id ? ' ★ (Auto Top Impact)' : ''}
                   </option>
                 ))}
               </select>

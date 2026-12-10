@@ -572,6 +572,7 @@ export async function commitWheelSpinStep(params: {
   tournament: Tournament;
   draw: KnockoutWheelDrawState;
   createdMatch: Match | null;
+  extraCreatedMatch: Match | null;
   pickedTeamId: string;
   pickKind: 'bye' | 'team_a' | 'team_b';
 }> {
@@ -583,12 +584,11 @@ export async function commitWheelSpinStep(params: {
     throw new Error('No active lottery wheel draw found.');
   }
 
-  const { nextDraw, completedPair, pickedTeamId, pickKind } = applyWheelSpinStep(
-    currentDraw,
-    chosenIndex
-  );
+  const { nextDraw, completedPair, autoPairedFinalTwo, pickedTeamId, pickKind } =
+    applyWheelSpinStep(currentDraw, chosenIndex);
 
   let createdMatch: Match | null = null;
+  let extraCreatedMatch: Match | null = null;
   const nextRounds = [...koState.rounds];
 
   let targetRoundIdx = nextRounds.findIndex((r) => r.roundNumber === nextDraw.roundNumber);
@@ -609,9 +609,9 @@ export async function commitWheelSpinStep(params: {
     };
   }
 
+  let nextMatchNumber = matches.reduce((max, m) => Math.max(max, m.match_number), 0) + 1;
+
   if (completedPair) {
-    const nextMatchNumber =
-      matches.reduce((max, m) => Math.max(max, m.match_number), 0) + 1;
     createdMatch = await createMatchFixture({
       tournamentId: tournament.id,
       matchNumber: nextMatchNumber,
@@ -624,14 +624,41 @@ export async function commitWheelSpinStep(params: {
       teamAId: completedPair.teamAId,
       teamBId: completedPair.teamBId,
     });
+    nextMatchNumber += 1;
 
-    const lastIdx = nextDraw.pairedMatches.length - 1;
+    const pairIdx = autoPairedFinalTwo
+      ? Math.max(0, nextDraw.pairedMatches.length - 2)
+      : nextDraw.pairedMatches.length - 1;
     nextDraw.pairedMatches = nextDraw.pairedMatches.map((p, i) =>
-      i === lastIdx ? { ...p, matchId: createdMatch!.id } : p
+      i === pairIdx ? { ...p, matchId: createdMatch!.id } : p
     );
     nextRounds[targetRoundIdx] = {
       ...nextRounds[targetRoundIdx],
       matchIds: [...nextRounds[targetRoundIdx].matchIds, createdMatch.id],
+    };
+  }
+
+  if (autoPairedFinalTwo) {
+    extraCreatedMatch = await createMatchFixture({
+      tournamentId: tournament.id,
+      matchNumber: nextMatchNumber,
+      stage: nextDraw.stage,
+      venue: tournament.location || '',
+      matchFormat: tournament.match_format,
+      oversPerInnings: tournament.default_overs,
+      maxOversPerBowler: tournament.default_max_overs_per_bowler,
+      playersPerSide: tournament.players_per_side,
+      teamAId: autoPairedFinalTwo.teamAId,
+      teamBId: autoPairedFinalTwo.teamBId,
+    });
+
+    const lastIdx = nextDraw.pairedMatches.length - 1;
+    nextDraw.pairedMatches = nextDraw.pairedMatches.map((p, i) =>
+      i === lastIdx ? { ...p, matchId: extraCreatedMatch!.id } : p
+    );
+    nextRounds[targetRoundIdx] = {
+      ...nextRounds[targetRoundIdx],
+      matchIds: [...nextRounds[targetRoundIdx].matchIds, extraCreatedMatch.id],
     };
   }
 
@@ -648,6 +675,7 @@ export async function commitWheelSpinStep(params: {
     tournament: updatedTournament,
     draw: nextDraw,
     createdMatch,
+    extraCreatedMatch,
     pickedTeamId,
     pickKind,
   };

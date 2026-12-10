@@ -15,6 +15,7 @@ import {
   playWheelSelectTing,
   playWheelTickSound,
   resumeWheelAudioContext,
+  setWheelAmbienceDuck,
 } from '../services/ledSoundEngine';
 import { buildWheelLedScreenUrl, type LedScreenType } from '../services/publicDisplayService';
 import type { Team } from '../types/database';
@@ -318,6 +319,7 @@ export function KnockoutLotteryWheel({
 
   useEffect(() => {
     return () => {
+      setWheelAmbienceDuck(false);
       if (rafIdRef.current !== null) window.cancelAnimationFrame(rafIdRef.current);
       if (flapperTimerRef.current !== null) window.clearTimeout(flapperTimerRef.current);
       if (celebrationTimerRef.current !== null) window.clearTimeout(celebrationTimerRef.current);
@@ -384,6 +386,7 @@ export function KnockoutLotteryWheel({
     setCelebration(null);
     setWheelTeamsSnapshot(pool);
     setSpinning(true);
+    setWheelAmbienceDuck(true);
     activeSpinIdRef.current = cmd.spinId;
     handledSpinIdsRef.current.add(cmd.spinId);
 
@@ -470,10 +473,11 @@ export function KnockoutLotteryWheel({
           });
           playCrackerCelebrationSound({
             respectBroadcastMute: ledModeRef.current,
-            withCrowdRoar: ledModeRef.current,
+            withCrowdRoar: false,
           });
 
           celebrationTimerRef.current = window.setTimeout(() => {
+            setWheelAmbienceDuck(false);
             setCelebration(null);
             const latest = latestDrawRef.current;
             const nextRemaining =
@@ -485,6 +489,8 @@ export function KnockoutLotteryWheel({
             );
           }, CELEBRATION_HOLD_MS);
         }, 280);
+      } else {
+        setWheelAmbienceDuck(false);
       }
     };
 
@@ -559,6 +565,7 @@ export function KnockoutLotteryWheel({
       return;
     }
     await resumeWheelAudioContext();
+    setWheelAmbienceDuck(true);
     setAutoRunning(true);
     setSpinning(true);
 
@@ -579,6 +586,7 @@ export function KnockoutLotteryWheel({
       await onAutoCompleteRound();
       playWheelSelectTing({ respectBroadcastMute: ledMode });
     } finally {
+      setWheelAmbienceDuck(false);
       setSpinning(false);
       setAutoRunning(false);
     }

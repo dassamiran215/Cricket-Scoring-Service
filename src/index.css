@@ -460,6 +460,64 @@
   animation: wheelReturnProgress 3.8s linear forwards;
 }
 
+@keyframes broadcastWipeBg {
+  0% {
+    opacity: 0;
+  }
+  12% {
+    opacity: 1;
+  }
+  78% {
+    opacity: 1;
+  }
+  100% {
+    opacity: 0;
+  }
+}
+
+@keyframes broadcastWipeBand {
+  0% {
+    transform: translateX(-125%) skewX(-18deg);
+  }
+  50% {
+    transform: translateX(0%) skewX(-18deg);
+  }
+  100% {
+    transform: translateX(125%) skewX(-18deg);
+  }
+}
+
+@keyframes broadcastWipeEmblem {
+  0% {
+    opacity: 0;
+    transform: scale(0.76);
+  }
+  22% {
+    opacity: 1;
+    transform: scale(1.06);
+  }
+  76% {
+    opacity: 1;
+    transform: scale(1);
+  }
+  100% {
+    opacity: 0;
+    transform: scale(1.12);
+  }
+}
+
+.animate-broadcast-wipe-bg {
+  animation: broadcastWipeBg 0.95s cubic-bezier(0.22, 1, 0.36, 1) forwards;
+}
+
+.animate-broadcast-wipe-band {
+  animation: broadcastWipeBand 0.9s cubic-bezier(0.22, 1, 0.36, 1) forwards;
+}
+
+.animate-broadcast-wipe-emblem {
+  animation: broadcastWipeEmblem 0.92s cubic-bezier(0.16, 1, 0.3, 1) forwards;
+}
+
 @media (prefers-reduced-motion: reduce) {
   .animate-hud-sweep,
   .animate-ball-spin,
@@ -479,7 +537,10 @@
   .animate-cracker-ray,
   .animate-confetti-fall,
   .animate-winner-pop,
-  .animate-wheel-progress {
+  .animate-wheel-progress,
+  .animate-broadcast-wipe-bg,
+  .animate-broadcast-wipe-band,
+  .animate-broadcast-wipe-emblem {
     animation: none !important;
   }
 }
