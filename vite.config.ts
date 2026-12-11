@@ -8,10 +8,13 @@ export default defineConfig(({mode}) => {
   const env = loadEnv(mode, process.cwd(), '');
 
   const ghRepoName = process.env.GITHUB_REPOSITORY?.split('/')[1];
+  const isUserOrOrgPagesRepo = Boolean(
+    ghRepoName && ghRepoName.toLowerCase().endsWith('.github.io')
+  );
   const rawBase = (
     process.env.VITE_BASE_PATH ||
     env.VITE_BASE_PATH ||
-    (process.env.GITHUB_ACTIONS && ghRepoName ? `/${ghRepoName}` : '')
+    (process.env.GITHUB_ACTIONS && ghRepoName && !isUserOrOrgPagesRepo ? `/${ghRepoName}` : '')
   ).trim();
   const base = rawBase
     ? rawBase.endsWith('/')
