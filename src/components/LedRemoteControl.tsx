@@ -5,8 +5,10 @@ import {
   Cast,
   Check,
   Copy,
+  Home,
   Megaphone,
   Monitor,
+  Music2,
   Play,
   Square,
   Trophy,
@@ -14,13 +16,14 @@ import {
   Volume2,
   VolumeX,
   X,
+  Youtube,
 } from 'lucide-react';
 import { cancelAdTakeover } from '../services/adMediaService';
 import {
   broadcastLedConfig,
-  buildLedScreenUrl,
   buildTournamentCastUrl,
   cancelAwardsCast,
+  cancelHomeBannerCast,
   cancelStatsCast,
   cancelStatusCast,
   dismissChampionCelebration,
@@ -32,23 +35,31 @@ import {
   parseMatchIntroBanner,
   parseStatsCastTab,
   parseTournamentLedConfig,
+  parseYouTubeCast,
   persistTournamentLedConfig,
   pinMatchToTournamentCast,
+  sanitizeHydratedAd,
   subscribeLedConfig,
+  triggerHomeBannerCast,
   triggerStatusCast,
+  UNIVERSAL_CAST_WINDOW_NAME,
   updateMatchLedLayout,
   type ActiveAdTakeover,
   type AwardsCastState,
   type ChampionCelebrationState,
+  type CustomSoundItem,
   type FinalistsRevealState,
   type LedDisplayScale,
   type LedScreenType,
   type MatchIntroBannerState,
   type StatsCastTab,
+  type YouTubeCastState,
 } from '../services/publicDisplayService';
 import type { Match, OverlayLayout, Team, Tournament } from '../types/database';
 import { PushAdModal } from './PushAdModal';
+import { SoundboardPanel } from './SoundboardPanel';
 import { TeamCrest } from './TeamCrest';
+import { YouTubeCastModal } from './YouTubeCastModal';
 
 export interface LedRemoteControlProps {
   match: Match;
@@ -118,18 +129,25 @@ export function LedRemoteControl({
   const [ledScale, setLedScale] = useState<LedDisplayScale>(saved.scale);
   const [soundEnabled, setSoundEnabled] = useState<boolean>(saved.soundEnabled);
   const [soundVolume, setSoundVolume] = useState<number>(saved.soundVolume);
+  const [sfxEnabled, setSfxEnabled] = useState<boolean>(saved.sfxEnabled);
+  const [sfxVolume, setSfxVolume] = useState<number>(saved.sfxVolume);
   const persistTimerRef = useRef<number | null>(null);
   const [castingNow, setCastingNow] = useState<boolean>(
     saved.activeCastMatchId === match.id
   );
   const [copiedCast, setCopiedCast] = useState(false);
-  const [copiedMatch, setCopiedMatch] = useState(false);
   const [statusError, setStatusError] = useState<string | null>(null);
   const [statusNotice, setStatusNotice] = useState<string | null>(null);
   const [busyCast, setBusyCast] = useState(false);
   const [busyMode, setBusyMode] = useState<OverlayLayout | null>(null);
-  const [activeAd, setActiveAd] = useState<ActiveAdTakeover | null>(saved.activeAd);
+  const [activeAd, setActiveAd] = useState<ActiveAdTakeover | null>(
+    sanitizeHydratedAd(saved.activeAd)
+  );
   const [showPushAdModal, setShowPushAdModal] = useState(false);
+  const [youtubeCast, setYoutubeCast] = useState<YouTubeCastState | null>(saved.youtubeCast);
+  const [customSounds, setCustomSounds] = useState<CustomSoundItem[]>(saved.customSounds);
+  const [showYouTubeModal, setShowYouTubeModal] = useState(false);
+  const [showSoundboardModal, setShowSoundboardModal] = useState(false);
   const [cancellingAd, setCancellingAd] = useState(false);
   const [statusCast, setStatusCast] = useState<boolean>(saved.statusCast);
   const [statsCastTab, setStatsCastTab] = useState<StatsCastTab | null>(saved.statsCastTab);
@@ -141,6 +159,8 @@ export function LedRemoteControl({
   const [matchIntroBanner, setMatchIntroBanner] =
     useState<MatchIntroBannerState | null>(saved.matchIntroBanner);
   const [awardsCast, setAwardsCast] = useState<AwardsCastState | null>(saved.awardsCast);
+  const [homeBannerCast, setHomeBannerCast] = useState<boolean>(saved.homeBannerCast);
+  const [castingHomeBusy, setCastingHomeBusy] = useState(false);
   const [castingStatusBusy, setCastingStatusBusy] = useState(false);
   const [cancellingStatsCast, setCancellingStatsCast] = useState(false);
   const [goingLiveBusy, setGoingLiveBusy] = useState(false);
@@ -158,18 +178,35 @@ export function LedRemoteControl({
     setLedScale(nextSaved.scale);
     setSoundEnabled(nextSaved.soundEnabled);
     setSoundVolume(nextSaved.soundVolume);
+    setSfxEnabled(nextSaved.sfxEnabled);
+    setSfxVolume(nextSaved.sfxVolume);
     setCastingNow(nextSaved.activeCastMatchId === match.id);
-    setActiveAd(nextSaved.activeAd);
+    setActiveAd(sanitizeHydratedAd(nextSaved.activeAd));
     setStatusCast(nextSaved.statusCast);
     setStatsCastTab(nextSaved.statsCastTab);
     setFinalistsReveal(nextSaved.finalistsReveal);
     setChampionCelebration(nextSaved.championCelebration);
     setMatchIntroBanner(nextSaved.matchIntroBanner);
     setAwardsCast(nextSaved.awardsCast);
+    setHomeBannerCast(nextSaved.homeBannerCast);
+    setYoutubeCast(nextSaved.youtubeCast);
+    setCustomSounds(nextSaved.customSounds);
   }, [match.id, match.status, match.active_overlay_layout, tournament.rules_json]);
 
   useEffect(() => {
     const unsub = subscribeLedConfig(tournament.id, (cfg) => {
+      if (typeof cfg.soundEnabled === 'boolean') {
+        setSoundEnabled(cfg.soundEnabled);
+      }
+      if (typeof cfg.soundVolume === 'number') {
+        setSoundVolume(cfg.soundVolume);
+      }
+      if (typeof cfg.sfxEnabled === 'boolean') {
+        setSfxEnabled(cfg.sfxEnabled);
+      }
+      if (typeof cfg.sfxVolume === 'number') {
+        setSfxVolume(cfg.sfxVolume);
+      }
       if (cfg.activeAd !== undefined) {
         setActiveAd(cfg.activeAd ?? null);
       }
@@ -191,6 +228,15 @@ export function LedRemoteControl({
       if ('awardsCast' in cfg) {
         setAwardsCast(parseAwardsCast(cfg.awardsCast));
       }
+      if (typeof cfg.homeBannerCast === 'boolean') {
+        setHomeBannerCast(cfg.homeBannerCast);
+      }
+      if ('youtubeCast' in cfg) {
+        setYoutubeCast(parseYouTubeCast(cfg.youtubeCast));
+      }
+      if (Array.isArray(cfg.customSounds)) {
+        setCustomSounds(cfg.customSounds);
+      }
     });
     return () => unsub();
   }, [tournament.id]);
@@ -198,24 +244,30 @@ export function LedRemoteControl({
   useEffect(() => {
     if (variant !== 'modal' || !onClose) return;
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape' && !showPushAdModal) onClose();
+      if (e.key === 'Escape' && !showPushAdModal && !showYouTubeModal && !showSoundboardModal) {
+        onClose();
+      }
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [variant, onClose, showPushAdModal]);
+  }, [variant, onClose, showPushAdModal, showYouTubeModal, showSoundboardModal]);
 
   const pushConfigOnly = (
     nextScreen: LedScreenType,
     nextScale: LedDisplayScale,
     nextSound: boolean,
     nextVolume: number,
-    debouncePersist = false
+    debouncePersist = false,
+    nextSfxEnabled: boolean = sfxEnabled,
+    nextSfxVolume: number = sfxVolume
   ) => {
     const cfg = {
       screenType: nextScreen,
       scale: nextScale,
       soundEnabled: nextSound,
       soundVolume: nextVolume,
+      sfxEnabled: nextSfxEnabled,
+      sfxVolume: nextSfxVolume,
     };
     void broadcastLedConfig(match.id, cfg);
     void broadcastLedConfig(tournament.id, cfg);
@@ -244,7 +296,13 @@ export function LedRemoteControl({
     setStatusError(null);
     setStatusNotice(null);
     setGoingLiveBusy(true);
+    setActiveAd(null);
     setMatchIntroBanner(null);
+    setHomeBannerCast(false);
+    setAwardsCast(null);
+    setStatusCast(false);
+    setStatsCastTab(null);
+    setYoutubeCast(null);
     setLedLayout('tv');
     setCastingNow(true);
     try {
@@ -257,6 +315,8 @@ export function LedRemoteControl({
           scale: ledScale,
           soundEnabled,
           soundVolume,
+          sfxEnabled,
+          sfxVolume,
         },
       });
       if (nextRules) {
@@ -277,9 +337,15 @@ export function LedRemoteControl({
     setStatusError(null);
     setStatusNotice(null);
     setBusyMode(mode);
+    setActiveAd(null);
     setLedLayout(mode);
     setCastingNow(true);
     setMatchIntroBanner(null);
+    setHomeBannerCast(false);
+    setAwardsCast(null);
+    setStatusCast(false);
+    setStatsCastTab(null);
+    setYoutubeCast(null);
     try {
       await updateMatchLedLayout(match.id, mode);
       const { nextRules } = await pinMatchToTournamentCast({
@@ -291,6 +357,8 @@ export function LedRemoteControl({
           scale: ledScale,
           soundEnabled,
           soundVolume,
+          sfxEnabled,
+          sfxVolume,
           layout: mode,
           matchIntroBanner: null,
         },
@@ -313,8 +381,14 @@ export function LedRemoteControl({
     setStatusError(null);
     setStatusNotice(null);
     setBusyCast(true);
+    setActiveAd(null);
     setCastingNow(true);
     setMatchIntroBanner(null);
+    setHomeBannerCast(false);
+    setAwardsCast(null);
+    setStatusCast(false);
+    setStatsCastTab(null);
+    setYoutubeCast(null);
     try {
       await updateMatchLedLayout(match.id, ledLayout);
       const { nextRules } = await pinMatchToTournamentCast({
@@ -326,6 +400,8 @@ export function LedRemoteControl({
           scale: ledScale,
           soundEnabled,
           soundVolume,
+          sfxEnabled,
+          sfxVolume,
           layout: ledLayout,
           matchIntroBanner: null,
         },
@@ -348,7 +424,6 @@ export function LedRemoteControl({
   };
 
   const castUrl = buildTournamentCastUrl(tournament.id, screenType, ledScale);
-  const matchLedUrl = buildLedScreenUrl(match.id, screenType, ledScale);
 
   const modeOptions: { id: OverlayLayout; label: string; hint: string }[] = [
     { id: 'tv', label: 'Live', hint: 'Live HUD' },
@@ -454,7 +529,7 @@ export function LedRemoteControl({
         <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-emerald-400/45 bg-emerald-500/10 px-3.5 py-2.5 text-xs">
           <div className="min-w-0">
             <span className="font-extrabold uppercase tracking-wider text-emerald-300">
-              Matchup &amp; Toss Banner Live on Screen:
+              Pre-Match Intro / Playing Lineup On Screen:
             </span>{' '}
             <span className="font-semibold text-white">
               {matchIntroBanner.tossWinnerName} won the toss &amp; opted to{' '}
@@ -578,18 +653,18 @@ export function LedRemoteControl({
               className={`inline-flex items-center gap-1 text-xs font-bold transition ${
                 soundEnabled && soundVolume > 0 ? 'text-amber-300' : 'text-slate-400'
               }`}
-              title="Mute / Unmute stadium sound"
+              title="Mute / Unmute continuous stadium crowd background loop"
             >
               {soundEnabled && soundVolume > 0 ? (
                 <Volume2 className="h-3.5 w-3.5" />
               ) : (
                 <VolumeX className="h-3.5 w-3.5" />
               )}
-              <span>{soundEnabled && soundVolume > 0 ? 'Crowd' : 'Muted'}</span>
+              <span>{soundEnabled && soundVolume > 0 ? 'Crowd' : 'Crowd Off'}</span>
             </button>
             <input
               type="range"
-              aria-label="Stadium crowd and celebration volume"
+              aria-label="Stadium crowd background volume"
               min={0}
               max={100}
               step={5}
@@ -601,12 +676,107 @@ export function LedRemoteControl({
                 setSoundEnabled(nextSound);
                 pushConfigOnly(screenType, ledScale, nextSound, nextVol, true);
               }}
-              className="h-1.5 w-24 cursor-pointer accent-amber-400"
+              className="h-1.5 w-20 cursor-pointer accent-amber-400"
             />
             <span className="w-8 text-right font-mono-num text-[11px] font-bold text-slate-300">
               {soundEnabled ? `${soundVolume}%` : '0%'}
             </span>
           </div>
+
+          <div className="inline-flex min-h-[34px] items-center gap-2 rounded-lg border border-slate-700 bg-slate-950 px-2.5">
+            <button
+              type="button"
+              onClick={() => {
+                const nextSfx = !sfxEnabled;
+                const nextSfxVol = nextSfx && sfxVolume === 0 ? 85 : sfxVolume;
+                setSfxEnabled(nextSfx);
+                setSfxVolume(nextSfxVol);
+                pushConfigOnly(screenType, ledScale, soundEnabled, soundVolume, false, nextSfx, nextSfxVol);
+              }}
+              className={`inline-flex items-center gap-1 text-xs font-bold transition ${
+                sfxEnabled && sfxVolume > 0 ? 'text-sky-300' : 'text-slate-400'
+              }`}
+              title="Mute / Unmute 4/6/W, No-Ball siren, transitions & soundboard SFX"
+            >
+              {sfxEnabled && sfxVolume > 0 ? (
+                <Volume2 className="h-3.5 w-3.5" />
+              ) : (
+                <VolumeX className="h-3.5 w-3.5" />
+              )}
+              <span>{sfxEnabled && sfxVolume > 0 ? 'SFX' : 'SFX Off'}</span>
+            </button>
+            <input
+              type="range"
+              aria-label="Sound effects and siren volume"
+              min={0}
+              max={100}
+              step={5}
+              value={sfxEnabled ? sfxVolume : 0}
+              onChange={(e) => {
+                const nextVol = Number(e.target.value);
+                const nextSfx = nextVol > 0;
+                setSfxVolume(nextVol);
+                setSfxEnabled(nextSfx);
+                pushConfigOnly(screenType, ledScale, soundEnabled, soundVolume, true, nextSfx, nextVol);
+              }}
+              className="h-1.5 w-20 cursor-pointer accent-sky-400"
+            />
+            <span className="w-8 text-right font-mono-num text-[11px] font-bold text-slate-300">
+              {sfxEnabled ? `${sfxVolume}%` : '0%'}
+            </span>
+          </div>
+
+          <button
+            type="button"
+            disabled={castingHomeBusy}
+            onClick={async () => {
+              setCastingHomeBusy(true);
+              setStatusError(null);
+              try {
+                if (homeBannerCast) {
+                  const { nextRules } = await cancelHomeBannerCast({
+                    tournamentId: tournament.id,
+                    matchId: match.id,
+                    rulesJson: tournament.rules_json,
+                  });
+                  setHomeBannerCast(false);
+                  if (nextRules) onTournamentRulesUpdated?.(tournament.id, nextRules);
+                  setStatusNotice('Exited Tournament Home Screen back to live feed.');
+                } else {
+                  const { nextRules } = await triggerHomeBannerCast({
+                    tournamentId: tournament.id,
+                    matchId: match.id,
+                    rulesJson: tournament.rules_json,
+                  });
+                  setHomeBannerCast(true);
+                  setStatusCast(false);
+                  setStatsCastTab(null);
+                  setAwardsCast(null);
+                  setYoutubeCast(null);
+                  setActiveAd(null);
+                  setMatchIntroBanner(null);
+                  setFinalistsReveal(null);
+                  setChampionCelebration(null);
+                  if (nextRules) onTournamentRulesUpdated?.(tournament.id, nextRules);
+                  setStatusNotice('Showing Tournament Idle Banner on Home Screen.');
+                }
+              } catch (err) {
+                setStatusError(
+                  err instanceof Error ? err.message : 'Unable to switch Tournament Home Screen.'
+                );
+              } finally {
+                setCastingHomeBusy(false);
+              }
+            }}
+            className={`inline-flex min-h-[34px] items-center gap-1.5 rounded-lg px-3 text-xs font-extrabold transition disabled:opacity-60 whitespace-nowrap ${
+              homeBannerCast
+                ? 'bg-amber-400 text-slate-950 shadow-[0_0_16px_rgba(251,191,36,0.35)] hover:bg-amber-300'
+                : 'border border-amber-400/50 bg-amber-400/15 text-amber-200 hover:bg-amber-400/25'
+            }`}
+          >
+            <Home className="h-3.5 w-3.5" />
+            {castingHomeBusy ? 'Switching...' : homeBannerCast ? 'Home Banner Live' : 'Home Screen'}
+          </button>
 
           <button
             type="button"
@@ -631,6 +801,8 @@ export function LedRemoteControl({
                   });
                   setStatusCast(true);
                   setStatsCastTab(null);
+                  setAwardsCast(null);
+                  setHomeBannerCast(false);
                   if (nextRules) onTournamentRulesUpdated?.(tournament.id, nextRules);
                 }
               } catch (err) {
@@ -765,6 +937,28 @@ export function LedRemoteControl({
 
           <button
             type="button"
+            onClick={() => setShowYouTubeModal(true)}
+            className={`inline-flex min-h-[34px] items-center gap-1.5 rounded-lg px-3 text-xs font-bold transition whitespace-nowrap ${
+              youtubeCast
+                ? 'bg-red-600 text-white hover:bg-red-500'
+                : 'border border-red-500/50 bg-red-500/15 text-red-200 hover:bg-red-500/25'
+            }`}
+          >
+            <Youtube className="h-3.5 w-3.5" />
+            {youtubeCast ? 'YouTube Live' : 'YouTube'}
+          </button>
+
+          <button
+            type="button"
+            onClick={() => setShowSoundboardModal(true)}
+            className="inline-flex min-h-[34px] items-center gap-1.5 rounded-lg border border-amber-400/50 bg-amber-400/15 px-3 text-xs font-bold text-amber-200 transition hover:bg-amber-400/25 whitespace-nowrap"
+          >
+            <Music2 className="h-3.5 w-3.5" />
+            Sounds
+          </button>
+
+          <button
+            type="button"
             onClick={() => setShowPushAdModal(true)}
             className="inline-flex min-h-[34px] items-center gap-1.5 rounded-lg border border-rose-400/50 bg-rose-500/15 px-3 text-xs font-bold text-rose-200 transition hover:bg-rose-500/25"
           >
@@ -799,13 +993,13 @@ export function LedRemoteControl({
         </div>
       </div>
 
-      {/* Public Display Links (Permanent Cast URL + Direct Match LED URL) */}
+      {/* Single Universal Cast Display */}
       <div className="space-y-2 rounded-xl border border-slate-800/80 bg-slate-950/60 p-3">
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div>
-            <p className="text-xs font-bold text-white">Permanent Cast Screen</p>
+            <p className="text-xs font-bold text-white">Universal Cast Screen</p>
             <p className="text-[11px] text-slate-400">
-              Open once on your stadium LED or TV. Automatically follows every match &amp; post-match view with no backend controls shown.
+              Single Big Screen tab controlled from here. Follows every match, wheel, scorecard, YouTube video &amp; stats without opening extra tabs.
             </p>
           </div>
           <div className="flex flex-wrap items-center gap-1.5">
@@ -828,44 +1022,34 @@ export function LedRemoteControl({
             </button>
             <a
               href={castUrl}
-              target="_blank"
-              rel="noopener noreferrer"
+              target={UNIVERSAL_CAST_WINDOW_NAME}
+              onClick={() => {
+                setActiveAd(null);
+                setHomeBannerCast(false);
+                setAwardsCast(null);
+                void pinMatchToTournamentCast({
+                  tournamentId: tournament.id,
+                  matchId: match.id,
+                  rulesJson: tournament.rules_json,
+                  config: {
+                    screenType,
+                    scale: ledScale,
+                    soundEnabled,
+                    soundVolume,
+                    sfxEnabled,
+                    sfxVolume,
+                    layout: ledLayout,
+                  },
+                })
+                  .then(({ nextRules }) => {
+                    if (nextRules) onTournamentRulesUpdated?.(tournament.id, nextRules);
+                  })
+                  .catch(() => {});
+              }}
               className="inline-flex min-h-[34px] items-center gap-1.5 rounded-lg bg-amber-400 px-3 text-xs font-bold text-slate-950 hover:bg-amber-300 whitespace-nowrap"
             >
               <Tv className="h-3.5 w-3.5" />
-              Open Cast Screen
-            </a>
-          </div>
-        </div>
-
-        <div className="flex flex-wrap items-center justify-between gap-2 border-t border-slate-800/70 pt-2">
-          <span className="text-[11px] text-slate-400">Direct link for this match only:</span>
-          <div className="flex flex-wrap items-center gap-1.5">
-            <button
-              type="button"
-              onClick={() =>
-                copyTextSafely(matchLedUrl, () => {
-                  setCopiedMatch(true);
-                  window.setTimeout(() => setCopiedMatch(false), 1800);
-                })
-              }
-              className="inline-flex min-h-[30px] items-center gap-1 rounded-md border border-slate-700 bg-slate-900 px-2 text-[11px] font-semibold text-slate-300 hover:text-white"
-            >
-              {copiedMatch ? (
-                <Check className="h-3 w-3 text-amber-400" />
-              ) : (
-                <Copy className="h-3 w-3" />
-              )}
-              {copiedMatch ? 'Copied' : 'Copy Match URL'}
-            </button>
-            <a
-              href={matchLedUrl}
-              target="_blank"
-              rel="noopener noreferrer"
-              className="inline-flex min-h-[30px] items-center gap-1 rounded-md border border-sky-400/40 bg-sky-500/15 px-2.5 text-[11px] font-bold text-sky-200 hover:bg-sky-500/25 whitespace-nowrap"
-            >
-              <Monitor className="h-3 w-3" />
-              Open Match LED
+              Universal Cast
             </a>
           </div>
         </div>
@@ -901,6 +1085,35 @@ export function LedRemoteControl({
           if (nextRules) onTournamentRulesUpdated?.(tournament.id, nextRules);
         }}
         onClose={() => setShowPushAdModal(false)}
+      />
+      <YouTubeCastModal
+        open={showYouTubeModal}
+        tournamentId={tournament.id}
+        matchId={match.id}
+        rulesJson={tournament.rules_json}
+        youtubeCast={youtubeCast}
+        onYouTubeChanged={(nextYt, nextRules) => {
+          setYoutubeCast(nextYt);
+          if (nextYt) {
+            setHomeBannerCast(false);
+            setAwardsCast(null);
+          }
+          if (nextRules) onTournamentRulesUpdated?.(tournament.id, nextRules);
+        }}
+        onClose={() => setShowYouTubeModal(false)}
+      />
+      <SoundboardPanel
+        open={showSoundboardModal}
+        tournamentId={tournament.id}
+        matchId={match.id}
+        rulesJson={tournament.rules_json}
+        customSounds={customSounds}
+        volume={sfxEnabled ? sfxVolume : 0}
+        onCustomSoundsChanged={(nextSounds, nextRules) => {
+          setCustomSounds(nextSounds);
+          if (nextRules) onTournamentRulesUpdated?.(tournament.id, nextRules);
+        }}
+        onClose={() => setShowSoundboardModal(false)}
       />
     </>
   );

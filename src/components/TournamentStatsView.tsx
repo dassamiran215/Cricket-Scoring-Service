@@ -6,6 +6,7 @@ import {
   Eye,
   EyeOff,
   Flame,
+  Home,
   Megaphone,
   Monitor,
   Sparkles,
@@ -14,9 +15,11 @@ import {
   Tv,
 } from 'lucide-react';
 import { isKnockoutTournament } from '../engine/knockoutEngine';
+import { cancelAdTakeover } from '../services/adMediaService';
 import {
   buildTournamentCastUrl,
   cancelAwardsCast,
+  cancelHomeBannerCast,
   cancelStatsCast,
   cancelStatusCast,
   loadTournamentStats,
@@ -25,8 +28,10 @@ import {
   resolveTournamentCastMatchId,
   subscribeLedConfig,
   triggerAwardsCast,
+  triggerHomeBannerCast,
   triggerStatsCast,
   triggerStatusCast,
+  UNIVERSAL_CAST_WINDOW_NAME,
   type ActiveAdTakeover,
   type AwardsCastKind,
   type AwardShowcaseEntry,
@@ -81,6 +86,8 @@ export function TournamentStatsView({
   const [castingStatsBusy, setCastingStatsBusy] = useState(false);
   const [awardsCast, setAwardsCast] = useState<AwardsCastState | null>(null);
   const [castingAwardsBusy, setCastingAwardsBusy] = useState(false);
+  const [homeBannerCast, setHomeBannerCast] = useState(false);
+  const [castingHomeBusy, setCastingHomeBusy] = useState(false);
   const [showInlineCast, setShowInlineCast] = useState(false);
 
   const activeTournamentId = selectedTournamentId || tournaments[0]?.id || null;
@@ -111,6 +118,7 @@ export function TournamentStatsView({
       setStatusCast(false);
       setStatsCastTab(null);
       setAwardsCast(null);
+      setHomeBannerCast(false);
       return;
     }
     let cancelled = false;
@@ -120,6 +128,7 @@ export function TournamentStatsView({
         setStatusCast(res.savedConfig.statusCast);
         setStatsCastTab(res.savedConfig.statsCastTab);
         setAwardsCast(res.savedConfig.awardsCast);
+        setHomeBannerCast(res.savedConfig.homeBannerCast);
         setStatusScreenType(res.savedConfig.screenType);
         setStatusScale(res.savedConfig.scale);
       })
@@ -134,6 +143,9 @@ export function TournamentStatsView({
       }
       if ('awardsCast' in cfg) {
         setAwardsCast(parseAwardsCast(cfg.awardsCast));
+      }
+      if (typeof cfg.homeBannerCast === 'boolean') {
+        setHomeBannerCast(cfg.homeBannerCast);
       }
       if (cfg.screenType === 'p4' || cfg.screenType === 'tv') {
         setStatusScreenType(cfg.screenType);
@@ -231,11 +243,43 @@ export function TournamentStatsView({
         });
         setStatusCast(true);
         setStatsCastTab(null);
+        setAwardsCast(null);
+        setHomeBannerCast(false);
       }
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Unable to update Status cast on LED screen.');
     } finally {
       setCastingStatusBusy(false);
+    }
+  };
+
+  const handleToggleHomeBannerCast = async () => {
+    if (!activeTournamentObj || castingHomeBusy) return;
+    setCastingHomeBusy(true);
+    setError(null);
+    try {
+      if (homeBannerCast) {
+        await cancelHomeBannerCast({
+          tournamentId: activeTournamentObj.id,
+          matchId: targetMatchIdForCast,
+          rulesJson: activeTournamentObj.rules_json,
+        });
+        setHomeBannerCast(false);
+      } else {
+        await triggerHomeBannerCast({
+          tournamentId: activeTournamentObj.id,
+          matchId: targetMatchIdForCast,
+          rulesJson: activeTournamentObj.rules_json,
+        });
+        setHomeBannerCast(true);
+        setStatusCast(false);
+        setStatsCastTab(null);
+        setAwardsCast(null);
+      }
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Unable to toggle Home Screen banner.');
+    } finally {
+      setCastingHomeBusy(false);
     }
   };
 
@@ -260,6 +304,8 @@ export function TournamentStatsView({
         });
         setStatsCastTab(tab);
         setStatusCast(false);
+        setAwardsCast(null);
+        setHomeBannerCast(false);
       }
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Unable to cast Stats tab to stadium screen.');
@@ -374,6 +420,7 @@ export function TournamentStatsView({
         setAwardsCast(res.awardsCast);
         setStatusCast(false);
         setStatsCastTab(null);
+        setHomeBannerCast(false);
       }
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Unable to cast award to Big Screen.');
@@ -453,6 +500,23 @@ export function TournamentStatsView({
               )}
               <button
                 type="button"
+                disabled={castingHomeBusy}
+                onClick={() => void handleToggleHomeBannerCast()}
+                className={`inline-flex min-h-[42px] items-center gap-1.5 rounded-lg px-3.5 text-xs font-extrabold transition disabled:opacity-60 whitespace-nowrap ${
+                  homeBannerCast
+                    ? 'bg-amber-400 text-slate-950 shadow-[0_0_16px_rgba(251,191,36,0.35)] hover:bg-amber-300'
+                    : 'border border-amber-400/50 bg-amber-400/15 text-amber-200 hover:bg-amber-400/25'
+                }`}
+              >
+                <Home className="h-3.5 w-3.5" />
+                {castingHomeBusy
+                  ? 'Switching...'
+                  : homeBannerCast
+                    ? 'Home Banner Live'
+                    : 'Home Screen'}
+              </button>
+              <button
+                type="button"
                 disabled={castingStatusBusy}
                 onClick={() => void handleToggleStatusCast()}
                 className={`inline-flex min-h-[42px] items-center gap-1.5 rounded-lg px-3.5 text-xs font-extrabold transition disabled:opacity-60 whitespace-nowrap ${
@@ -486,13 +550,20 @@ export function TournamentStatsView({
               </button>
               <a
                 href={buildTournamentCastUrl(activeTournamentObj.id, statusScreenType, statusScale)}
-                target="_blank"
-                rel="noopener noreferrer"
+                target={UNIVERSAL_CAST_WINDOW_NAME}
+                onClick={() => {
+                  if (!canManageAds) return;
+                  void cancelAdTakeover({
+                    tournamentId: activeTournamentObj.id,
+                    matchId: targetMatchIdForCast,
+                    rulesJson: activeTournamentObj.rules_json,
+                  }).catch(() => {});
+                }}
                 className="inline-flex min-h-[42px] items-center gap-1.5 rounded-lg border border-slate-700 bg-slate-900 px-3 text-xs font-bold text-slate-200 hover:border-amber-400/50 hover:text-white whitespace-nowrap"
-                title="Open Stadium Cast Screen in a separate tab"
+                title="Open Universal Cast Screen in one dedicated tab"
               >
                 <Tv className="h-3.5 w-3.5" />
-                Pop Out
+                Universal Cast
               </a>
               {canManageAds && onOpenPushAd && (
                 <button
@@ -563,12 +634,19 @@ export function TournamentStatsView({
             <div className="flex items-center gap-2">
               <a
                 href={buildTournamentCastUrl(activeTournamentObj.id, statusScreenType, statusScale)}
-                target="_blank"
-                rel="noopener noreferrer"
+                target={UNIVERSAL_CAST_WINDOW_NAME}
+                onClick={() => {
+                  if (!canManageAds) return;
+                  void cancelAdTakeover({
+                    tournamentId: activeTournamentObj.id,
+                    matchId: targetMatchIdForCast,
+                    rulesJson: activeTournamentObj.rules_json,
+                  }).catch(() => {});
+                }}
                 className="inline-flex min-h-[34px] items-center gap-1.5 rounded-lg border border-slate-700 bg-slate-950 px-3 text-xs font-semibold text-slate-200 hover:border-amber-400/50 hover:text-white"
               >
                 <Tv className="h-3.5 w-3.5" />
-                Open Fullscreen Tab
+                Open Universal Cast
               </a>
               <button
                 type="button"

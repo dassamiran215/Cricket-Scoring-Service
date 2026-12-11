@@ -64,6 +64,17 @@
   }
 }
 
+@keyframes bannerRevealIn {
+  0% {
+    opacity: 0;
+    transform: scale(0.97);
+  }
+  100% {
+    opacity: 1;
+    transform: scale(1);
+  }
+}
+
 @keyframes hudLightSweep {
   0% {
     transform: translateX(-120%) skewX(-20deg);
@@ -181,6 +192,10 @@
 
 .animate-led-takeover {
   animation: ledTakeoverIn 4s cubic-bezier(0.16, 1, 0.3, 1) forwards;
+}
+
+.animate-banner-reveal {
+  animation: bannerRevealIn 0.55s cubic-bezier(0.16, 1, 0.3, 1) forwards;
 }
 
 .animate-hud-sweep {
@@ -467,7 +482,7 @@
   12% {
     opacity: 1;
   }
-  78% {
+  82% {
     opacity: 1;
   }
   100% {
@@ -492,11 +507,11 @@
     opacity: 0;
     transform: scale(0.76);
   }
-  22% {
+  20% {
     opacity: 1;
     transform: scale(1.06);
   }
-  76% {
+  78% {
     opacity: 1;
     transform: scale(1);
   }
@@ -507,15 +522,15 @@
 }
 
 .animate-broadcast-wipe-bg {
-  animation: broadcastWipeBg 0.95s cubic-bezier(0.22, 1, 0.36, 1) forwards;
+  animation: broadcastWipeBg 3.3s cubic-bezier(0.22, 1, 0.36, 1) forwards;
 }
 
 .animate-broadcast-wipe-band {
-  animation: broadcastWipeBand 0.9s cubic-bezier(0.22, 1, 0.36, 1) forwards;
+  animation: broadcastWipeBand 3.2s cubic-bezier(0.22, 1, 0.36, 1) forwards;
 }
 
 .animate-broadcast-wipe-emblem {
-  animation: broadcastWipeEmblem 0.92s cubic-bezier(0.16, 1, 0.3, 1) forwards;
+  animation: broadcastWipeEmblem 3.25s cubic-bezier(0.16, 1, 0.3, 1) forwards;
 }
 
 @media (prefers-reduced-motion: reduce) {
@@ -538,6 +553,7 @@
   .animate-confetti-fall,
   .animate-winner-pop,
   .animate-wheel-progress,
+  .animate-banner-reveal,
   .animate-broadcast-wipe-bg,
   .animate-broadcast-wipe-band,
   .animate-broadcast-wipe-emblem {

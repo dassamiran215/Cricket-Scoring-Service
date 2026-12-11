@@ -17,7 +17,11 @@ import {
   resumeWheelAudioContext,
   setWheelAmbienceDuck,
 } from '../services/ledSoundEngine';
-import { buildWheelLedScreenUrl, type LedScreenType } from '../services/publicDisplayService';
+import {
+  buildTournamentCastUrl,
+  UNIVERSAL_CAST_WINDOW_NAME,
+  type LedScreenType,
+} from '../services/publicDisplayService';
 import type { Team } from '../types/database';
 import { TeamCrest } from './TeamCrest';
 
@@ -668,7 +672,7 @@ export function KnockoutLotteryWheel({
             <button
               type="button"
               onClick={() => {
-                const url = buildWheelLedScreenUrl(tournamentId, ledScreenType);
+                const url = buildTournamentCastUrl(tournamentId, ledScreenType);
                 void navigator.clipboard?.writeText(url).then(() => {
                   setCopiedUrl(true);
                   window.setTimeout(() => setCopiedUrl(false), 1800);
@@ -681,16 +685,15 @@ export function KnockoutLotteryWheel({
               ) : (
                 <Copy className="h-3.5 w-3.5" />
               )}
-              {copiedUrl ? 'Copied' : 'Copy LED Link'}
+              {copiedUrl ? 'Copied' : 'Copy Cast Link'}
             </button>
             <a
-              href={buildWheelLedScreenUrl(tournamentId, ledScreenType)}
-              target="_blank"
-              rel="noopener noreferrer"
+              href={buildTournamentCastUrl(tournamentId, ledScreenType)}
+              target={UNIVERSAL_CAST_WINDOW_NAME}
               className="inline-flex min-h-[36px] items-center gap-1.5 rounded-lg border border-sky-400/40 bg-sky-500/15 px-3 text-xs font-bold text-sky-200 hover:bg-sky-500/25"
             >
               <Monitor className="h-3.5 w-3.5" />
-              Cast Wheel to LED
+              Universal Cast
             </a>
             {onClose && (
               <button

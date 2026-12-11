@@ -24,12 +24,14 @@ import {
 } from './services/authService';
 import { listMatchesByTournament, type MatchWithTeams } from './services/matchService';
 import {
-  buildLedScreenUrl,
   buildTournamentCastUrl,
   parseActiveAdTakeover,
   parseTournamentLedConfig,
+  pinMatchToTournamentCast,
   resolveTournamentCastMatchId,
+  sanitizeHydratedAd,
   subscribeLedConfig,
+  UNIVERSAL_CAST_WINDOW_NAME,
   type ActiveAdTakeover,
   type LedDisplayScale,
   type LedScreenType,
@@ -322,12 +324,12 @@ export default function App() {
     let cancelled = false;
     if (activeAdTournament) {
       const saved = parseTournamentLedConfig(activeAdTournament.rules_json);
-      setGlobalActiveAd(saved.activeAd);
+      setGlobalActiveAd(sanitizeHydratedAd(saved.activeAd));
     } else {
       void resolveTournamentCastMatchId(activeAdTournamentId)
         .then((res) => {
           if (!cancelled) {
-            setGlobalActiveAd(res.savedConfig.activeAd);
+            setGlobalActiveAd(sanitizeHydratedAd(res.savedConfig.activeAd));
           }
         })
         .catch(() => {});
@@ -604,12 +606,31 @@ export default function App() {
                       </button>
                       <a
                         href={castUrl}
-                        target="_blank"
-                        rel="noopener noreferrer"
+                        target={UNIVERSAL_CAST_WINDOW_NAME}
+                        onClick={() => {
+                          setGlobalActiveAd(null);
+                          void cancelAdTakeover({
+                            tournamentId: selectedTournamentId,
+                            matchId: fallbackAdMatchId,
+                            rulesJson: selT?.rules_json,
+                          })
+                            .then(({ nextRules }) => {
+                              if (nextRules) {
+                                setTournaments((prev) =>
+                                  prev.map((item) =>
+                                    item.id === selectedTournamentId
+                                      ? { ...item, rules_json: nextRules }
+                                      : item
+                                  )
+                                );
+                              }
+                            })
+                            .catch(() => {});
+                        }}
                         className="inline-flex min-h-[42px] items-center gap-1.5 rounded-lg bg-sky-400 px-3.5 text-xs font-bold text-slate-950 hover:bg-sky-300 whitespace-nowrap"
                       >
                         <Cast className="h-3.5 w-3.5" />
-                        Cast LED
+                        Universal Cast
                       </a>
                       <button
                         type="button"
@@ -733,15 +754,50 @@ export default function App() {
                             LED Remote
                           </button>
                         )}
-                        <a
-                          href={buildLedScreenUrl(m.id)}
-                          target="_blank"
-                          rel="noopener noreferrer"
-                          className="inline-flex min-h-[36px] items-center gap-1 rounded-lg border border-sky-400/40 bg-sky-500/10 px-2.5 py-1.5 text-xs font-bold text-sky-200 hover:bg-sky-500/20 whitespace-nowrap"
-                        >
-                          <Monitor className="h-3.5 w-3.5" />
-                          LED
-                        </a>
+                        {(() => {
+                          const tRow = tournaments.find((item) => item.id === m.tournament_id);
+                          const cfg = parseTournamentLedConfig(tRow?.rules_json);
+                          return (
+                            <a
+                              href={buildTournamentCastUrl(m.tournament_id, cfg.screenType, cfg.scale)}
+                              target={UNIVERSAL_CAST_WINDOW_NAME}
+                              onClick={() => {
+                                if (!canManageMatches) return;
+                                setGlobalActiveAd(null);
+                                void pinMatchToTournamentCast({
+                                  tournamentId: m.tournament_id,
+                                  matchId: m.id,
+                                  rulesJson: tRow?.rules_json ?? null,
+                                  config: {
+                                    screenType: cfg.screenType,
+                                    scale: cfg.scale,
+                                    soundEnabled: cfg.soundEnabled,
+                                    soundVolume: cfg.soundVolume,
+                                    sfxEnabled: cfg.sfxEnabled,
+                                    sfxVolume: cfg.sfxVolume,
+                                    layout: m.active_overlay_layout || 'tv',
+                                  },
+                                })
+                                  .then(({ nextRules }) => {
+                                    if (nextRules) {
+                                      setTournaments((prev) =>
+                                        prev.map((item) =>
+                                          item.id === m.tournament_id
+                                            ? { ...item, rules_json: nextRules }
+                                            : item
+                                        )
+                                      );
+                                    }
+                                  })
+                                  .catch(() => {});
+                              }}
+                              className="inline-flex min-h-[36px] items-center gap-1 rounded-lg border border-sky-400/40 bg-sky-500/10 px-2.5 py-1.5 text-xs font-bold text-sky-200 hover:bg-sky-500/20 whitespace-nowrap"
+                            >
+                              <Monitor className="h-3.5 w-3.5" />
+                              Cast
+                            </a>
+                          );
+                        })()}
                         {m.innings && m.innings.length > 0 && (
                           <button
                             type="button"

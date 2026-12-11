@@ -4,8 +4,9 @@ import { isKnockoutTournament } from '../engine/knockoutEngine';
 import { getSupabaseClient } from '../lib/supabase';
 import { listMatchesByTournament, type MatchWithTeams } from '../services/matchService';
 import {
-  buildLedScreenUrl,
+  buildTournamentCastUrl,
   loadLedMatchBundle,
+  UNIVERSAL_CAST_WINDOW_NAME,
   type LedMatchBundle,
 } from '../services/publicDisplayService';
 import { listTournaments } from '../services/tournamentService';
@@ -195,13 +196,12 @@ export function PublicMatchCentreView({
               </button>
 
               <a
-                href={buildLedScreenUrl(matchDetail.match.id)}
-                target="_blank"
-                rel="noopener noreferrer"
+                href={buildTournamentCastUrl(matchDetail.tournament.id)}
+                target={UNIVERSAL_CAST_WINDOW_NAME}
                 className="inline-flex min-h-[40px] items-center gap-1.5 rounded-lg border border-sky-400/40 bg-sky-500/15 px-3.5 text-xs font-bold text-sky-200 hover:bg-sky-500/25"
               >
                 <Monitor className="h-3.5 w-3.5" />
-                Open LED Screen
+                Universal Cast
               </a>
             </div>
 

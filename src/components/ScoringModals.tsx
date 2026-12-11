@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { X } from 'lucide-react';
 import type { ComputedDelivery, ComputedInningsState } from '../engine/cricketEngine';
 import type { ExtraType, Player, WicketType } from '../types/database';
@@ -167,6 +167,12 @@ export function ExtrasModal({
             </div>
           </div>
 
+          {mode === 'no_ball' && (
+            <p className="rounded-lg border border-amber-400/40 bg-amber-400/10 px-3 py-2 text-xs font-semibold text-amber-200">
+              Free Hit Rule: Next delivery will be a <strong className="text-white">FREE HIT</strong>.
+            </p>
+          )}
+
           <button
             type="button"
             onClick={() =>
@@ -218,6 +224,8 @@ const WICKET_TYPES: { id: WicketType; label: string }[] = [
   { id: 'retired_out', label: 'Retired Out' },
 ];
 
+const FREE_HIT_SAFE_TYPES = new Set<WicketType>(['bowled', 'caught', 'lbw', 'hit_wicket']);
+
 export function WicketModal({
   state,
   battingXIPlayers,
@@ -229,17 +237,15 @@ export function WicketModal({
 }: WicketModalProps) {
   const strikerId = state.strikerId ?? '';
   const nonStrikerId = state.nonStrikerId ?? '';
+  const isFreeHit = Boolean(state.isFreeHit);
 
-  const [wicketType, setWicketType] = useState<WicketType>('caught');
+  const [wicketType, setWicketType] = useState<WicketType>(isFreeHit ? 'run_out' : 'caught');
   const [dismissedId, setDismissedId] = useState<string>(strikerId);
   const [fielderId, setFielderId] = useState<string>('');
   const [runsCompleted, setRunsCompleted] = useState(0);
   const [extraType, setExtraType] = useState<ExtraType>('none');
   const [extraRuns, setExtraRuns] = useState(0);
   const [crossed, setCrossed] = useState(false);
-
-  const isRetirement = wicketType === 'retired_hurt' || wicketType === 'retired_out';
-  const willInningsEnd = wicketType !== 'retired_hurt' && state.wickets + 1 >= maxWickets;
 
   const availableIncoming = battingXIPlayers.filter((p) => {
     if (p.id === strikerId || p.id === nonStrikerId) return false;
@@ -248,18 +254,54 @@ export function WicketModal({
     return !stat.isOut; // Retired hurt players can return!
   });
 
+  const isRetirement = wicketType === 'retired_hurt' || wicketType === 'retired_out';
+  const isProtectedByFreeHit = isFreeHit && FREE_HIT_SAFE_TYPES.has(wicketType);
+  const willInningsEnd =
+    wicketType !== 'retired_hurt' &&
+    !isProtectedByFreeHit &&
+    (state.wickets + 1 >= maxWickets || availableIncoming.length === 0);
+
   const [newBatsmanId, setNewBatsmanId] = useState<string>(availableIncoming[0]?.id ?? '');
+
+  useEffect(() => {
+    if (!dismissedId || (dismissedId !== strikerId && dismissedId !== nonStrikerId)) {
+      setDismissedId(strikerId);
+    }
+  }, [dismissedId, strikerId, nonStrikerId]);
+
+  useEffect(() => {
+    if (availableIncoming.length === 0) {
+      if (newBatsmanId) setNewBatsmanId('');
+      return;
+    }
+    if (!availableIncoming.some((p) => p.id === newBatsmanId)) {
+      setNewBatsmanId(availableIncoming[0].id);
+    }
+  }, [availableIncoming, newBatsmanId]);
 
   const needsFielder =
     wicketType === 'caught' || wicketType === 'run_out' || wicketType === 'stumped';
 
   const canChooseDismissed = wicketType === 'run_out' || isRetirement;
+  const cannotSubmitRetiredHurt =
+    wicketType === 'retired_hurt' && availableIncoming.length === 0;
+  const submitDisabled =
+    isProtectedByFreeHit ||
+    cannotSubmitRetiredHurt ||
+    (!willInningsEnd && !newBatsmanId);
 
   return (
     <div className="fixed inset-0 z-50 flex items-end justify-center bg-black/80 p-0 sm:items-center sm:p-4">
       <div className="max-h-[90vh] w-full max-w-lg overflow-y-auto rounded-t-2xl border border-slate-700 bg-[#0d1422] p-5 sm:rounded-2xl">
         <div className="flex items-center justify-between border-b border-slate-800 pb-3">
-          <h3 className="font-display text-base font-bold text-white">Record Dismissal</h3>
+          <div className="flex items-center gap-2">
+            <h3 className="font-display text-base font-bold text-white">Record Dismissal</h3>
+            {isFreeHit && (
+              <span className="rounded-md border border-amber-400/60 bg-amber-400/20 px-2 py-0.5 text-[10px] font-black uppercase tracking-wider text-amber-300">
+                Free Hit Active
+              </span>
+            )}
+          </div>
           <button
             type="button"
             onClick={onClose}
@@ -271,28 +313,53 @@ export function WicketModal({
         </div>
 
         <div className="mt-4 space-y-4">
+          {isFreeHit && (
+            <div className="rounded-lg border border-amber-400/45 bg-amber-500/10 px-3 py-2 text-xs text-amber-200">
+              <strong className="font-bold text-amber-300">FREE HIT BALL:</strong> Bowled, Caught,
+              LBW &amp; Hit Wicket are <strong className="text-white">NOT OUT</strong> (score any
+              runs on the keypad instead). <strong className="text-white">Run Out</strong> (striker
+              or non-striker) &amp; <strong className="text-white">Stumped</strong> are{' '}
+              <strong className="text-red-300">OUT</strong>.
+            </div>
+          )}
+
           <div>
             <p className="mb-2 text-xs font-medium text-slate-300">Dismissal Type</p>
             <div className="grid grid-cols-2 gap-2 sm:grid-cols-4">
-              {WICKET_TYPES.map((wt) => (
-                <button
-                  key={wt.id}
-                  type="button"
-                  onClick={() => {
-                    setWicketType(wt.id);
-                    if (wt.id !== 'run_out' && wt.id !== 'retired_hurt' && wt.id !== 'retired_out') {
-                      setDismissedId(strikerId);
+              {WICKET_TYPES.map((wt) => {
+                const blockedOnFreeHit = isFreeHit && FREE_HIT_SAFE_TYPES.has(wt.id);
+                return (
+                  <button
+                    key={wt.id}
+                    type="button"
+                    disabled={blockedOnFreeHit}
+                    title={
+                      blockedOnFreeHit
+                        ? 'Not out on a Free Hit (only Run Out, Stumped & Retirements apply)'
+                        : undefined
                     }
-                  }}
-                  className={`min-h-[42px] rounded-lg border px-2 text-xs font-semibold transition ${
-                    wicketType === wt.id
-                      ? 'border-red-400 bg-red-500/20 text-white'
-                      : 'border-slate-700 bg-slate-950 text-slate-300'
-                  }`}
-                >
-                  {wt.label}
-                </button>
-              ))}
+                    onClick={() => {
+                      setWicketType(wt.id);
+                      if (
+                        wt.id !== 'run_out' &&
+                        wt.id !== 'retired_hurt' &&
+                        wt.id !== 'retired_out'
+                      ) {
+                        setDismissedId(strikerId);
+                      }
+                    }}
+                    className={`min-h-[42px] rounded-lg border px-2 text-xs font-semibold transition ${
+                      blockedOnFreeHit
+                        ? 'cursor-not-allowed border-slate-800/80 bg-slate-950/40 text-slate-600 line-through'
+                        : wicketType === wt.id
+                          ? 'border-red-400 bg-red-500/20 text-white'
+                          : 'border-slate-700 bg-slate-950 text-slate-300'
+                    }`}
+                  >
+                    {wt.label}
+                  </button>
+                );
+              })}
             </div>
           </div>
 
@@ -437,9 +504,23 @@ export function WicketModal({
             </div>
           )}
 
+          {willInningsEnd && (
+            <p className="rounded-lg border border-amber-400/35 bg-amber-500/10 px-3 py-2 text-xs font-semibold text-amber-200">
+              {availableIncoming.length === 0
+                ? 'Last wicket / no remaining batters — confirming this dismissal will complete the innings.'
+                : 'Final wicket — confirming this dismissal will complete the innings.'}
+            </p>
+          )}
+
+          {cannotSubmitRetiredHurt && (
+            <p className="rounded-lg border border-red-400/40 bg-red-950/30 px-3 py-2 text-xs text-red-200">
+              No incoming batters remain for Retired Hurt. Use Retired Out if innings should end.
+            </p>
+          )}
+
           <button
             type="button"
-            disabled={!willInningsEnd && !newBatsmanId}
+            disabled={submitDisabled}
             onClick={() =>
               onSubmit({
                 wicketType,

@@ -480,4 +480,86 @@ test('series MVP ranking aggregates match stats and rewards MOTM awards', () => 
   assert.ok(ranked[0].impactPoints > ranked[1].impactPoints);
 });
 
+test('free hit after no-ball ignores bowled/caught/lbw/hit_wicket while counting runs and allows run-out and stumped', () => {
+  // 1. No-ball triggers Free Hit; wide carries Free Hit over; bowled with 1 run off bat keeps batter not out and counts runs
+  const state1 = replayInnings(baseRules, [
+    ball(1, { extraType: 'no_ball', runsOffBat: 1 }), // nb(1)+1 = 2; p2 on strike, Free Hit active
+    ball(2, { extraType: 'wide', extraRuns: 0 }), // wide during Free Hit keeps Free Hit active
+    ball(3, {
+      runsOffBat: 2,
+      isWicket: true,
+      wicketType: 'bowled',
+      dismissedPlayerId: 'p2',
+      newBatsmanId: 'p3',
+    }), // Free Hit delivery: bowled is NOT OUT, 2 runs still count, Free Hit consumed
+  ]);
+
+  assert.equal(state1.totalRuns, 5); // 2 + 1 + 2
+  assert.equal(state1.wickets, 0);
+  assert.equal(state1.legalBalls, 1);
+  assert.equal(state1.isFreeHit, false);
+  assert.equal(state1.batters['p2'].isOut, false);
+  assert.equal(state1.batters['p2'].runs, 2);
+  assert.equal(state1.deliveries[2].isFreeHitDelivery, true);
+  assert.equal(state1.deliveries[2].isWicket, false);
+
+  // 2. Caught off a Free Hit with 4 runs is NOT OUT and 4 counts; then stumped / run-out (striker & non-striker) ARE OUT
+  const state2 = replayInnings(baseRules, [
+    ball(1, { extraType: 'no_ball', runsOffBat: 0 }), // Free Hit active
+    ball(2, {
+      runsOffBat: 4,
+      isWicket: true,
+      wicketType: 'caught',
+      dismissedPlayerId: 'p1',
+      newBatsmanId: 'p3',
+    }), // Caught ignored, 4 counts
+    ball(3, { extraType: 'no_ball', runsOffBat: 0 }), // Free Hit active again
+    ball(4, {
+      runsOffBat: 1,
+      isWicket: true,
+      wicketType: 'run_out',
+      dismissedPlayerId: 'p2', // non-striker run out
+      fielderId: 'f1',
+      newBatsmanId: 'p3',
+    }), // Run out COUNTS on Free Hit!
+    ball(5, { extraType: 'no_ball', runsOffBat: 0 }), // Free Hit active again
+    ball(6, {
+      extraType: 'wide',
+      isWicket: true,
+      wicketType: 'stumped',
+      dismissedPlayerId: 'p1',
+      fielderId: 'wk1',
+      newBatsmanId: 'p4',
+    }), // Stumped off wide COUNTS on Free Hit!
+  ]);
+
+  assert.equal(state2.wickets, 2);
+  assert.equal(state2.batters['p1'].isOut, true);
+  assert.equal(state2.batters['p1'].runs, 5); // 4 on caught Free Hit + 1 before non-striker run out
+  assert.equal(state2.batters['p2'].isOut, true);
+  assert.equal(state2.totalRuns, 9); // 1(nb)+4 + 1(nb)+1 + 1(nb)+1(wd)
+});
+
+test('Super Over dismissal with no incoming batters completes innings cleanly instead of trapping scorer', () => {
+  const soRules: InningsRules = {
+    ...baseRules,
+    totalOvers: 1,
+    maxOversPerBowler: 1,
+    playersPerSide: 2,
+    maxWickets: 2,
+  };
+  const completed = replayInnings(soRules, [
+    ball(1, {
+      isWicket: true,
+      wicketType: 'caught',
+      dismissedPlayerId: 'p1',
+      newBatsmanId: null,
+    }),
+  ]);
+  assert.equal(completed.wickets, 1);
+  assert.equal(completed.isCompleted, true);
+  assert.equal(completed.completionReason, 'all_out');
+});
+
+
 

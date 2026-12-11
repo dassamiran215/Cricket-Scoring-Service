@@ -9,8 +9,10 @@ import {
   Copy,
   Edit3,
   Flag,
+  Home,
   Megaphone,
   Monitor,
+  Music2,
   Play,
   RefreshCw,
   RotateCcw,
@@ -18,6 +20,7 @@ import {
   Trophy,
   Volume2,
   VolumeX,
+  Youtube,
 } from 'lucide-react';
 import {
   computeAutoMotm,
@@ -33,9 +36,9 @@ import { cancelAdTakeover } from '../services/adMediaService';
 import { BatBallLoader } from './BatBallLoader';
 import {
   broadcastLedConfig,
-  buildLedScreenUrl,
   buildTournamentCastUrl,
   cancelAwardsCast,
+  cancelHomeBannerCast,
   cancelStatsCast,
   cancelStatusCast,
   dismissChampionCelebration,
@@ -47,23 +50,31 @@ import {
   parseMatchIntroBanner,
   parseStatsCastTab,
   parseTournamentLedConfig,
+  parseYouTubeCast,
   persistTournamentLedConfig,
   pinMatchToTournamentCast,
+  sanitizeHydratedAd,
   subscribeLedConfig,
   triggerAwardsCast,
+  triggerHomeBannerCast,
   triggerStatusCast,
+  UNIVERSAL_CAST_WINDOW_NAME,
   updateMatchLedLayout,
   type ActiveAdTakeover,
   type AwardsCastState,
   type ChampionCelebrationState,
+  type CustomSoundItem,
   type FinalistsRevealState,
   type LedDisplayScale,
   type LedScreenType,
   type MatchIntroBannerState,
   type StatsCastTab,
+  type YouTubeCastState,
 } from '../services/publicDisplayService';
 import { LedRemoteControl } from './LedRemoteControl';
 import { PushAdModal } from './PushAdModal';
+import { SoundboardPanel } from './SoundboardPanel';
+import { YouTubeCastModal } from './YouTubeCastModal';
 import {
   buildInningsRules,
   editDeliveryInDb,
@@ -191,6 +202,8 @@ export function LiveScoringView({ matchId, onExit }: LiveScoringViewProps) {
   const [ledScale, setLedScale] = useState<LedDisplayScale>('normal');
   const [soundEnabled, setSoundEnabled] = useState<boolean>(true);
   const [soundVolume, setSoundVolume] = useState<number>(40);
+  const [sfxEnabled, setSfxEnabled] = useState<boolean>(true);
+  const [sfxVolume, setSfxVolume] = useState<number>(85);
   const soundPersistTimerRef = useRef<number | null>(null);
   const [copiedLedUrl, setCopiedLedUrl] = useState(false);
   const [finalizedMode, setFinalizedMode] = useState(false);
@@ -204,6 +217,12 @@ export function LiveScoringView({ matchId, onExit }: LiveScoringViewProps) {
     useState<ChampionCelebrationState | null>(null);
   const [matchIntroBanner, setMatchIntroBanner] = useState<MatchIntroBannerState | null>(null);
   const [awardsCast, setAwardsCast] = useState<AwardsCastState | null>(null);
+  const [homeBannerCast, setHomeBannerCast] = useState(false);
+  const [castingHomeBusy, setCastingHomeBusy] = useState(false);
+  const [youtubeCast, setYoutubeCast] = useState<YouTubeCastState | null>(null);
+  const [customSounds, setCustomSounds] = useState<CustomSoundItem[]>([]);
+  const [showYouTubeModal, setShowYouTubeModal] = useState(false);
+  const [showSoundboardModal, setShowSoundboardModal] = useState(false);
   const [castingStatusBusy, setCastingStatusBusy] = useState(false);
   const [cancellingStatsCast, setCancellingStatsCast] = useState(false);
   const [goingLiveBusy, setGoingLiveBusy] = useState(false);
@@ -213,6 +232,16 @@ export function LiveScoringView({ matchId, onExit }: LiveScoringViewProps) {
   const [castingMotmBusy, setCastingMotmBusy] = useState(false);
   const manualPotmEditedRef = useRef<boolean>(false);
   const autoCastSyncedForMatchRef = useRef<string | null>(null);
+  const homeBannerCastRef = useRef<boolean>(false);
+  const awardsCastRef = useRef<AwardsCastState | null>(null);
+
+  useEffect(() => {
+    homeBannerCastRef.current = homeBannerCast;
+  }, [homeBannerCast]);
+
+  useEffect(() => {
+    awardsCastRef.current = awardsCast;
+  }, [awardsCast]);
 
   const loadData = useCallback(async () => {
     setError(null);
@@ -227,13 +256,18 @@ export function LiveScoringView({ matchId, onExit }: LiveScoringViewProps) {
       setLedScale(savedLed.scale);
       setSoundEnabled(savedLed.soundEnabled);
       setSoundVolume(savedLed.soundVolume);
-      setActiveAd(savedLed.activeAd);
+      setSfxEnabled(savedLed.sfxEnabled);
+      setSfxVolume(savedLed.sfxVolume);
+      setActiveAd(sanitizeHydratedAd(savedLed.activeAd));
       setStatusCast(savedLed.statusCast);
       setStatsCastTab(savedLed.statsCastTab);
       setFinalistsReveal(savedLed.finalistsReveal);
       setChampionCelebration(savedLed.championCelebration);
       setMatchIntroBanner(savedLed.matchIntroBanner);
       setAwardsCast(savedLed.awardsCast);
+      setHomeBannerCast(savedLed.homeBannerCast);
+      setYoutubeCast(savedLed.youtubeCast);
+      setCustomSounds(savedLed.customSounds);
 
       if (data.match.player_of_match_id && !manualPotmEditedRef.current) {
         setPotmId(data.match.player_of_match_id);
@@ -258,6 +292,18 @@ export function LiveScoringView({ matchId, onExit }: LiveScoringViewProps) {
   useEffect(() => {
     if (!activeTournamentIdForAd) return;
     const unsub = subscribeLedConfig(activeTournamentIdForAd, (cfg) => {
+      if (typeof cfg.soundEnabled === 'boolean') {
+        setSoundEnabled(cfg.soundEnabled);
+      }
+      if (typeof cfg.soundVolume === 'number') {
+        setSoundVolume(cfg.soundVolume);
+      }
+      if (typeof cfg.sfxEnabled === 'boolean') {
+        setSfxEnabled(cfg.sfxEnabled);
+      }
+      if (typeof cfg.sfxVolume === 'number') {
+        setSfxVolume(cfg.sfxVolume);
+      }
       if (cfg.activeAd !== undefined) {
         setActiveAd(cfg.activeAd ?? null);
       }
@@ -279,6 +325,15 @@ export function LiveScoringView({ matchId, onExit }: LiveScoringViewProps) {
       if ('awardsCast' in cfg) {
         setAwardsCast(parseAwardsCast(cfg.awardsCast));
       }
+      if (typeof cfg.homeBannerCast === 'boolean') {
+        setHomeBannerCast(cfg.homeBannerCast);
+      }
+      if ('youtubeCast' in cfg) {
+        setYoutubeCast(parseYouTubeCast(cfg.youtubeCast));
+      }
+      if (Array.isArray(cfg.customSounds)) {
+        setCustomSounds(cfg.customSounds);
+      }
     });
     return () => unsub();
   }, [activeTournamentIdForAd]);
@@ -292,7 +347,13 @@ export function LiveScoringView({ matchId, onExit }: LiveScoringViewProps) {
         setLedLayout(targetLayout);
         void updateMatchLedLayout(bundle.match.id, targetLayout).catch(() => {});
       }
+      setActiveAd(null);
       setMatchIntroBanner(null);
+      setHomeBannerCast(false);
+      setAwardsCast(null);
+      setStatusCast(false);
+      setStatsCastTab(null);
+      setYoutubeCast(null);
       autoCastSyncedForMatchRef.current = bundle.match.id;
       void pinMatchToTournamentCast({
         tournamentId: bundle.tournament.id,
@@ -303,12 +364,14 @@ export function LiveScoringView({ matchId, onExit }: LiveScoringViewProps) {
           scale: ledScale,
           soundEnabled,
           soundVolume,
+          sfxEnabled,
+          sfxVolume,
           layout: targetLayout,
           matchIntroBanner: null,
         },
       }).catch(() => {});
     },
-    [bundle, ledLayout, screenType, ledScale, soundEnabled, soundVolume]
+    [bundle, ledLayout, screenType, ledScale, soundEnabled, soundVolume, sfxEnabled, sfxVolume]
   );
 
   const isIntroBannerShowing = Boolean(
@@ -319,7 +382,13 @@ export function LiveScoringView({ matchId, onExit }: LiveScoringViewProps) {
     if (!bundle) return;
     setGoingLiveBusy(true);
     setError(null);
+    setActiveAd(null);
     setMatchIntroBanner(null);
+    setHomeBannerCast(false);
+    setAwardsCast(null);
+    setStatusCast(false);
+    setStatsCastTab(null);
+    setYoutubeCast(null);
     setLedLayout('tv');
     autoCastSyncedForMatchRef.current = bundle.match.id;
     try {
@@ -332,6 +401,8 @@ export function LiveScoringView({ matchId, onExit }: LiveScoringViewProps) {
           scale: ledScale,
           soundEnabled,
           soundVolume,
+          sfxEnabled,
+          sfxVolume,
         },
       });
       if (nextRules) {
@@ -344,7 +415,7 @@ export function LiveScoringView({ matchId, onExit }: LiveScoringViewProps) {
     } finally {
       setGoingLiveBusy(false);
     }
-  }, [bundle, screenType, ledScale, soundEnabled, soundVolume]);
+  }, [bundle, screenType, ledScale, soundEnabled, soundVolume, sfxEnabled, sfxVolume]);
 
   // Compute deterministic innings state from rules + deliveries
   const { rules, state } = useMemo(() => {
@@ -544,10 +615,16 @@ export function LiveScoringView({ matchId, onExit }: LiveScoringViewProps) {
     if (!bundle || !bundle.activeInnings || !rules || !state) return;
     if (state.isCompleted || syncState === 'saving') return;
 
-    const bowlerToUse =
-      state.awaitingNewBowler || !selectedBowlerId
+    const validBowlerIds = new Set(bowlingXIPlayers.map((p) => p.id));
+    const candidateBowler =
+      selectedBowlerId && validBowlerIds.has(selectedBowlerId)
         ? selectedBowlerId
-        : selectedBowlerId || state.currentBowlerId || '';
+        : state.currentBowlerId && validBowlerIds.has(state.currentBowlerId)
+          ? state.currentBowlerId
+          : '';
+    const bowlerToUse = state.awaitingNewBowler
+      ? candidateBowler
+      : candidateBowler || bowlingXIPlayers[0]?.id || '';
 
     if (
       state.awaitingNewBowler &&
@@ -623,7 +700,11 @@ export function LiveScoringView({ matchId, onExit }: LiveScoringViewProps) {
         };
       });
       setSyncState('online');
-      if (autoCastSyncedForMatchRef.current !== bundle.match.id) {
+      if (
+        autoCastSyncedForMatchRef.current !== bundle.match.id &&
+        !homeBannerCastRef.current &&
+        !awardsCastRef.current
+      ) {
         syncActiveLiveCast(false);
       }
 
@@ -719,7 +800,11 @@ export function LiveScoringView({ matchId, onExit }: LiveScoringViewProps) {
         setSelectedBowlerId(res.state.currentBowlerId);
       }
       setSyncState('online');
-      if (autoCastSyncedForMatchRef.current !== bundle.match.id) {
+      if (
+        autoCastSyncedForMatchRef.current !== bundle.match.id &&
+        !homeBannerCastRef.current &&
+        !awardsCastRef.current
+      ) {
         syncActiveLiveCast(false);
       }
     } catch (err) {
@@ -771,7 +856,11 @@ export function LiveScoringView({ matchId, onExit }: LiveScoringViewProps) {
         };
       });
       setSyncState('online');
-      if (autoCastSyncedForMatchRef.current !== bundle.match.id) {
+      if (
+        autoCastSyncedForMatchRef.current !== bundle.match.id &&
+        !homeBannerCastRef.current &&
+        !awardsCastRef.current
+      ) {
         syncActiveLiveCast(false);
       }
     } catch (err) {
@@ -907,6 +996,11 @@ export function LiveScoringView({ matchId, onExit }: LiveScoringViewProps) {
         tieBreakerReason: tieBreakReason,
       });
       setMatchIntroBanner(null);
+      setHomeBannerCast(false);
+      setAwardsCast(null);
+      setStatusCast(false);
+      setStatsCastTab(null);
+      setYoutubeCast(null);
       void pinMatchToTournamentCast({
         tournamentId: bundle.tournament.id,
         matchId: bundle.match.id,
@@ -916,6 +1010,8 @@ export function LiveScoringView({ matchId, onExit }: LiveScoringViewProps) {
           scale: ledScale,
           soundEnabled,
           soundVolume,
+          sfxEnabled,
+          sfxVolume,
           layout: 'result',
           matchIntroBanner: null,
         },
@@ -1049,7 +1145,7 @@ export function LiveScoringView({ matchId, onExit }: LiveScoringViewProps) {
           <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-emerald-400/45 bg-emerald-500/10 px-3 py-2">
             <div className="min-w-0 text-xs">
               <span className="font-extrabold uppercase tracking-wider text-emerald-300">
-                Matchup &amp; Toss Banner Live on Screen:
+                Pre-Match Intro / Playing Lineup On Screen:
               </span>{' '}
               <span className="font-semibold text-white">
                 {matchIntroBanner.tossWinnerName} won toss &amp; opted to{' '}
@@ -1099,8 +1195,14 @@ export function LiveScoringView({ matchId, onExit }: LiveScoringViewProps) {
                 key={mode.id}
                 type="button"
                 onClick={() => {
+                  setActiveAd(null);
                   setLedLayout(mode.id);
                   setMatchIntroBanner(null);
+                  setHomeBannerCast(false);
+                  setAwardsCast(null);
+                  setStatusCast(false);
+                  setStatsCastTab(null);
+                  setYoutubeCast(null);
                   void pinMatchToTournamentCast({
                     tournamentId: tournament.id,
                     matchId: match.id,
@@ -1110,6 +1212,8 @@ export function LiveScoringView({ matchId, onExit }: LiveScoringViewProps) {
                       scale: ledScale,
                       soundEnabled,
                       soundVolume,
+                      sfxEnabled,
+                      sfxVolume,
                       layout: mode.id,
                       matchIntroBanner: null,
                     },
@@ -1119,7 +1223,7 @@ export function LiveScoringView({ matchId, onExit }: LiveScoringViewProps) {
                   });
                 }}
                 className={`min-h-[34px] rounded-lg px-2.5 text-xs font-semibold transition ${
-                  ledLayout === mode.id && !isIntroBannerShowing
+                  ledLayout === mode.id && !isIntroBannerShowing && !homeBannerCast
                     ? 'bg-amber-400 text-slate-950'
                     : 'border border-slate-700 bg-slate-950 text-slate-300 hover:text-white'
                 }`}
@@ -1142,7 +1246,14 @@ export function LiveScoringView({ matchId, onExit }: LiveScoringViewProps) {
                 type="button"
                 onClick={() => {
                   setScreenType(opt.id);
-                  const nextCfg = { screenType: opt.id, scale: ledScale, soundEnabled, soundVolume };
+                  const nextCfg = {
+                    screenType: opt.id,
+                    scale: ledScale,
+                    soundEnabled,
+                    soundVolume,
+                    sfxEnabled,
+                    sfxVolume,
+                  };
                   void broadcastLedConfig(match.id, nextCfg);
                   void broadcastLedConfig(tournament.id, nextCfg);
                   void persistTournamentLedConfig(tournament.id, tournament.rules_json, nextCfg).catch(
@@ -1171,7 +1282,14 @@ export function LiveScoringView({ matchId, onExit }: LiveScoringViewProps) {
                 type="button"
                 onClick={() => {
                   setLedScale(opt.id);
-                  const nextCfg = { screenType, scale: opt.id, soundEnabled, soundVolume };
+                  const nextCfg = {
+                    screenType,
+                    scale: opt.id,
+                    soundEnabled,
+                    soundVolume,
+                    sfxEnabled,
+                    sfxVolume,
+                  };
                   void broadcastLedConfig(match.id, nextCfg);
                   void broadcastLedConfig(tournament.id, nextCfg);
                   void persistTournamentLedConfig(tournament.id, tournament.rules_json, nextCfg).catch(
@@ -1189,7 +1307,7 @@ export function LiveScoringView({ matchId, onExit }: LiveScoringViewProps) {
             ))}
           </div>
 
-          {/* Operator Crowd & Celebration Sound Bar */}
+          {/* Operator Crowd Background & Sound Effects Separate Controllers */}
           <div className="inline-flex min-h-[34px] items-center gap-2 rounded-lg border border-slate-700 bg-slate-950 px-2.5">
             <button
               type="button"
@@ -1203,6 +1321,8 @@ export function LiveScoringView({ matchId, onExit }: LiveScoringViewProps) {
                   scale: ledScale,
                   soundEnabled: nextSound,
                   soundVolume: nextVol,
+                  sfxEnabled,
+                  sfxVolume,
                 };
                 void broadcastLedConfig(match.id, nextCfg);
                 void broadcastLedConfig(tournament.id, nextCfg);
@@ -1213,7 +1333,7 @@ export function LiveScoringView({ matchId, onExit }: LiveScoringViewProps) {
               className={`inline-flex items-center gap-1 text-xs font-bold transition ${
                 soundEnabled && soundVolume > 0 ? 'text-amber-300' : 'text-slate-400'
               }`}
-              title="Mute / Unmute stadium sound"
+              title="Mute / Unmute continuous stadium crowd background loop"
             >
               {soundEnabled && soundVolume > 0 ? (
                 <Volume2 className="h-3.5 w-3.5" />
@@ -1221,12 +1341,12 @@ export function LiveScoringView({ matchId, onExit }: LiveScoringViewProps) {
                 <VolumeX className="h-3.5 w-3.5" />
               )}
               <span className="hidden sm:inline">
-                {soundEnabled && soundVolume > 0 ? 'Crowd' : 'Muted'}
+                {soundEnabled && soundVolume > 0 ? 'Crowd' : 'Crowd Off'}
               </span>
             </button>
             <input
               type="range"
-              aria-label="Stadium crowd and celebration volume"
+              aria-label="Stadium crowd background volume"
               min={0}
               max={100}
               step={5}
@@ -1241,6 +1361,8 @@ export function LiveScoringView({ matchId, onExit }: LiveScoringViewProps) {
                   scale: ledScale,
                   soundEnabled: nextSound,
                   soundVolume: nextVol,
+                  sfxEnabled,
+                  sfxVolume,
                 };
                 void broadcastLedConfig(match.id, nextCfg);
                 void broadcastLedConfig(tournament.id, nextCfg);
@@ -1253,16 +1375,146 @@ export function LiveScoringView({ matchId, onExit }: LiveScoringViewProps) {
                   );
                 }, 350);
               }}
-              className="h-1.5 w-20 cursor-pointer accent-amber-400 sm:w-24"
+              className="h-1.5 w-16 cursor-pointer accent-amber-400 sm:w-20"
             />
             <span className="w-8 text-right font-mono-num text-[11px] font-bold text-slate-300">
               {soundEnabled ? `${soundVolume}%` : '0%'}
             </span>
           </div>
+
+          <div className="inline-flex min-h-[34px] items-center gap-2 rounded-lg border border-slate-700 bg-slate-950 px-2.5">
+            <button
+              type="button"
+              onClick={() => {
+                const nextSfx = !sfxEnabled;
+                const nextVol = nextSfx && sfxVolume === 0 ? 85 : sfxVolume;
+                setSfxEnabled(nextSfx);
+                setSfxVolume(nextVol);
+                const nextCfg = {
+                  screenType,
+                  scale: ledScale,
+                  soundEnabled,
+                  soundVolume,
+                  sfxEnabled: nextSfx,
+                  sfxVolume: nextVol,
+                };
+                void broadcastLedConfig(match.id, nextCfg);
+                void broadcastLedConfig(tournament.id, nextCfg);
+                void persistTournamentLedConfig(tournament.id, tournament.rules_json, nextCfg).catch(
+                  () => {}
+                );
+              }}
+              className={`inline-flex items-center gap-1 text-xs font-bold transition ${
+                sfxEnabled && sfxVolume > 0 ? 'text-sky-300' : 'text-slate-400'
+              }`}
+              title="Mute / Unmute 4/6/W, No-Ball siren, transitions & soundboard SFX"
+            >
+              {sfxEnabled && sfxVolume > 0 ? (
+                <Volume2 className="h-3.5 w-3.5" />
+              ) : (
+                <VolumeX className="h-3.5 w-3.5" />
+              )}
+              <span className="hidden sm:inline">
+                {sfxEnabled && sfxVolume > 0 ? 'SFX' : 'SFX Off'}
+              </span>
+            </button>
+            <input
+              type="range"
+              aria-label="Sound effects and siren volume"
+              min={0}
+              max={100}
+              step={5}
+              value={sfxEnabled ? sfxVolume : 0}
+              onChange={(e) => {
+                const nextVol = Number(e.target.value);
+                const nextSfx = nextVol > 0;
+                setSfxVolume(nextVol);
+                setSfxEnabled(nextSfx);
+                const nextCfg = {
+                  screenType,
+                  scale: ledScale,
+                  soundEnabled,
+                  soundVolume,
+                  sfxEnabled: nextSfx,
+                  sfxVolume: nextVol,
+                };
+                void broadcastLedConfig(match.id, nextCfg);
+                void broadcastLedConfig(tournament.id, nextCfg);
+                if (soundPersistTimerRef.current) {
+                  window.clearTimeout(soundPersistTimerRef.current);
+                }
+                soundPersistTimerRef.current = window.setTimeout(() => {
+                  void persistTournamentLedConfig(tournament.id, tournament.rules_json, nextCfg).catch(
+                    () => {}
+                  );
+                }, 350);
+              }}
+              className="h-1.5 w-16 cursor-pointer accent-sky-400 sm:w-20"
+            />
+            <span className="w-8 text-right font-mono-num text-[11px] font-bold text-slate-300">
+              {sfxEnabled ? `${sfxVolume}%` : '0%'}
+            </span>
+          </div>
+
+          <button
+            type="button"
+            disabled={castingHomeBusy}
+            onClick={async () => {
+              setCastingHomeBusy(true);
+              try {
+                if (homeBannerCast) {
+                  const { nextRules } = await cancelHomeBannerCast({
+                    tournamentId: tournament.id,
+                    matchId: match.id,
+                    rulesJson: tournament.rules_json,
+                  });
+                  setHomeBannerCast(false);
+                  if (nextRules) {
+                    setBundle((prev) =>
+                      prev ? { ...prev, tournament: { ...prev.tournament, rules_json: nextRules } } : null
+                    );
+                  }
+                } else {
+                  const { nextRules } = await triggerHomeBannerCast({
+                    tournamentId: tournament.id,
+                    matchId: match.id,
+                    rulesJson: tournament.rules_json,
+                  });
+                  setHomeBannerCast(true);
+                  setStatusCast(false);
+                  setStatsCastTab(null);
+                  setAwardsCast(null);
+                  setYoutubeCast(null);
+                  setActiveAd(null);
+                  setMatchIntroBanner(null);
+                  setFinalistsReveal(null);
+                  setChampionCelebration(null);
+                  if (nextRules) {
+                    setBundle((prev) =>
+                      prev ? { ...prev, tournament: { ...prev.tournament, rules_json: nextRules } } : null
+                    );
+                  }
+                }
+              } catch (err) {
+                setError(formatErrorMessage(err, 'Unable to toggle Tournament Home Screen banner.'));
+              } finally {
+                setCastingHomeBusy(false);
+              }
+            }}
+            className={`inline-flex min-h-[34px] items-center gap-1.5 rounded-lg px-3 text-xs font-extrabold transition disabled:opacity-60 whitespace-nowrap ${
+              homeBannerCast
+                ? 'bg-amber-400 text-slate-950 shadow-[0_0_16px_rgba(251,191,36,0.35)] hover:bg-amber-300'
+                : 'border border-amber-400/50 bg-amber-400/15 text-amber-200 hover:bg-amber-400/25'
+            }`}
+          >
+            <Home className="h-3.5 w-3.5" />
+            {castingHomeBusy ? 'Switching...' : homeBannerCast ? 'Home Banner Live' : 'Home Screen'}
+          </button>
+
           <button
             type="button"
             onClick={() => {
-              const url = buildLedScreenUrl(match.id, screenType, ledScale);
+              const url = buildTournamentCastUrl(tournament.id, screenType, ledScale);
               const markCopied = () => {
                 setCopiedLedUrl(true);
                 window.setTimeout(() => setCopiedLedUrl(false), 1800);
@@ -1294,13 +1546,15 @@ export function LiveScoringView({ matchId, onExit }: LiveScoringViewProps) {
             className="inline-flex min-h-[34px] items-center gap-1 rounded-lg border border-slate-700 bg-slate-950 px-2.5 text-xs font-semibold text-slate-200 hover:text-white"
           >
             {copiedLedUrl ? <Check className="h-3.5 w-3.5 text-amber-400" /> : <Copy className="h-3.5 w-3.5" />}
-            {copiedLedUrl ? 'Copied' : 'Copy Link'}
+            {copiedLedUrl ? 'Copied' : 'Copy Cast'}
           </button>
           <a
             href={buildTournamentCastUrl(tournament.id, screenType, ledScale)}
-            target="_blank"
-            rel="noopener noreferrer"
+            target={UNIVERSAL_CAST_WINDOW_NAME}
             onClick={() => {
+              setActiveAd(null);
+              setHomeBannerCast(false);
+              setAwardsCast(null);
               void pinMatchToTournamentCast({
                 tournamentId: tournament.id,
                 matchId: match.id,
@@ -1310,6 +1564,8 @@ export function LiveScoringView({ matchId, onExit }: LiveScoringViewProps) {
                   scale: ledScale,
                   soundEnabled,
                   soundVolume,
+                  sfxEnabled,
+                  sfxVolume,
                   layout: ledLayout,
                 },
               }).catch(() => {});
@@ -1317,16 +1573,7 @@ export function LiveScoringView({ matchId, onExit }: LiveScoringViewProps) {
             className="inline-flex min-h-[34px] items-center gap-1.5 rounded-lg bg-amber-400 px-3 text-xs font-bold text-slate-950 hover:bg-amber-300 whitespace-nowrap"
           >
             <Monitor className="h-3.5 w-3.5" />
-            Cast LED
-          </a>
-          <a
-            href={buildLedScreenUrl(match.id, screenType, ledScale)}
-            target="_blank"
-            rel="noopener noreferrer"
-            className="inline-flex min-h-[34px] items-center gap-1.5 rounded-lg border border-sky-400/40 bg-sky-500/15 px-3 text-xs font-bold text-sky-200 hover:bg-sky-500/25 whitespace-nowrap"
-          >
-            <Monitor className="h-3.5 w-3.5" />
-            Match LED
+            Universal Cast
           </a>
           <button
             type="button"
@@ -1354,6 +1601,8 @@ export function LiveScoringView({ matchId, onExit }: LiveScoringViewProps) {
                   });
                   setStatusCast(true);
                   setStatsCastTab(null);
+                  setAwardsCast(null);
+                  setHomeBannerCast(false);
                   if (nextRules) {
                     setBundle((prev) =>
                       prev ? { ...prev, tournament: { ...prev.tournament, rules_json: nextRules } } : null
@@ -1495,6 +1744,26 @@ export function LiveScoringView({ matchId, onExit }: LiveScoringViewProps) {
           )}
           <button
             type="button"
+            onClick={() => setShowYouTubeModal(true)}
+            className={`inline-flex min-h-[34px] items-center gap-1.5 rounded-lg px-3 text-xs font-bold whitespace-nowrap transition ${
+              youtubeCast
+                ? 'bg-red-600 text-white shadow-[0_0_16px_rgba(220,38,38,0.45)] hover:bg-red-500'
+                : 'border border-red-500/50 bg-red-500/15 text-red-200 hover:bg-red-500/25'
+            }`}
+          >
+            <Youtube className="h-3.5 w-3.5" />
+            {youtubeCast ? 'YouTube Live' : 'YouTube'}
+          </button>
+          <button
+            type="button"
+            onClick={() => setShowSoundboardModal(true)}
+            className="inline-flex min-h-[34px] items-center gap-1.5 rounded-lg border border-amber-400/50 bg-amber-400/15 px-3 text-xs font-bold text-amber-200 hover:bg-amber-400/25 whitespace-nowrap"
+          >
+            <Music2 className="h-3.5 w-3.5" />
+            Sounds
+          </button>
+          <button
+            type="button"
             onClick={() => setShowPushAdModal(true)}
             className="inline-flex min-h-[34px] items-center gap-1.5 rounded-lg border border-rose-400/50 bg-rose-500/15 px-3 text-xs font-bold text-rose-200 hover:bg-rose-500/25 whitespace-nowrap"
           >
@@ -1548,6 +1817,45 @@ export function LiveScoringView({ matchId, onExit }: LiveScoringViewProps) {
           }
         }}
         onClose={() => setShowPushAdModal(false)}
+      />
+
+      <YouTubeCastModal
+        open={showYouTubeModal}
+        tournamentId={tournament.id}
+        matchId={match.id}
+        rulesJson={tournament.rules_json}
+        youtubeCast={youtubeCast}
+        onYouTubeChanged={(nextYt, nextRules) => {
+          setYoutubeCast(nextYt);
+          if (nextYt) {
+            setHomeBannerCast(false);
+            setAwardsCast(null);
+          }
+          if (nextRules) {
+            setBundle((prev) =>
+              prev ? { ...prev, tournament: { ...prev.tournament, rules_json: nextRules } } : null
+            );
+          }
+        }}
+        onClose={() => setShowYouTubeModal(false)}
+      />
+
+      <SoundboardPanel
+        open={showSoundboardModal}
+        tournamentId={tournament.id}
+        matchId={match.id}
+        rulesJson={tournament.rules_json}
+        customSounds={customSounds}
+        volume={sfxEnabled ? sfxVolume : 0}
+        onCustomSoundsChanged={(nextSounds, nextRules) => {
+          setCustomSounds(nextSounds);
+          if (nextRules) {
+            setBundle((prev) =>
+              prev ? { ...prev, tournament: { ...prev.tournament, rules_json: nextRules } } : null
+            );
+          }
+        }}
+        onClose={() => setShowSoundboardModal(false)}
       />
 
       {/* Broadcast Scoreboard Header */}
@@ -2140,6 +2448,9 @@ export function LiveScoringView({ matchId, onExit }: LiveScoringViewProps) {
                             },
                           });
                           setAwardsCast(nextAwards);
+                          setHomeBannerCast(false);
+                          setStatusCast(false);
+                          setStatsCastTab(null);
                           if (nextRules) {
                             setBundle((prev) =>
                               prev
@@ -2224,6 +2535,21 @@ export function LiveScoringView({ matchId, onExit }: LiveScoringViewProps) {
         )
       ) : (
         <section className="space-y-3 rounded-xl border border-slate-800 bg-[#0d1422] p-4">
+          {error && (
+            <div className="rounded-lg border border-red-500/40 bg-red-950/40 px-3 py-2 text-xs font-semibold text-red-200">
+              {error}
+            </div>
+          )}
+          {state.isFreeHit && (
+            <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-amber-400 bg-gradient-to-r from-amber-400/20 via-yellow-500/15 to-orange-500/20 px-3 py-2 text-xs font-extrabold text-amber-200">
+              <span className="uppercase tracking-wider text-amber-300">
+                FREE HIT ACTIVE — Bowled, Caught, LBW &amp; Hit Wicket do NOT count!
+              </span>
+              <span className="text-[11px] font-bold text-amber-100">
+                Runs count · Run Out &amp; Stumped still out
+              </span>
+            </div>
+          )}
           {overthrowPending > 0 && (
             <div className="flex items-center justify-between rounded-lg border border-sky-400/40 bg-sky-950/30 px-3 py-2 text-xs text-sky-200">
               <span>+{overthrowPending} Overthrow runs will be added to next ball</span>
@@ -2369,7 +2695,10 @@ export function LiveScoringView({ matchId, onExit }: LiveScoringViewProps) {
           battingXIPlayers={battingXIPlayers}
           bowlingXIPlayers={bowlingXIPlayers}
           playersById={playersById}
-          maxWickets={rules?.maxWickets ?? Math.max(1, match.players_per_side - 1)}
+          maxWickets={Math.min(
+            rules?.maxWickets ?? Math.max(1, match.players_per_side - 1),
+            Math.max(1, battingXIPlayers.length - 1)
+          )}
           onClose={() => setShowWicketModal(false)}
           onSubmit={(payload) => {
             setShowWicketModal(false);

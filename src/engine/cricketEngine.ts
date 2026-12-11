@@ -58,6 +58,7 @@ export interface ComputedDelivery {
   fielderId: string | null;
   newBatsmanId: string | null;
   strikeRotated: boolean;
+  isFreeHitDelivery: boolean;
   label: string;
   isEdited: boolean;
 }
@@ -131,6 +132,7 @@ export interface ComputedInningsState {
   deliveries: ComputedDelivery[];
   currentOverDeliveries: ComputedDelivery[];
   lastSixDeliveries: ComputedDelivery[];
+  isFreeHit: boolean;
   battingOrder: string[];
   bowlingOrder: string[];
   batters: Record<string, ComputedBatterStat>;
@@ -142,6 +144,13 @@ const BOWLER_CREDITED_WICKETS = new Set<WicketType>([
   'caught',
   'lbw',
   'stumped',
+  'hit_wicket',
+]);
+
+const FREE_HIT_PROTECTED_WICKETS = new Set<WicketType>([
+  'bowled',
+  'caught',
+  'lbw',
   'hit_wicket',
 ]);
 
@@ -323,6 +332,7 @@ export function replayInnings(
 
   let isCompleted = false;
   let completionReason: InningsCompletionReason = '';
+  let nextBallFreeHit = false;
 
   const computedDeliveries: ComputedDelivery[] = [];
   // Track runs conceded by bowler in each over index for maiden calculation
@@ -380,6 +390,7 @@ export function replayInnings(
       (input.wicketType === 'retired_hurt' || input.wicketType === 'retired_out');
 
     const isPenaltyEvent = extraType === 'penalty';
+    const isCurrentFreeHit = !isRetiredEvent && !isPenaltyEvent && nextBallFreeHit;
 
     // Determine whether delivery counts as a legal ball in the over
     const isLegalDelivery =
@@ -517,9 +528,17 @@ export function replayInnings(
         ? input.battersCrossed
         : physicalRunsCrossed % 2 === 1;
 
-    // Handle wickets & retirements
-    const isWicket = Boolean(input.isWicket && input.wicketType);
-    const wicketType = isWicket ? (input.wicketType ?? null) : null;
+    // Handle wickets & retirements (On Free Hit, bowled/caught/lbw/hit_wicket do NOT count as out; run_out, stumped, and retirements DO count)
+    const rawIsWicket = Boolean(input.isWicket && input.wicketType);
+    const rawWicketType = rawIsWicket ? (input.wicketType ?? null) : null;
+    const isSuppressedByFreeHit =
+      isCurrentFreeHit &&
+      rawIsWicket &&
+      rawWicketType !== null &&
+      FREE_HIT_PROTECTED_WICKETS.has(rawWicketType);
+
+    const isWicket = rawIsWicket && !isSuppressedByFreeHit;
+    const wicketType = isWicket ? rawWicketType : null;
     const dismissedPlayerId: string | null = isWicket ? (input.dismissedPlayerId ?? strikerId) : null;
     const fielderId = isWicket ? (input.fielderId ?? null) : null;
     const newBatsmanId = isWicket ? (input.newBatsmanId ?? null) : null;
@@ -558,17 +577,15 @@ export function replayInnings(
       }
 
       // Place incoming batter at the vacated end
-      if (wickets < maxWickets) {
+      if (wickets < maxWickets && newBatsmanId) {
         if (nextStrikerId === dismissedPlayerId) {
           nextStrikerId = newBatsmanId;
         } else if (nextNonStrikerId === dismissedPlayerId) {
           nextNonStrikerId = newBatsmanId;
         }
-        if (newBatsmanId) {
-          const incoming = ensureBatter(batters, battingOrder, newBatsmanId);
-          incoming.isRetiredHurt = false;
-          incoming.isAtCrease = true;
-        }
+        const incoming = ensureBatter(batters, battingOrder, newBatsmanId);
+        incoming.isRetiredHurt = false;
+        incoming.isAtCrease = true;
       } else {
         if (nextStrikerId === dismissedPlayerId) nextStrikerId = null;
         if (nextNonStrikerId === dismissedPlayerId) nextNonStrikerId = null;
@@ -609,6 +626,7 @@ export function replayInnings(
       fielderId,
       newBatsmanId,
       strikeRotated,
+      isFreeHitDelivery: isCurrentFreeHit,
       label: buildDeliveryBadge({
         runsOffBat,
         extraType,
@@ -625,6 +643,15 @@ export function replayInnings(
     nonStrikerId = nextNonStrikerId;
     currentBowlerId = bowlerId;
 
+    // Advance Free Hit status: no-ball grants a Free Hit; wide or another no-ball carries Free Hit over; a legal ball consumes it
+    if (!isRetiredEvent && !isPenaltyEvent) {
+      if (isCurrentFreeHit) {
+        nextBallFreeHit = extraType === 'wide' || extraType === 'no_ball';
+      } else {
+        nextBallFreeHit = extraType === 'no_ball';
+      }
+    }
+
     if (isEndOfOver) {
       lastCompletedOverBowlerId = bowlerId;
       awaitingNewBowler = true;
@@ -636,7 +663,7 @@ export function replayInnings(
     if (rules.targetRuns !== null && totalRuns >= rules.targetRuns) {
       isCompleted = true;
       completionReason = 'target_achieved';
-    } else if (wickets >= maxWickets) {
+    } else if (wickets >= maxWickets || !nextStrikerId || !nextNonStrikerId) {
       isCompleted = true;
       completionReason = 'all_out';
     } else if (legalBalls >= maxLegalBalls) {
@@ -715,6 +742,7 @@ export function replayInnings(
     deliveries: computedDeliveries,
     currentOverDeliveries,
     lastSixDeliveries,
+    isFreeHit: !isCompleted && nextBallFreeHit,
     battingOrder,
     bowlingOrder,
     batters,

@@ -42,8 +42,10 @@ interface AmbienceNodes {
 let ambienceNodes: AmbienceNodes | null = null;
 let fallbackBgAudio: HTMLAudioElement | null = null;
 let ambienceStarting = false;
-let ambienceEnabledState = true;
-let ambienceVolumeState = 40;
+let crowdEnabledState = true;
+let crowdVolumeState = 40;
+let sfxEnabledState = true;
+let sfxVolumeState = 85;
 let adAudioSilencedState = false;
 let wheelAmbienceDuckedState = false;
 let customNoBallSoundUrl = '';
@@ -64,10 +66,13 @@ const audioBlockedListeners = new Set<AudioBlockedListener>();
 
 export function isBroadcastAudioBlocked(): boolean {
   if (typeof window === 'undefined') return false;
-  if (!ambienceEnabledState || ambienceVolumeState <= 0 || adAudioSilencedState) {
+  if (adAudioSilencedState) return false;
+  const wantsCrowd = crowdEnabledState && crowdVolumeState > 0;
+  const wantsSfx = sfxEnabledState && sfxVolumeState > 0;
+  if (!wantsCrowd && !wantsSfx) {
     return false;
   }
-  if (fallbackBgAudio && !fallbackBgAudio.paused) {
+  if (wantsCrowd && !wantsSfx && fallbackBgAudio && !fallbackBgAudio.paused) {
     return false;
   }
   return !sharedCtx || sharedCtx.state !== 'running';
@@ -282,13 +287,13 @@ function stopFallbackBgAudio() {
 
 function startFallbackBgAudio() {
   if (typeof Audio === 'undefined') return;
-  if (!ambienceEnabledState || ambienceVolumeState <= 0 || adAudioSilencedState) return;
+  if (!crowdEnabledState || crowdVolumeState <= 0 || adAudioSilencedState) return;
   if (!fallbackBgAudio) {
     const el = new Audio(TRACK_URLS.background);
     el.loop = true;
     fallbackBgAudio = el;
   }
-  fallbackBgAudio.volume = computeEffectiveFallbackVolume(ambienceVolumeState);
+  fallbackBgAudio.volume = computeEffectiveFallbackVolume(crowdVolumeState);
   void fallbackBgAudio
     .play()
     .then(() => {
@@ -337,8 +342,8 @@ async function ensureAmbienceRunning(ctx: AudioContext): Promise<AmbienceNodes |
   try {
     const buffer = await fetchAndDecodeAudio(ctx, TRACK_URLS.background, true);
     if (
-      !ambienceEnabledState ||
-      ambienceVolumeState <= 0 ||
+      !crowdEnabledState ||
+      crowdVolumeState <= 0 ||
       adAudioSilencedState ||
       ctx.state !== 'running'
     ) {
@@ -365,7 +370,7 @@ async function ensureAmbienceRunning(ctx: AudioContext): Promise<AmbienceNodes |
     const masterGain = ctx.createGain();
     masterGain.gain.setValueAtTime(0.0001, ctx.currentTime);
     masterGain.gain.setTargetAtTime(
-      computeEffectiveCrowdGain(ambienceVolumeState),
+      computeEffectiveCrowdGain(crowdVolumeState),
       ctx.currentTime,
       0.25
     );
@@ -382,14 +387,14 @@ async function ensureAmbienceRunning(ctx: AudioContext): Promise<AmbienceNodes |
   }
 }
 
-export function setStadiumAmbience(params: { enabled: boolean; volume: number }): void {
-  ambienceEnabledState = params.enabled;
-  ambienceVolumeState = Math.max(0, Math.min(100, Math.round(params.volume)));
+export function setCrowdAmbience(params: { enabled: boolean; volume: number }): void {
+  crowdEnabledState = params.enabled;
+  crowdVolumeState = Math.max(0, Math.min(100, Math.round(params.volume)));
 
   const ctx = getAudioContext();
   if (!ctx) return;
 
-  if (!ambienceEnabledState || ambienceVolumeState <= 0 || adAudioSilencedState) {
+  if (!crowdEnabledState || crowdVolumeState <= 0 || adAudioSilencedState) {
     stopAmbienceNodes(ctx);
     notifyAudioBlockedListeners();
     return;
@@ -405,8 +410,8 @@ export function setStadiumAmbience(params: { enabled: boolean; volume: number })
       .then(() => {
         if (
           ctx.state === 'running' &&
-          ambienceEnabledState &&
-          ambienceVolumeState > 0 &&
+          crowdEnabledState &&
+          crowdVolumeState > 0 &&
           !adAudioSilencedState
         ) {
           void ensureAmbienceRunning(ctx);
@@ -420,13 +425,13 @@ export function setStadiumAmbience(params: { enabled: boolean; volume: number })
   }
 
   if (fallbackBgAudio) {
-    fallbackBgAudio.volume = computeEffectiveFallbackVolume(ambienceVolumeState);
+    fallbackBgAudio.volume = computeEffectiveFallbackVolume(crowdVolumeState);
   }
 
   if (ambienceNodes && ambienceNodes.masterGain.context === ctx) {
     if (Date.now() >= surgeUntilMs) {
       ambienceNodes.masterGain.gain.setTargetAtTime(
-        computeEffectiveCrowdGain(ambienceVolumeState),
+        computeEffectiveCrowdGain(crowdVolumeState),
         ctx.currentTime,
         0.2
       );
@@ -437,16 +442,45 @@ export function setStadiumAmbience(params: { enabled: boolean; volume: number })
   }
 }
 
+export function setStadiumAmbience(params: { enabled: boolean; volume: number }): void {
+  setCrowdAmbience(params);
+}
+
+export function setSfxSettings(params: { enabled: boolean; volume: number }): void {
+  sfxEnabledState = params.enabled;
+  sfxVolumeState = Math.max(0, Math.min(100, Math.round(params.volume)));
+
+  const ctx = getAudioContext();
+  if (!ctx) return;
+
+  if (sfxEnabledState && sfxVolumeState > 0 && !adAudioSilencedState) {
+    preloadAllTracks(ctx);
+    if (ctx.state === 'suspended') {
+      notifyAudioBlockedListeners();
+      void ctx
+        .resume()
+        .then(() => {
+          notifyAudioBlockedListeners();
+        })
+        .catch(() => {
+          notifyAudioBlockedListeners();
+        });
+      return;
+    }
+  }
+  notifyAudioBlockedListeners();
+}
+
 export function setWheelAmbienceDuck(ducked: boolean): void {
   wheelAmbienceDuckedState = ducked;
   if (fallbackBgAudio) {
-    fallbackBgAudio.volume = computeEffectiveFallbackVolume(ambienceVolumeState);
+    fallbackBgAudio.volume = computeEffectiveFallbackVolume(crowdVolumeState);
   }
   const ctx = getAudioContext();
   if (!ctx || !ambienceNodes || ambienceNodes.masterGain.context !== ctx) return;
   ambienceNodes.masterGain.gain.cancelScheduledValues(ctx.currentTime);
   ambienceNodes.masterGain.gain.setTargetAtTime(
-    computeEffectiveCrowdGain(ambienceVolumeState),
+    computeEffectiveCrowdGain(crowdVolumeState),
     ctx.currentTime,
     ducked ? 0.1 : 0.35
   );
@@ -460,8 +494,8 @@ export function setAdAudioSilenced(silenced: boolean): void {
   if (silenced) {
     stopAmbienceNodes(ctx);
     notifyAudioBlockedListeners();
-  } else if (ambienceEnabledState && ambienceVolumeState > 0) {
-    setStadiumAmbience({ enabled: ambienceEnabledState, volume: ambienceVolumeState });
+  } else if (crowdEnabledState && crowdVolumeState > 0) {
+    setCrowdAmbience({ enabled: crowdEnabledState, volume: crowdVolumeState });
   } else {
     notifyAudioBlockedListeners();
   }
@@ -476,8 +510,8 @@ export async function unlockBroadcastAudio(): Promise<boolean> {
       await ctx.resume();
     }
     const ok = ctx.state === 'running';
-    if (ok && ambienceEnabledState && ambienceVolumeState > 0 && !adAudioSilencedState) {
-      setStadiumAmbience({ enabled: ambienceEnabledState, volume: ambienceVolumeState });
+    if (ok && crowdEnabledState && crowdVolumeState > 0 && !adAudioSilencedState) {
+      setCrowdAmbience({ enabled: crowdEnabledState, volume: crowdVolumeState });
     }
     notifyAudioBlockedListeners();
     return ok;
@@ -492,7 +526,7 @@ function scheduleCrowdGainModulation(
   targetGain: number,
   holdMs: number
 ): void {
-  if (!ambienceEnabledState || ambienceVolumeState <= 0) return;
+  if (!crowdEnabledState || crowdVolumeState <= 0) return;
 
   void ensureAmbienceRunning(ctx).then((nodes) => {
     if (!nodes) return;
@@ -509,12 +543,12 @@ function scheduleCrowdGainModulation(
     surgeRestoreTimer = window.setTimeout(() => {
       surgeRestoreTimer = null;
       if (!sharedCtx || !ambienceNodes) return;
-      if (!ambienceEnabledState || ambienceVolumeState <= 0) {
+      if (!crowdEnabledState || crowdVolumeState <= 0) {
         stopAmbienceNodes(sharedCtx);
         return;
       }
       ambienceNodes.masterGain.gain.setTargetAtTime(
-        computeEffectiveCrowdGain(ambienceVolumeState),
+        computeEffectiveCrowdGain(crowdVolumeState),
         sharedCtx.currentTime,
         0.45
       );
@@ -553,14 +587,14 @@ function playHtmlAudioFallback(urls: string[], volume01: number): void {
   tryIdx(0);
 }
 
-export function playBroadcastSound(event: BroadcastSoundEvent, volume = ambienceVolumeState): void {
+export function playBroadcastSound(event: BroadcastSoundEvent, volume = sfxVolumeState): void {
   const clampedVol = Math.max(0, Math.min(100, volume));
-  if (!ambienceEnabledState || clampedVol <= 0 || adAudioSilencedState) return;
+  if (!sfxEnabledState || clampedVol <= 0 || adAudioSilencedState) return;
 
   const ctx = getAudioContext();
   if (!ctx) return;
 
-  const baseCrowd = computeBaselineCrowdGain(clampedVol);
+  const baseCrowd = computeBaselineCrowdGain(crowdVolumeState);
   const eventGain = Math.max(0.68, Math.min(1.25, 0.58 + (clampedVol / 100) * 0.67));
 
   const run = async () => {
@@ -707,11 +741,11 @@ function resolveWheelEffectLevel(options?: {
   volume?: number;
 }): number | null {
   const respectMute = options?.respectBroadcastMute ?? false;
-  if (respectMute && (!ambienceEnabledState || adAudioSilencedState)) {
+  if (respectMute && (!sfxEnabledState || adAudioSilencedState)) {
     return null;
   }
   const rawVol =
-    options?.volume ?? (respectMute ? Math.max(65, ambienceVolumeState) : Math.max(82, ambienceVolumeState));
+    options?.volume ?? (respectMute ? sfxVolumeState : Math.max(82, sfxVolumeState));
   const clamped = Math.max(0, Math.min(100, rawVol));
   if (clamped <= 0) return null;
   return 0.72 + (clamped / 100) * 0.96;
@@ -821,8 +855,8 @@ export function playCrackerCelebrationSound(options?: {
     const out = getMasterOutput(ctx);
     const now = ctx.currentTime;
 
-    if (options?.withCrowdRoar && ambienceEnabledState && !adAudioSilencedState) {
-      playBroadcastSound('champion', options?.volume ?? ambienceVolumeState);
+    if (options?.withCrowdRoar && sfxEnabledState && !adAudioSilencedState) {
+      playBroadcastSound('champion', options?.volume ?? sfxVolumeState);
     }
 
     // Staggered firework launches + cracker bursts over ~2.1s
@@ -941,7 +975,7 @@ function playSynthesizedNoBallSiren(ctx: AudioContext, level: number): void {
 
 export function previewNoBallSirenSound(
   urlOverride?: string,
-  volume = Math.max(85, ambienceVolumeState)
+  volume = Math.max(85, sfxVolumeState)
 ): void {
   const ctx = getAudioContext();
   if (!ctx) return;
@@ -978,8 +1012,8 @@ export function previewNoBallSirenSound(
   }
 }
 
-export function playBroadcastTransitionSfx(volume = ambienceVolumeState): void {
-  if (!ambienceEnabledState || adAudioSilencedState || volume <= 0) return;
+export function playBroadcastTransitionSfx(volume = sfxVolumeState): void {
+  if (!sfxEnabledState || adAudioSilencedState || volume <= 0) return;
   const ctx = getAudioContext();
   if (!ctx || ctx.state !== 'running') return;
 
@@ -987,39 +1021,262 @@ export function playBroadcastTransitionSfx(volume = ambienceVolumeState): void {
   const now = ctx.currentTime;
   const level = 0.35 + (Math.max(0, Math.min(100, volume)) / 100) * 0.55;
 
-  // Crisp broadcast whoosh sweep
+  // Smooth 3.1s broadcast whoosh sweep matching the extended screen transition
   const noiseSrc = ctx.createBufferSource();
-  noiseSrc.buffer = getNoiseBurstBuffer(ctx, 0.42);
+  noiseSrc.buffer = getNoiseBurstBuffer(ctx, 3.1);
   const filter = ctx.createBiquadFilter();
   filter.type = 'bandpass';
-  filter.Q.setValueAtTime(2.6, now);
-  filter.frequency.setValueAtTime(260, now);
-  filter.frequency.exponentialRampToValueAtTime(2800, now + 0.19);
-  filter.frequency.exponentialRampToValueAtTime(620, now + 0.4);
+  filter.Q.setValueAtTime(2.0, now);
+  filter.frequency.setValueAtTime(200, now);
+  filter.frequency.exponentialRampToValueAtTime(2600, now + 1.45);
+  filter.frequency.exponentialRampToValueAtTime(420, now + 3.05);
 
   const noiseGain = ctx.createGain();
   noiseGain.gain.setValueAtTime(0.0001, now);
-  noiseGain.gain.linearRampToValueAtTime(level * 0.45, now + 0.14);
-  noiseGain.gain.exponentialRampToValueAtTime(0.0001, now + 0.42);
+  noiseGain.gain.linearRampToValueAtTime(level * 0.42, now + 0.85);
+  noiseGain.gain.setValueAtTime(level * 0.36, now + 1.95);
+  noiseGain.gain.exponentialRampToValueAtTime(0.0001, now + 3.08);
 
   noiseSrc.connect(filter);
   filter.connect(noiseGain);
   noiseGain.connect(out);
   noiseSrc.start(now);
-  noiseSrc.stop(now + 0.44);
+  noiseSrc.stop(now + 3.12);
 
-  // Subtle low sub punch
+  // Mid-wipe warm low sub punch
   const subOsc = ctx.createOscillator();
   const subGain = ctx.createGain();
   subOsc.type = 'sine';
-  subOsc.frequency.setValueAtTime(140, now + 0.04);
-  subOsc.frequency.exponentialRampToValueAtTime(42, now + 0.24);
-  subGain.gain.setValueAtTime(0.0001, now + 0.04);
-  subGain.gain.linearRampToValueAtTime(level * 0.38, now + 0.06);
-  subGain.gain.exponentialRampToValueAtTime(0.0001, now + 0.26);
+  subOsc.frequency.setValueAtTime(135, now + 0.55);
+  subOsc.frequency.exponentialRampToValueAtTime(42, now + 1.75);
+  subGain.gain.setValueAtTime(0.0001, now + 0.55);
+  subGain.gain.linearRampToValueAtTime(level * 0.38, now + 0.72);
+  subGain.gain.exponentialRampToValueAtTime(0.0001, now + 1.85);
 
   subOsc.connect(subGain);
   subGain.connect(out);
-  subOsc.start(now + 0.04);
-  subOsc.stop(now + 0.28);
+  subOsc.start(now + 0.55);
+  subOsc.stop(now + 1.9);
+}
+
+export type SoundboardPresetId =
+  | 'crackers'
+  | 'ipl_horn'
+  | 'no_ball'
+  | 'six'
+  | 'four'
+  | 'wicket'
+  | 'champion';
+
+export interface SoundboardPreset {
+  id: SoundboardPresetId;
+  title: string;
+  subtitle: string;
+  badge: string;
+}
+
+export const SOUND_BOARD_PRESETS: SoundboardPreset[] = [
+  {
+    id: 'crackers',
+    title: 'Crackers & Fireworks',
+    subtitle: 'Staggered stadium firework booms & celebratory crackle',
+    badge: 'FIREWORKS',
+  },
+  {
+    id: 'ipl_horn',
+    title: 'IPL Trumpet Fanfare',
+    subtitle: 'T20 brass bugle charge + dhol stadium beat',
+    badge: 'IPL STYLE',
+  },
+  {
+    id: 'no_ball',
+    title: 'No-Ball Siren',
+    subtitle: 'Loud rising alarm siren + No-Ball call',
+    badge: 'SIREN',
+  },
+  {
+    id: 'six',
+    title: 'Maximum 6 Roar',
+    subtitle: 'Stadium crowd eruption for big sixes',
+    badge: '6 RUNS',
+  },
+  {
+    id: 'four',
+    title: 'Boundary 4 Cheer',
+    subtitle: 'Excited crowd cheer surge for boundaries',
+    badge: '4 RUNS',
+  },
+  {
+    id: 'wicket',
+    title: 'Wicket Appeal & Out',
+    subtitle: 'Umpire OUT call layered with crowd roar',
+    badge: 'WICKET',
+  },
+  {
+    id: 'champion',
+    title: 'Victory Anthem Roar',
+    subtitle: 'Double-wave championship crowd celebration',
+    badge: 'CHAMPION',
+  },
+];
+
+export function playIplStadiumFanfare(options?: {
+  respectBroadcastMute?: boolean;
+  volume?: number;
+}): void {
+  const level = resolveWheelEffectLevel(options);
+  if (level === null) return;
+  const ctx = getAudioContext();
+  if (!ctx) return;
+
+  const fire = () => {
+    const out = getMasterOutput(ctx);
+    const now = ctx.currentTime;
+
+    // Classic upbeat T20 stadium trumpet sequence (C5 - E5 - G5 - C6 fanfare)
+    const notes: Array<{ freq: number; start: number; dur: number }> = [
+      { freq: 523.25, start: 0.0, dur: 0.14 },
+      { freq: 523.25, start: 0.18, dur: 0.14 },
+      { freq: 659.25, start: 0.36, dur: 0.16 },
+      { freq: 783.99, start: 0.56, dur: 0.22 },
+      { freq: 659.25, start: 0.84, dur: 0.15 },
+      { freq: 783.99, start: 1.04, dur: 0.2 },
+      { freq: 1046.5, start: 1.3, dur: 0.55 },
+    ];
+
+    const lp = ctx.createBiquadFilter();
+    lp.type = 'lowpass';
+    lp.frequency.setValueAtTime(2800, now);
+    lp.Q.setValueAtTime(1.2, now);
+    lp.connect(out);
+
+    for (const n of notes) {
+      const t0 = now + n.start;
+      const tEnd = t0 + n.dur;
+      const brass1 = ctx.createOscillator();
+      brass1.type = 'sawtooth';
+      brass1.frequency.setValueAtTime(n.freq, t0);
+
+      const brass2 = ctx.createOscillator();
+      brass2.type = 'triangle';
+      brass2.frequency.setValueAtTime(n.freq * 0.5, t0);
+
+      const g = ctx.createGain();
+      g.gain.setValueAtTime(0.0001, t0);
+      g.gain.linearRampToValueAtTime(Math.min(0.82, level * 0.48), t0 + 0.02);
+      g.gain.setValueAtTime(Math.min(0.76, level * 0.44), tEnd - 0.04);
+      g.gain.exponentialRampToValueAtTime(0.0001, tEnd);
+
+      brass1.connect(g);
+      brass2.connect(g);
+      g.connect(lp);
+      brass1.start(t0);
+      brass2.start(t0);
+      brass1.stop(tEnd + 0.02);
+      brass2.stop(tEnd + 0.02);
+    }
+
+    // Driving dhol kick hits underneath the fanfare
+    const beats = [0.0, 0.36, 0.56, 1.04, 1.3];
+    for (const b of beats) {
+      const t0 = now + b;
+      const drum = ctx.createOscillator();
+      const drumG = ctx.createGain();
+      drum.type = 'sine';
+      drum.frequency.setValueAtTime(140, t0);
+      drum.frequency.exponentialRampToValueAtTime(48, t0 + 0.14);
+      drumG.gain.setValueAtTime(0.0001, t0);
+      drumG.gain.linearRampToValueAtTime(Math.min(0.9, level * 0.55), t0 + 0.008);
+      drumG.gain.exponentialRampToValueAtTime(0.0001, t0 + 0.16);
+      drum.connect(drumG);
+      drumG.connect(out);
+      drum.start(t0);
+      drum.stop(t0 + 0.18);
+    }
+  };
+
+  if (ctx.state === 'suspended') {
+    void ctx.resume().then(fire).catch(() => {});
+  } else {
+    fire();
+  }
+}
+
+export function playSoundboardFx(params: {
+  presetId?: string;
+  audioUrl?: string;
+  volume?: number;
+  respectBroadcastMute?: boolean;
+}): void {
+  const respectMute = params.respectBroadcastMute ?? true;
+  if (respectMute && (!sfxEnabledState || adAudioSilencedState)) {
+    return;
+  }
+
+  const rawVol = params.volume ?? sfxVolumeState;
+  if (respectMute && rawVol <= 0) {
+    return;
+  }
+  const vol = Math.max(10, Math.min(100, rawVol));
+
+  if (params.audioUrl && params.audioUrl.trim()) {
+    const cleanUrl = params.audioUrl.trim();
+    const ctx = getAudioContext();
+    if (!ctx) {
+      playHtmlAudioFallback([cleanUrl], vol / 100);
+      return;
+    }
+    const fireCustom = async () => {
+      const baseCrowd = computeBaselineCrowdGain(crowdVolumeState);
+      scheduleCrowdGainModulation(ctx, Math.max(0.02, baseCrowd * 0.25), 4000);
+      const buf = await fetchAndDecodeAudio(ctx, cleanUrl);
+      if (buf) {
+        const gainLevel = Math.min(1.5, Math.max(0.65, 0.6 + (vol / 100) * 0.7));
+        playDecodedBuffer(ctx, buf, gainLevel);
+      } else {
+        playHtmlAudioFallback([cleanUrl], vol / 100);
+      }
+    };
+    if (ctx.state === 'suspended') {
+      void ctx.resume().then(() => void fireCustom()).catch(() => {});
+    } else {
+      void fireCustom();
+    }
+    return;
+  }
+
+  switch (params.presetId) {
+    case 'crackers':
+      playCrackerCelebrationSound({
+        respectBroadcastMute: respectMute,
+        volume: vol,
+        withCrowdRoar: true,
+      });
+      break;
+    case 'ipl_horn':
+      playIplStadiumFanfare({
+        respectBroadcastMute: respectMute,
+        volume: vol,
+      });
+      break;
+    case 'no_ball':
+      if (!respectMute) {
+        previewNoBallSirenSound(undefined, vol);
+      } else {
+        playBroadcastSound('no_ball', vol);
+      }
+      break;
+    case 'six':
+      playBroadcastSound('six', vol);
+      break;
+    case 'four':
+      playBroadcastSound('four', vol);
+      break;
+    case 'wicket':
+      playBroadcastSound('wicket', vol);
+      break;
+    case 'champion':
+      playBroadcastSound('champion', vol);
+      break;
+  }
 }
