@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { Award, CheckCircle2, Flame, Sparkles, Trophy, Volume2, VolumeX, XCircle, Youtube } from 'lucide-react';
+import { Award, CheckCircle2, Flame, Sparkles, Timer, Trophy, Volume2, VolumeX, XCircle, Youtube } from 'lucide-react';
 import {
   computeKnockoutProgress,
   isKnockoutTournament,
@@ -11,6 +11,7 @@ import { cancelAdTakeover } from '../services/adMediaService';
 import {
   playBroadcastSound,
   playBroadcastTransitionSfx,
+  playCountdownStepSound,
   playSoundboardFx,
   resumeWheelAudioContext,
   setAdAudioSilenced,
@@ -18,11 +19,13 @@ import {
   setCustomNoBallSoundUrl,
   setSfxSettings,
   setStadiumAmbience,
+  stopCountdownAudio,
   subscribeBroadcastAudioState,
   unlockBroadcastAudio,
 } from '../services/ledSoundEngine';
 import {
   isAdEndedLocally,
+  isCountdownCastActive,
   loadLedMatchBundle,
   loadLedWheelBundle,
   loadTournamentStats,
@@ -30,6 +33,7 @@ import {
   parseActiveAdTakeover,
   parseAwardsCast,
   parseChampionCelebration,
+  parseCountdownCast,
   parseFinalistsReveal,
   parseMatchIntroBanner,
   parseSoundFxTrigger,
@@ -46,6 +50,7 @@ import {
   type AwardShowcaseEntry,
   type AwardsCastState,
   type ChampionCelebrationState,
+  type CountdownCastState,
   type FinalistsRevealState,
   type LedDisplayConfig,
   type LedDisplayScale,
@@ -2518,6 +2523,174 @@ function BroadcastTransitionOverlay({
   );
 }
 
+function CountdownCastOverlay({
+  countdown,
+  tournamentName,
+  brandLogoUrl,
+  isP4,
+  embedded,
+  sfxEnabled,
+  sfxVolume,
+  onComplete,
+}: {
+  countdown: CountdownCastState;
+  tournamentName: string;
+  brandLogoUrl: string;
+  isP4: boolean;
+  embedded: boolean;
+  sfxEnabled: boolean;
+  sfxVolume: number;
+  onComplete: () => void;
+}) {
+  const [nowMs, setNowMs] = useState(() => Date.now());
+  const playedStepRef = useRef<string | null>(null);
+  const completedRef = useRef(false);
+
+  const startMs = useMemo(() => {
+    const t = new Date(countdown.startedAt).getTime();
+    return Number.isFinite(t) ? t : Date.now();
+  }, [countdown.startedAt]);
+
+  useEffect(() => {
+    completedRef.current = false;
+    playedStepRef.current = null;
+    setNowMs(Date.now());
+    const interval = window.setInterval(() => {
+      setNowMs(Date.now());
+    }, 100);
+    return () => {
+      window.clearInterval(interval);
+      stopCountdownAudio();
+    };
+  }, [countdown.id, startMs, countdown.durationSec]);
+
+  const elapsedMs = Math.max(0, nowMs - startMs);
+  const totalCountdownMs = countdown.durationSec * 1000;
+  const remainingStep =
+    elapsedMs < totalCountdownMs
+      ? Math.max(1, countdown.durationSec - Math.floor(elapsedMs / 1000))
+      : 0;
+  const isGo = remainingStep <= 0;
+
+  useEffect(() => {
+    const stepKey = `${countdown.id}:${isGo ? 'go' : remainingStep}`;
+    if (playedStepRef.current === stepKey) return;
+    playedStepRef.current = stepKey;
+    if (!embedded && sfxEnabled) {
+      playCountdownStepSound(isGo ? 'go' : remainingStep, {
+        respectBroadcastMute: true,
+        volume: sfxVolume,
+      });
+    }
+  }, [countdown.id, isGo, remainingStep, embedded, sfxEnabled, sfxVolume]);
+
+  useEffect(() => {
+    const endAtMs = startMs + totalCountdownMs + 2250;
+    const msLeft = Math.max(120, endAtMs - Date.now());
+    const t = window.setTimeout(() => {
+      if (!completedRef.current) {
+        completedRef.current = true;
+        onComplete();
+      }
+    }, msLeft);
+    return () => window.clearTimeout(t);
+  }, [countdown.id, startMs, totalCountdownMs, onComplete]);
+
+  return (
+    <div
+      className="fixed inset-0 z-[82] flex flex-col items-center justify-between overflow-hidden px-6 py-8 text-white"
+      style={{
+        background: isGo
+          ? 'radial-gradient(circle at 50% 45%, #fde047 0%, #f59e0b 38%, #071124 85%, #02040a 100%)'
+          : isP4
+            ? 'radial-gradient(circle at 50% 48%, #1e293b 0%, #050811 58%, #000000 100%)'
+            : 'radial-gradient(circle at 50% 48%, #0f172a 0%, #060b16 62%, #020409 100%)',
+      }}
+    >
+      {/* Orbital Stadium Light Rings */}
+      <div
+        aria-hidden="true"
+        className="pointer-events-none absolute inset-0 flex items-center justify-center"
+      >
+        <div
+          className={`h-[68vmin] w-[68vmin] rounded-full border-2 ${
+            isGo
+              ? 'animate-ping border-amber-300/60'
+              : 'animate-pulse border-amber-400/35 shadow-[0_0_90px_rgba(251,191,36,0.28)]'
+          }`}
+        />
+        <div className="absolute h-[50vmin] w-[50vmin] rounded-full border border-sky-400/30" />
+      </div>
+
+      {/* Top Crest + Tournament Strip */}
+      <div className="relative z-10 flex flex-col items-center gap-2 text-center">
+        <ShopStewardLogo
+          customLogoUrl={brandLogoUrl || undefined}
+          size="md"
+          tone={isGo ? 'dark' : 'light'}
+        />
+        <div
+          className={`hud-cut-both inline-flex items-center gap-2 px-6 py-1 font-broadcast text-sm font-black uppercase tracking-[0.24em] sm:text-lg ${
+            isGo ? 'bg-black text-amber-300' : 'bg-amber-400 text-black'
+          }`}
+        >
+          <Timer className="h-4 w-4 sm:h-5 sm:w-5" />
+          {tournamentName}
+        </div>
+      </div>
+
+      {/* Center Giant Digit / LET'S GO! */}
+      <div className="relative z-10 my-auto flex flex-col items-center justify-center text-center">
+        <p
+          className={`mb-2 font-broadcast text-lg font-extrabold uppercase tracking-[0.34em] sm:text-2xl ${
+            isGo ? 'text-black/90' : 'text-sky-300'
+          }`}
+        >
+          {isGo ? 'Match Action Begins' : 'Match Starter Countdown'}
+        </p>
+
+        <div
+          key={isGo ? 'go' : remainingStep}
+          className="animate-giant-digit select-none text-center"
+        >
+          {isGo ? (
+            <h1
+              className="font-broadcast font-black uppercase leading-none tracking-tight text-black drop-shadow-[0_12px_36px_rgba(255,255,255,0.45)]"
+              style={{ fontSize: 'clamp(4.4rem, 13.5vw, 10.5rem)' }}
+            >
+              LET&apos;S GO!
+            </h1>
+          ) : (
+            <span
+              className={`font-broadcast font-black leading-none tracking-tighter ${
+                remainingStep <= 3
+                  ? 'text-amber-300 drop-shadow-[0_14px_48px_rgba(251,191,36,0.55)]'
+                  : 'text-white drop-shadow-[0_14px_48px_rgba(56,189,248,0.45)]'
+              }`}
+              style={{ fontSize: 'clamp(9.5rem, 28vw, 22rem)' }}
+            >
+              {remainingStep}
+            </span>
+          )}
+        </div>
+      </div>
+
+      {/* Bottom Stadium Callout */}
+      <div className="relative z-10 flex items-center gap-3">
+        <span
+          className={`rounded-full border px-5 py-1.5 font-broadcast text-sm font-extrabold uppercase tracking-[0.24em] sm:text-base ${
+            isGo
+              ? 'border-black/40 bg-black text-amber-300'
+              : 'border-slate-700/90 bg-slate-950/85 text-slate-200'
+          }`}
+        >
+          {isGo ? 'Play Ball!' : 'Players Ready on Field'}
+        </span>
+      </div>
+    </div>
+  );
+}
+
 export function LedDisplayView({
   matchId,
   initialScreenType = 'p4',
@@ -2581,6 +2754,10 @@ export function LedDisplayView({
   const [youtubeCast, setYoutubeCast] = useState<YouTubeCastState | null>(
     parseYouTubeCast(externalConfig?.youtubeCast)
   );
+  const [countdownCast, setCountdownCast] = useState<CountdownCastState | null>(() => {
+    const parsed = parseCountdownCast(externalConfig?.countdownCast);
+    return isCountdownCastActive(parsed) ? parsed : null;
+  });
   const [noBallSoundUrl, setNoBallSoundUrl] = useState<string>(
     externalConfig?.noBallSoundUrl ?? ''
   );
@@ -2638,6 +2815,11 @@ export function LedDisplayView({
       ? new Date(externalConfig.youtubeCastUpdatedAt).getTime() || 0
       : -1
   );
+  const countdownCastUpdatedAtRef = useRef<number>(
+    externalConfig?.countdownCastUpdatedAt
+      ? new Date(externalConfig.countdownCastUpdatedAt).getTime() || 0
+      : -1
+  );
   const noBallSoundUpdatedAtRef = useRef<number>(
     externalConfig?.noBallSoundUpdatedAt
       ? new Date(externalConfig.noBallSoundUpdatedAt).getTime() || 0
@@ -2679,6 +2861,8 @@ export function LedDisplayView({
   awardsCastRef.current = awardsCast;
   const youtubeCastRef = useRef<YouTubeCastState | null>(youtubeCast);
   youtubeCastRef.current = youtubeCast;
+  const countdownCastRef = useRef<CountdownCastState | null>(countdownCast);
+  countdownCastRef.current = countdownCast;
   const hasBroadcastOverrideRef = useRef(
     Boolean(
       externalConfig &&
@@ -2953,6 +3137,31 @@ export function LedDisplayView({
     []
   );
 
+  const applyCountdownCastUpdate = useCallback(
+    (nextCountdown: CountdownCastState | null, updatedAtIso?: string, fromLiveBroadcast = false) => {
+      const parsedMs = updatedAtIso ? new Date(updatedAtIso).getTime() : NaN;
+      const tsMs = Number.isFinite(parsedMs) ? parsedMs : fromLiveBroadcast ? Date.now() : 0;
+      if (
+        fromLiveBroadcast
+          ? tsMs < countdownCastUpdatedAtRef.current
+          : tsMs <= countdownCastUpdatedAtRef.current
+      ) {
+        return;
+      }
+      countdownCastUpdatedAtRef.current = tsMs;
+      const effectiveCd = isCountdownCastActive(nextCountdown) ? nextCountdown : null;
+      if (!effectiveCd) {
+        stopCountdownAudio();
+      }
+      setCountdownCast(effectiveCd);
+      if (fromLiveBroadcast && effectiveCd) {
+        setShowIdleBanner(false);
+        setIdleActivityNonce((n) => n + 1);
+      }
+    },
+    []
+  );
+
   const handleSoundFx = useCallback(
     (fx: SoundFxTrigger | null | undefined, fromLiveBroadcast = false) => {
       if (!fx) return;
@@ -2965,8 +3174,9 @@ export function LedDisplayView({
         }
       }
       lastPlayedSoundNonceRef.current = fx.nonce;
-      if (!embedded && sfxEnabledRef.current) {
+      if (!embedded && (sfxEnabledRef.current || fx.action === 'stop')) {
         playSoundboardFx({
+          action: fx.action,
           presetId: fx.presetId,
           audioUrl: fx.audioUrl,
           volume: sfxVolumeRef.current,
@@ -3286,6 +3496,12 @@ export function LedDisplayView({
         ? new Date(resolvedYouTubeTs).getTime() || 0
         : 0;
 
+      let resolvedCountdown: CountdownCastState | null = saved.countdownCast;
+      let resolvedCountdownTs = saved.countdownCastUpdatedAt;
+      const resolvedCountdownMs = resolvedCountdownTs
+        ? new Date(resolvedCountdownTs).getTime() || 0
+        : 0;
+
       let resolvedSoundFx: SoundFxTrigger | null = saved.soundFx;
 
       let overlaySourceEvents = data.recentEvents;
@@ -3328,6 +3544,7 @@ export function LedDisplayView({
       let foundAwards = false;
       let foundHomeBanner = false;
       let foundYouTube = false;
+      let foundCountdown = false;
       let foundSoundFx = false;
 
       for (const ev of overlaySourceEvents) {
@@ -3415,6 +3632,13 @@ export function LedDisplayView({
             resolvedYouTubeTs = evIso;
           }
         }
+        if (!foundCountdown && 'countdownCast' in ev.payload) {
+          foundCountdown = true;
+          if (evMs >= resolvedCountdownMs) {
+            resolvedCountdown = parseCountdownCast(ev.payload.countdownCast);
+            resolvedCountdownTs = evIso;
+          }
+        }
         if (!foundSoundFx && 'soundFx' in ev.payload) {
           foundSoundFx = true;
           const evSound = parseSoundFxTrigger(ev.payload.soundFx);
@@ -3431,6 +3655,7 @@ export function LedDisplayView({
           foundAwards &&
           foundHomeBanner &&
           foundYouTube &&
+          foundCountdown &&
           foundSoundFx
         ) {
           break;
@@ -3476,6 +3701,7 @@ export function LedDisplayView({
       applyAwardsCastUpdate(resolvedAwards, resolvedAwardsTs, false);
       applyHomeBannerCastUpdate(resolvedHomeBanner, resolvedHomeBannerTs, false);
       applyYouTubeCastUpdate(resolvedYouTube, resolvedYouTubeTs, false);
+      applyCountdownCastUpdate(resolvedCountdown, resolvedCountdownTs, false);
       handleSoundFx(resolvedSoundFx, false);
       applyNoBallSoundUpdate(saved.noBallSoundUrl, saved.noBallSoundUpdatedAt, false);
       applyTransitionVideoUpdate(saved.transitionVideoUrl, saved.transitionVideoUpdatedAt, false);
@@ -3581,6 +3807,7 @@ export function LedDisplayView({
     applyAwardsCastUpdate,
     applyHomeBannerCastUpdate,
     applyYouTubeCastUpdate,
+    applyCountdownCastUpdate,
     handleSoundFx,
     applyNoBallSoundUpdate,
     applyTransitionVideoUpdate,
@@ -3722,6 +3949,9 @@ export function LedDisplayView({
             if ('youtubeCast' in ev.payload) {
               applyYouTubeCastUpdate(parseYouTubeCast(ev.payload.youtubeCast), evIso, true);
             }
+            if ('countdownCast' in ev.payload) {
+              applyCountdownCastUpdate(parseCountdownCast(ev.payload.countdownCast), evIso, true);
+            }
             if ('soundFx' in ev.payload) {
               handleSoundFx(parseSoundFxTrigger(ev.payload.soundFx), true);
             }
@@ -3767,6 +3997,7 @@ export function LedDisplayView({
     applyAwardsCastUpdate,
     applyHomeBannerCastUpdate,
     applyYouTubeCastUpdate,
+    applyCountdownCastUpdate,
     handleSoundFx,
   ]);
 
@@ -3875,6 +4106,13 @@ export function LedDisplayView({
         }
         applyYouTubeCastUpdate(parsedYt, payload.youtubeCastUpdatedAt, isLiveBroadcast);
       }
+      if ('countdownCast' in payload) {
+        const parsedCd = payload.countdownCast ? parseCountdownCast(payload.countdownCast) : null;
+        if ((parsedCd?.id ?? null) !== (countdownCastRef.current?.id ?? null)) {
+          changedForIdle = true;
+        }
+        applyCountdownCastUpdate(parsedCd, payload.countdownCastUpdatedAt, isLiveBroadcast);
+      }
       if ('soundFx' in payload) {
         handleSoundFx(parseSoundFxTrigger(payload.soundFx), isLiveBroadcast);
       }
@@ -3933,7 +4171,8 @@ export function LedDisplayView({
           'championCelebration' in payload ||
           'awardsCast' in payload ||
           'homeBannerCast' in payload ||
-          'youtubeCast' in payload
+          'youtubeCast' in payload ||
+          'countdownCast' in payload
       );
 
       if (isLiveBroadcast ? hasLiveCommand : changedForIdle) {
@@ -3954,6 +4193,7 @@ export function LedDisplayView({
       applyAwardsCastUpdate,
       applyHomeBannerCastUpdate,
       applyYouTubeCastUpdate,
+      applyCountdownCastUpdate,
       handleSoundFx,
       applyNoBallSoundUpdate,
       applyTransitionVideoUpdate,
@@ -4084,6 +4324,13 @@ export function LedDisplayView({
                         true
                       );
                     }
+                    if ('countdownCast' in row.payload) {
+                      applyCountdownCastUpdate(
+                        parseCountdownCast(row.payload.countdownCast),
+                        evIso,
+                        true
+                      );
+                    }
                     if ('soundFx' in row.payload) {
                       handleSoundFx(parseSoundFxTrigger(row.payload.soundFx), true);
                     }
@@ -4151,6 +4398,7 @@ export function LedDisplayView({
     applyAwardsCastUpdate,
     applyHomeBannerCastUpdate,
     applyYouTubeCastUpdate,
+    applyCountdownCastUpdate,
     handleSoundFx,
   ]);
 
@@ -4249,11 +4497,19 @@ export function LedDisplayView({
   const isWheelActivelyOpen = Boolean(
     resolvedDrawSnapshot && resolvedDrawSnapshot.status !== 'completed'
   );
+  // Only auto-show idle banner BEFORE match play starts; never auto-hide completed match results/status/scorecards.
   const idleBannerEligible = Boolean(
     effectiveBannerUrl &&
       bundle &&
       matchStatusVal !== 'live' &&
       matchStatusVal !== 'innings_break' &&
+      matchStatusVal !== 'completed' &&
+      matchStatusVal !== 'abandoned' &&
+      deliveriesLenVal === 0 &&
+      effectiveLayout !== 'result' &&
+      effectiveLayout !== 'full' &&
+      effectiveLayout !== 'compact' &&
+      !countdownCast &&
       !activeAd &&
       !youtubeCast &&
       !championCelebration &&
@@ -4743,6 +4999,23 @@ export function LedDisplayView({
 
       {/* Full-Screen YouTube Stadium Cast Takeover */}
       {youtubeCast && !activeAd && <YouTubeCastOverlay youtubeCast={youtubeCast} />}
+
+      {/* 10-to-1 Match Starter Countdown Overlay */}
+      {countdownCast && !activeAd && (
+        <CountdownCastOverlay
+          countdown={countdownCast}
+          tournamentName={tournament.name}
+          brandLogoUrl={brandLogoUrl}
+          isP4={isP4}
+          embedded={embedded}
+          sfxEnabled={sfxEnabled}
+          sfxVolume={sfxVolume}
+          onComplete={() => {
+            stopCountdownAudio();
+            setCountdownCast(null);
+          }}
+        />
+      )}
 
       {/* Grand Final Champion Celebration & Stadium Roar */}
       {championCelebration && !activeAd && (
@@ -5344,7 +5617,7 @@ export function LedDisplayView({
                     </div>
 
                     {/* Top Batters */}
-                    <div className="space-y-1">
+                    <div className="space-y-1.5">
                       {b.battingRows
                         .filter((r) => r.balls_faced > 0 || r.runs > 0 || r.is_out)
                         .slice(0, 5)
@@ -5353,27 +5626,27 @@ export function LedDisplayView({
                           return (
                             <div
                               key={bat.id}
-                              className="flex items-center justify-between gap-2 rounded-lg bg-slate-900/65 px-3 py-1.5"
+                              className="flex items-center justify-between gap-2 rounded-lg bg-slate-900/75 px-3.5 py-2"
                             >
                               <div className="min-w-0">
-                                <p className="truncate font-broadcast text-lg font-bold tracking-wide text-white">
+                                <p className="truncate font-broadcast text-xl font-extrabold tracking-wide text-white sm:text-2xl">
                                   {p?.full_name ?? 'Batter'}
                                   {!bat.is_out && (
                                     <span className="ml-1 text-amber-400">*</span>
                                   )}
                                 </p>
-                                <p className="truncate text-[11px] font-medium text-slate-400">
+                                <p className="truncate text-xs font-semibold text-slate-300 sm:text-sm">
                                   {bat.dismissal_text}
                                 </p>
                               </div>
                               <div className="font-mono-num shrink-0 text-right">
-                                <span className="text-lg font-extrabold text-white">
+                                <span className="text-xl font-black text-white sm:text-2xl">
                                   {bat.runs}
-                                  <span className="ml-1 text-xs font-semibold text-slate-400">
+                                  <span className="ml-1 text-sm font-bold text-slate-300 sm:text-base">
                                     ({bat.balls_faced})
                                   </span>
                                 </span>
-                                <span className="ml-3 hidden text-[11px] font-bold text-sky-300 sm:inline">
+                                <span className="ml-3 hidden text-xs font-bold text-sky-300 sm:inline sm:text-sm">
                                   {bat.fours}×4 · {bat.sixes}×6
                                 </span>
                               </div>
@@ -5385,7 +5658,7 @@ export function LedDisplayView({
                     {/* Top Bowlers vs this Innings */}
                     {b.bowlingRows.length > 0 && (
                       <div className="mt-2.5 border-t border-slate-800/80 pt-2">
-                        <p className="mb-1 font-broadcast text-xs font-extrabold uppercase tracking-wider text-sky-300">
+                        <p className="mb-1 font-broadcast text-xs font-extrabold uppercase tracking-wider text-sky-300 sm:text-sm">
                           {b.bowlingTeam.short_code} Bowling
                         </p>
                         <div className="grid gap-1.5 sm:grid-cols-2">
@@ -5394,14 +5667,14 @@ export function LedDisplayView({
                             return (
                               <div
                                 key={bw.id}
-                                className="flex items-center justify-between rounded-md bg-slate-950/80 px-2.5 py-1.5 font-mono-num text-xs"
+                                className="flex items-center justify-between rounded-md bg-slate-950/85 px-3 py-1.5 font-mono-num text-sm sm:text-base"
                               >
-                                <span className="truncate font-broadcast text-sm font-bold text-slate-100">
+                                <span className="truncate font-broadcast text-base font-bold text-slate-100 sm:text-lg">
                                   {p?.full_name ?? 'Bowler'}
                                 </span>
-                                <span className="ml-2 shrink-0 font-bold text-amber-300">
+                                <span className="ml-2 shrink-0 font-black text-amber-300">
                                   {bw.wickets}-{bw.runs_conceded}{' '}
-                                  <span className="text-[11px] text-slate-400">
+                                  <span className="text-xs font-bold text-slate-300 sm:text-sm">
                                     ({bw.overs_display})
                                   </span>
                                 </span>
@@ -5413,7 +5686,7 @@ export function LedDisplayView({
                     )}
                   </div>
 
-                  <div className="mt-2 flex items-center justify-between border-t border-slate-800 pt-2 font-mono-num text-xs font-bold text-slate-300">
+                  <div className="mt-2 flex items-center justify-between border-t border-slate-800 pt-2 font-mono-num text-sm font-bold text-slate-200">
                     <span>
                       Extras: {b.innings.extras_total} (Wd {b.innings.extras_wides}, Nb{' '}
                       {b.innings.extras_no_balls}, B {b.innings.extras_byes}, LB{' '}
@@ -5459,9 +5732,9 @@ export function LedDisplayView({
                       {battingTeam.name} Batting
                     </h2>
                   </div>
-                  <span className="font-broadcast text-3xl font-extrabold text-amber-400">
+                  <span className="font-broadcast text-3xl font-extrabold text-amber-400 sm:text-4xl">
                     {inn?.total_runs ?? 0}/{inn?.wickets ?? 0}{' '}
-                    <span className="text-xl text-slate-300">({oversDisplay})</span>
+                    <span className="text-xl text-slate-200 sm:text-2xl">({oversDisplay})</span>
                   </span>
                 </div>
 
@@ -5474,28 +5747,28 @@ export function LedDisplayView({
                         className={`flex items-center justify-between gap-2 rounded-lg px-3.5 py-2 ${
                           b.is_on_strike
                             ? 'border border-amber-400/70 bg-gradient-to-r from-amber-400/15 to-transparent'
-                            : 'bg-slate-900/60'
+                            : 'bg-slate-900/70'
                         }`}
                       >
                         <div className="min-w-0">
-                          <p className="truncate font-broadcast text-xl font-bold tracking-wide text-white sm:text-2xl">
+                          <p className="truncate font-broadcast text-xl font-extrabold tracking-wide text-white sm:text-2xl">
                             {p?.full_name ?? 'Batter'}
                             {b.is_on_strike && (
                               <ShiningCricketBatIcon className="ml-2 inline-block h-6 w-6 align-middle" />
                             )}
                           </p>
-                          <p className="truncate text-xs font-medium text-slate-400">
+                          <p className="truncate text-xs font-semibold text-slate-300 sm:text-sm">
                             {b.dismissal_text}
                           </p>
                         </div>
                         <div className="font-mono-num flex shrink-0 items-baseline gap-4 text-right">
-                          <span className="text-xl font-extrabold text-white sm:text-2xl">
+                          <span className="text-2xl font-black text-white sm:text-3xl">
                             {b.runs}
-                            <span className="ml-1 text-sm font-semibold text-slate-400">
+                            <span className="ml-1 text-base font-bold text-slate-300">
                               ({b.balls_faced})
                             </span>
                           </span>
-                          <span className="hidden text-xs font-bold text-sky-300 sm:inline">
+                          <span className="hidden text-sm font-bold text-sky-300 sm:inline">
                             4s:{b.fours} · 6s:{b.sixes}
                           </span>
                         </div>
@@ -5506,7 +5779,7 @@ export function LedDisplayView({
               </div>
 
               {inn && (
-                <div className="mt-2 flex items-center justify-between border-t border-slate-800 pt-2.5 font-mono-num text-sm font-bold text-slate-300">
+                <div className="mt-2 flex items-center justify-between border-t border-slate-800 pt-2.5 font-mono-num text-sm font-bold text-slate-200 sm:text-base">
                   <span>
                     Extras: {inn.extras_total} (Wd {inn.extras_wides}, Nb {inn.extras_no_balls}, B{' '}
                     {inn.extras_byes}, LB {inn.extras_leg_byes})
@@ -5540,7 +5813,7 @@ export function LedDisplayView({
                 </div>
 
                 <div className="space-y-2">
-                  <div className="grid grid-cols-12 px-3 font-broadcast text-sm font-bold uppercase tracking-wider text-slate-400">
+                  <div className="grid grid-cols-12 px-3 font-broadcast text-sm font-extrabold uppercase tracking-wider text-slate-300 sm:text-base">
                     <span className="col-span-5">Bowler</span>
                     <span className="col-span-2 text-right">O</span>
                     <span className="col-span-1 text-right">M</span>
@@ -5555,22 +5828,22 @@ export function LedDisplayView({
                         className={`grid grid-cols-12 items-center rounded-lg px-3.5 py-2.5 font-mono-num ${
                           bw.is_current_bowler
                             ? 'border border-sky-400/70 bg-gradient-to-r from-sky-400/15 to-transparent'
-                            : 'bg-slate-900/60'
+                            : 'bg-slate-900/70'
                         }`}
                       >
-                        <span className="col-span-5 truncate font-broadcast text-xl font-bold tracking-wide text-white">
+                        <span className="col-span-5 truncate font-broadcast text-xl font-extrabold tracking-wide text-white sm:text-2xl">
                           {p?.full_name ?? 'Bowler'}
                         </span>
-                        <span className="col-span-2 text-right text-base font-bold text-slate-200">
+                        <span className="col-span-2 text-right text-lg font-bold text-slate-200">
                           {bw.overs_display}
                         </span>
-                        <span className="col-span-1 text-right text-base font-bold text-slate-300">
+                        <span className="col-span-1 text-right text-lg font-bold text-slate-300">
                           {bw.maidens}
                         </span>
-                        <span className="col-span-2 text-right text-xl font-black text-amber-400">
+                        <span className="col-span-2 text-right text-2xl font-black text-amber-400">
                           {bw.wickets}-{bw.runs_conceded}
                         </span>
-                        <span className="col-span-2 text-right text-sm font-bold text-sky-300">
+                        <span className="col-span-2 text-right text-base font-bold text-sky-300">
                           {Number(bw.economy).toFixed(2)}
                         </span>
                       </div>
@@ -5580,7 +5853,7 @@ export function LedDisplayView({
               </div>
 
               {inn1Bundle && inn?.innings_number === 2 && (
-                <div className="mt-2 rounded-lg border border-slate-800 bg-slate-950 px-3.5 py-2.5 font-mono-num text-sm font-bold text-slate-200">
+                <div className="mt-2 rounded-lg border border-slate-800 bg-slate-950 px-3.5 py-2.5 font-mono-num text-base font-bold text-slate-100">
                   1st Innings: {inn1Bundle.battingTeam.short_code} {inn1Bundle.innings.total_runs}/
                   {inn1Bundle.innings.wickets} ({Math.floor(inn1Bundle.innings.legal_balls / 6)}.
                   {inn1Bundle.innings.legal_balls % 6})
@@ -5872,19 +6145,19 @@ export function LedDisplayView({
               <div className="flex items-center gap-6 sm:gap-8">
                 <div className="hidden flex-col items-end gap-1 border-r border-slate-700/80 pr-6 text-right sm:flex">
                   <div>
-                    <span className="font-broadcast text-xs font-bold uppercase tracking-widest text-slate-400 sm:text-sm">
+                    <span className="font-broadcast text-sm font-bold uppercase tracking-widest text-slate-200">
                       Overs
                     </span>
-                    <p className="font-mono-num text-2xl font-extrabold text-white sm:text-3xl">
+                    <p className="font-mono-num text-2xl font-black text-white sm:text-4xl">
                       {oversDisplay}
-                      <span className="text-lg text-slate-400"> / {displayMaxOvers}</span>
+                      <span className="text-xl text-slate-300"> / {displayMaxOvers}</span>
                     </p>
                   </div>
                   <div>
-                    <span className="font-broadcast text-xs font-bold uppercase tracking-widest text-slate-400 sm:text-sm">
+                    <span className="font-broadcast text-sm font-bold uppercase tracking-widest text-slate-200">
                       Run Rate
                     </span>
-                    <p className="font-mono-num text-xl font-extrabold text-sky-300 sm:text-2xl">
+                    <p className="font-mono-num text-2xl font-black text-sky-300 sm:text-3xl">
                       {crr}
                     </p>
                   </div>
@@ -5911,7 +6184,7 @@ export function LedDisplayView({
                       /{inn.wickets}
                     </span>
                   </p>
-                  <p className="font-mono-num text-sm font-bold text-slate-300 sm:hidden">
+                  <p className="font-mono-num text-base font-extrabold text-slate-200 sm:hidden">
                     {oversDisplay}/{displayMaxOvers} Ov · CRR {crr}
                   </p>
                 </div>
@@ -5929,17 +6202,17 @@ export function LedDisplayView({
             >
               <div className="flex flex-wrap items-center justify-between gap-3">
                 <div className="flex flex-wrap items-center gap-3">
-                  <span className="hud-cut-right bg-gradient-to-r from-sky-300 to-sky-500 px-3.5 py-0.5 font-broadcast text-sm font-extrabold uppercase tracking-wider text-black sm:text-lg">
+                  <span className="hud-cut-right bg-gradient-to-r from-sky-300 to-sky-500 px-3.5 py-0.5 font-broadcast text-base font-extrabold uppercase tracking-wider text-black sm:text-xl">
                     TARGET {inn.target_runs}
                   </span>
-                  <p className="font-broadcast text-xl font-extrabold uppercase tracking-wide text-white sm:text-3xl">
+                  <p className="font-broadcast text-2xl font-extrabold uppercase tracking-wide text-white sm:text-4xl">
                     {battingTeam.short_code} NEED{' '}
                     <span className="text-amber-400">{runsNeeded}</span> RUNS IN{' '}
                     <span className="text-amber-400">{ballsRemaining}</span> BALLS
                   </p>
                 </div>
                 {rrr && (
-                  <p className="font-mono-num text-lg font-extrabold text-sky-300 sm:text-2xl">
+                  <p className="font-mono-num text-xl font-black text-sky-300 sm:text-3xl">
                     RRR {rrr}
                   </p>
                 )}
@@ -5959,38 +6232,38 @@ export function LedDisplayView({
               className={`grid grid-cols-2 divide-x divide-slate-800/90 rounded-xl py-2.5 sm:grid-cols-4 sm:py-3 ${surfacePanel}`}
             >
               <div className="px-4 sm:px-6">
-                <p className="font-broadcast text-xs font-bold uppercase tracking-widest text-slate-400 sm:text-sm">
+                <p className="font-broadcast text-xs font-extrabold uppercase tracking-widest text-slate-200 sm:text-sm">
                   Partnership
                 </p>
-                <p className="font-mono-num text-lg font-extrabold text-white sm:text-2xl">
+                <p className="font-mono-num text-xl font-black text-white sm:text-3xl">
                   {partnershipRuns}{' '}
-                  <span className="text-sm font-semibold text-slate-400">
+                  <span className="text-base font-bold text-slate-300">
                     ({partnershipBalls})
                   </span>
                 </p>
               </div>
               <div className="px-4 sm:px-6">
-                <p className="font-broadcast text-xs font-bold uppercase tracking-widest text-slate-400 sm:text-sm">
+                <p className="font-broadcast text-xs font-extrabold uppercase tracking-widest text-slate-200 sm:text-sm">
                   Projected ({displayMaxOvers} Ov)
                 </p>
-                <p className="font-mono-num text-lg font-extrabold text-amber-400 sm:text-2xl">
+                <p className="font-mono-num text-xl font-black text-amber-400 sm:text-3xl">
                   {projectedScore}
                 </p>
               </div>
               <div className="border-t border-slate-800 px-4 pt-2 sm:border-t-0 sm:px-6 sm:pt-0">
-                <p className="font-broadcast text-xs font-bold uppercase tracking-widest text-slate-400 sm:text-sm">
+                <p className="font-broadcast text-xs font-extrabold uppercase tracking-widest text-slate-200 sm:text-sm">
                   Boundaries
                 </p>
-                <p className="font-mono-num text-lg font-extrabold text-sky-300 sm:text-2xl">
-                  {foursCount}×4 <span className="text-slate-600">·</span>{' '}
+                <p className="font-mono-num text-xl font-black text-sky-300 sm:text-3xl">
+                  {foursCount}×4 <span className="text-slate-500">·</span>{' '}
                   <span className="text-amber-300">{sixesCount}×6</span>
                 </p>
               </div>
               <div className="border-t border-slate-800 px-4 pt-2 sm:border-t-0 sm:px-6 sm:pt-0">
-                <p className="font-broadcast text-xs font-bold uppercase tracking-widest text-slate-400 sm:text-sm">
+                <p className="font-broadcast text-xs font-extrabold uppercase tracking-widest text-slate-200 sm:text-sm">
                   {lastDismissedPlayer ? 'Last Wicket' : 'Extras'}
                 </p>
-                <p className="truncate font-broadcast text-lg font-bold uppercase text-slate-200 sm:text-2xl">
+                <p className="truncate font-broadcast text-xl font-extrabold uppercase text-white sm:text-2xl">
                   {lastDismissedPlayer
                     ? `${lastDismissedPlayer.full_name} ${lastDismissedRow?.runs ?? 0}(${lastDismissedRow?.balls_faced ?? 0})`
                     : `${inn.extras_total} Runs`}
@@ -6006,7 +6279,7 @@ export function LedDisplayView({
               className={`flex flex-col justify-between rounded-xl p-4 sm:p-5 lg:col-span-6 ${surfacePanel}`}
             >
               <div className="space-y-3">
-                <div className="grid grid-cols-12 items-center border-b border-slate-800 pb-2 font-broadcast text-xs font-bold uppercase tracking-widest text-slate-400 sm:text-sm">
+                <div className="grid grid-cols-12 items-center border-b border-slate-800 pb-2 font-broadcast text-sm font-extrabold uppercase tracking-widest text-slate-200 sm:text-base">
                   <span className="col-span-6">At The Crease</span>
                   <span className="col-span-2 text-right">R (B)</span>
                   <span className="col-span-1 text-right">4s</span>
@@ -6035,11 +6308,11 @@ export function LedDisplayView({
                           style={{
                             fontSize: isP4
                               ? xlMode
-                                ? 'clamp(1.6rem, 3vw, 2.7rem)'
-                                : 'clamp(1.35rem, 2.4vw, 2.2rem)'
+                                ? 'clamp(1.85rem, 3.3vw, 3rem)'
+                                : 'clamp(1.55rem, 2.7vw, 2.45rem)'
                               : xlMode
-                                ? 'clamp(1.4rem, 2.4vw, 2.15rem)'
-                                : 'clamp(1.2rem, 2vw, 1.85rem)',
+                                ? 'clamp(1.6rem, 2.7vw, 2.4rem)'
+                                : 'clamp(1.4rem, 2.3vw, 2.1rem)',
                           }}
                         >
                           {playersById[b.player_id]?.full_name ?? 'Batter'}
@@ -6052,28 +6325,40 @@ export function LedDisplayView({
                           style={{
                             fontSize: isP4
                               ? xlMode
-                                ? 'clamp(1.85rem, 3.2vw, 2.9rem)'
-                                : 'clamp(1.55rem, 2.6vw, 2.4rem)'
+                                ? 'clamp(2.1rem, 3.6vw, 3.25rem)'
+                                : 'clamp(1.75rem, 2.9vw, 2.7rem)'
                               : xlMode
-                                ? 'clamp(1.6rem, 2.7vw, 2.4rem)'
-                                : 'clamp(1.4rem, 2.2vw, 2.1rem)',
+                                ? 'clamp(1.8rem, 3vw, 2.7rem)'
+                                : 'clamp(1.55rem, 2.5vw, 2.35rem)',
                           }}
                         >
                           {b.runs}
                         </span>
-                        <span className="ml-1 text-xs font-bold text-slate-400 sm:text-base">
+                        <span className="ml-1 text-sm font-bold text-slate-200 sm:text-lg">
                           ({b.balls_faced})
                         </span>
                       </div>
 
-                      <span className="col-span-1 text-right font-mono-num text-base font-bold text-sky-300 sm:text-xl">
+                      <span className="col-span-1 text-right font-mono-num text-lg font-extrabold text-sky-300 sm:text-2xl">
                         {b.fours}
                       </span>
-                      <span className="col-span-1 text-right font-mono-num text-base font-bold text-amber-300 sm:text-xl">
+                      <span className="col-span-1 text-right font-mono-num text-lg font-extrabold text-amber-300 sm:text-2xl">
                         {b.sixes}
                       </span>
-                      <span className="col-span-2 text-right font-mono-num text-sm font-bold text-slate-300 sm:text-lg">
+                      <span className="col-span-2 text-right font-mono-num text-base font-bold text-slate-100 sm:text-xl">
                         {Number(b.strike_rate).toFixed(0)}
+                      </span>
+                    </div>
+                  ) : inn && !inn.is_completed && match.status === 'live' ? (
+                    <div
+                      key={`awaiting-batter-${idx}`}
+                      className="flex items-center justify-between rounded-lg border border-dashed border-amber-400/60 bg-amber-500/10 px-4 py-3.5"
+                    >
+                      <span className="font-broadcast text-lg font-extrabold uppercase tracking-wider text-amber-300 sm:text-xl">
+                        Next Batter Entering...
+                      </span>
+                      <span className="font-broadcast text-xs font-bold uppercase tracking-widest text-slate-300">
+                        {idx === 0 ? 'Striker End' : 'Non-Striker End'}
                       </span>
                     </div>
                   ) : null
@@ -6083,9 +6368,9 @@ export function LedDisplayView({
               {/* Coded Innings Shot Distribution Graphic + Bottom Stats */}
               <div className="mt-3 space-y-3">
                 <div className="rounded-lg border border-slate-800/80 bg-slate-950/75 px-3.5 py-2.5">
-                  <div className="mb-1.5 flex items-center justify-between font-broadcast text-xs font-bold uppercase tracking-wider text-slate-300">
+                  <div className="mb-1.5 flex items-center justify-between font-broadcast text-sm font-bold uppercase tracking-wider text-slate-200">
                     <span>Innings Ball Distribution</span>
-                    <span className="font-mono-num text-slate-400">
+                    <span className="font-mono-num text-slate-300">
                       Dots {dotsCount} · Runs {runningLegalCount} · 4s/6s {boundaryLegalCount}
                     </span>
                   </div>
@@ -6113,24 +6398,24 @@ export function LedDisplayView({
 
                 <div className="grid grid-cols-3 divide-x divide-slate-800 border-t border-slate-800 pt-2.5 font-mono-num">
                   <div>
-                    <p className="font-broadcast text-xs font-bold uppercase tracking-wider text-slate-400">
+                    <p className="font-broadcast text-xs font-bold uppercase tracking-wider text-slate-300 sm:text-sm">
                       Dot Balls
                     </p>
-                    <p className="text-base font-extrabold text-slate-200 sm:text-xl">{dotsCount}</p>
+                    <p className="text-lg font-extrabold text-white sm:text-2xl">{dotsCount}</p>
                   </div>
                   <div className="px-3">
-                    <p className="font-broadcast text-xs font-bold uppercase tracking-wider text-slate-400">
+                    <p className="font-broadcast text-xs font-bold uppercase tracking-wider text-slate-300 sm:text-sm">
                       Extras
                     </p>
-                    <p className="text-base font-extrabold text-orange-300 sm:text-xl">
+                    <p className="text-lg font-extrabold text-orange-300 sm:text-2xl">
                       {inn.extras_total}
                     </p>
                   </div>
                   <div className="pl-3 text-right">
-                    <p className="font-broadcast text-xs font-bold uppercase tracking-wider text-slate-400">
+                    <p className="font-broadcast text-xs font-bold uppercase tracking-wider text-slate-300 sm:text-sm">
                       Boundary Share
                     </p>
-                    <p className="text-base font-extrabold text-amber-400 sm:text-xl">
+                    <p className="text-lg font-extrabold text-amber-400 sm:text-2xl">
                       {boundaryPct}%
                     </p>
                   </div>
@@ -6160,11 +6445,11 @@ export function LedDisplayView({
                       style={{
                         fontSize: isP4
                           ? xlMode
-                            ? 'clamp(1.65rem, 3vw, 2.75rem)'
-                            : 'clamp(1.4rem, 2.5vw, 2.25rem)'
+                            ? 'clamp(1.85rem, 3.3vw, 3rem)'
+                            : 'clamp(1.55rem, 2.7vw, 2.45rem)'
                           : xlMode
-                            ? 'clamp(1.45rem, 2.5vw, 2.3rem)'
-                            : 'clamp(1.25rem, 2.1vw, 1.95rem)',
+                            ? 'clamp(1.6rem, 2.7vw, 2.45rem)'
+                            : 'clamp(1.4rem, 2.3vw, 2.15rem)',
                       }}
                     >
                       {currentBowlerRow
@@ -6180,18 +6465,18 @@ export function LedDisplayView({
                     style={{
                       fontSize: isP4
                         ? xlMode
-                          ? 'clamp(2.1rem, 3.8vw, 3.4rem)'
-                          : 'clamp(1.8rem, 3.1vw, 2.85rem)'
+                          ? 'clamp(2.25rem, 4vw, 3.6rem)'
+                          : 'clamp(1.9rem, 3.3vw, 3rem)'
                         : xlMode
-                          ? 'clamp(1.75rem, 3vw, 2.7rem)'
-                          : 'clamp(1.5rem, 2.5vw, 2.3rem)',
+                          ? 'clamp(1.85rem, 3.2vw, 2.85rem)'
+                          : 'clamp(1.6rem, 2.7vw, 2.5rem)',
                     }}
                   >
                     {currentBowlerRow
                       ? `${currentBowlerRow.wickets}-${currentBowlerRow.runs_conceded}`
                       : '0-0'}
                   </p>
-                  <p className="mt-1 text-xs font-bold text-slate-300 sm:text-sm">
+                  <p className="mt-1 text-sm font-bold text-slate-200 sm:text-base">
                     {currentBowlerRow
                       ? `${currentBowlerRow.overs_display} Ov · Econ ${Number(currentBowlerRow.economy).toFixed(2)} · Dots ${bowlerDotsCount}`
                       : '0.0 Ov'}
@@ -7099,6 +7384,7 @@ export function CastDisplayView({
   const [castAwardsCast, setCastAwardsCast] = useState<AwardsCastState | null>(null);
   const [castHomeBannerCast, setCastHomeBannerCast] = useState<boolean>(false);
   const [castYouTubeCast, setCastYouTubeCast] = useState<YouTubeCastState | null>(null);
+  const [castCountdownCast, setCastCountdownCast] = useState<CountdownCastState | null>(null);
   const [waitingWheelDraw, setWaitingWheelDraw] = useState<KnockoutWheelDrawState | null | undefined>(
     undefined
   );
@@ -7124,6 +7410,7 @@ export function CastDisplayView({
   const awardsCastUpdatedAtRef = useRef<number>(-1);
   const homeBannerCastUpdatedAtRef = useRef<number>(-1);
   const youtubeCastUpdatedAtRef = useRef<number>(-1);
+  const countdownCastUpdatedAtRef = useRef<number>(-1);
   const noBallSoundUpdatedAtRef = useRef<number>(-1);
   const transitionVideoUpdatedAtRef = useRef<number>(-1);
   const castSfxEnabledRef = useRef<boolean>(true);
@@ -7281,6 +7568,20 @@ export function CastDisplayView({
     return true;
   }, []);
 
+  const acceptCountdownCastTs = useCallback((updatedAtIso?: string, fromLiveBroadcast = false) => {
+    const parsedMs = updatedAtIso ? new Date(updatedAtIso).getTime() : NaN;
+    const tsMs = Number.isFinite(parsedMs) ? parsedMs : fromLiveBroadcast ? Date.now() : 0;
+    if (
+      fromLiveBroadcast
+        ? tsMs < countdownCastUpdatedAtRef.current
+        : tsMs <= countdownCastUpdatedAtRef.current
+    ) {
+      return false;
+    }
+    countdownCastUpdatedAtRef.current = tsMs;
+    return true;
+  }, []);
+
   const handleCastSoundFx = useCallback(
     (fx: SoundFxTrigger | null | undefined, fromLiveBroadcast = false) => {
       if (!fx) return;
@@ -7293,8 +7594,9 @@ export function CastDisplayView({
         }
       }
       lastCastSoundNonceRef.current = fx.nonce;
-      if (!activeMatchIdRef.current && !embedded && castSfxEnabledRef.current) {
+      if (!activeMatchIdRef.current && !embedded && (castSfxEnabledRef.current || fx.action === 'stop')) {
         playSoundboardFx({
+          action: fx.action,
           presetId: fx.presetId,
           audioUrl: fx.audioUrl,
           volume: castSfxVolumeRef.current,
@@ -7402,6 +7704,14 @@ export function CastDisplayView({
       const ytAccepted = acceptYouTubeCastTs(res.savedConfig.youtubeCastUpdatedAt, false);
       if (ytAccepted) {
         setCastYouTubeCast(res.savedConfig.youtubeCast);
+      }
+      const cdAccepted = acceptCountdownCastTs(res.savedConfig.countdownCastUpdatedAt, false);
+      if (cdAccepted) {
+        const activeCd = isCountdownCastActive(res.savedConfig.countdownCast)
+          ? res.savedConfig.countdownCast
+          : null;
+        if (!activeCd) stopCountdownAudio();
+        setCastCountdownCast(activeCd);
       }
       if (!res.activeMatchId && res.savedConfig.soundFx) {
         handleCastSoundFx(res.savedConfig.soundFx, false);
@@ -7515,6 +7825,14 @@ export function CastDisplayView({
                 youtubeCastUpdatedAt: res.savedConfig.youtubeCastUpdatedAt,
               }
             : {}),
+          ...(cdAccepted
+            ? {
+                countdownCast: isCountdownCastActive(res.savedConfig.countdownCast)
+                  ? res.savedConfig.countdownCast
+                  : null,
+                countdownCastUpdatedAt: res.savedConfig.countdownCastUpdatedAt,
+              }
+            : {}),
           ...(res.savedConfig.soundFx
             ? {
                 soundFx: res.savedConfig.soundFx,
@@ -7546,6 +7864,7 @@ export function CastDisplayView({
         awardsAccepted ||
         homeBannerAccepted ||
         ytAccepted ||
+        cdAccepted ||
         Boolean(res.savedConfig.soundFx) ||
         noBallAccepted ||
         transitionAccepted
@@ -7611,6 +7930,14 @@ export function CastDisplayView({
                 youtubeCastUpdatedAt: res.savedConfig.youtubeCastUpdatedAt,
               }
             : {}),
+          ...(cdAccepted
+            ? {
+                countdownCast: isCountdownCastActive(res.savedConfig.countdownCast)
+                  ? res.savedConfig.countdownCast
+                  : null,
+                countdownCastUpdatedAt: res.savedConfig.countdownCastUpdatedAt,
+              }
+            : {}),
           ...(res.savedConfig.soundFx
             ? {
                 soundFx: res.savedConfig.soundFx,
@@ -7666,6 +7993,7 @@ export function CastDisplayView({
     acceptAwardsCastTs,
     acceptHomeBannerCastTs,
     acceptYouTubeCastTs,
+    acceptCountdownCastTs,
     handleCastSoundFx,
     acceptNoBallSoundTs,
     acceptTransitionVideoTs,
@@ -7763,6 +8091,14 @@ export function CastDisplayView({
           setCastYouTubeCast(parseYouTubeCast(payload.youtubeCast));
         }
       }
+      if ('countdownCast' in payload) {
+        if (acceptCountdownCastTs(payload.countdownCastUpdatedAt, true)) {
+          const parsedCd = parseCountdownCast(payload.countdownCast);
+          const activeCd = isCountdownCastActive(parsedCd) ? parsedCd : null;
+          if (!activeCd) stopCountdownAudio();
+          setCastCountdownCast(activeCd);
+        }
+      }
       if ('soundFx' in payload && !activeMatchIdRef.current) {
         handleCastSoundFx(parseSoundFxTrigger(payload.soundFx), true);
       }
@@ -7790,6 +8126,7 @@ export function CastDisplayView({
         'awardsCast' in payload ||
         'homeBannerCast' in payload ||
         'youtubeCast' in payload ||
+        'countdownCast' in payload ||
         Boolean(payload.activeAd)
       ) {
         setShowCastIdleBanner(false);
@@ -7976,6 +8313,14 @@ export function CastDisplayView({
                   overlayPatch.youtubeCast = nextYt;
                   overlayPatch.youtubeCastUpdatedAt = evIso;
                 }
+                if ('countdownCast' in row.payload && acceptCountdownCastTs(evIso, true)) {
+                  const parsedCd = parseCountdownCast(row.payload.countdownCast);
+                  const activeCd = isCountdownCastActive(parsedCd) ? parsedCd : null;
+                  if (!activeCd) stopCountdownAudio();
+                  setCastCountdownCast(activeCd);
+                  overlayPatch.countdownCast = activeCd;
+                  overlayPatch.countdownCastUpdatedAt = evIso;
+                }
                 if ('soundFx' in row.payload) {
                   const nextFx = parseSoundFxTrigger(row.payload.soundFx);
                   if (nextFx) {
@@ -8041,6 +8386,7 @@ export function CastDisplayView({
     acceptAwardsCastTs,
     acceptHomeBannerCastTs,
     acceptYouTubeCastTs,
+    acceptCountdownCastTs,
     handleCastSoundFx,
     acceptNoBallSoundTs,
     acceptTransitionVideoTs,
@@ -8091,6 +8437,7 @@ export function CastDisplayView({
       !activeMatchId &&
       !castActiveAd &&
       !castYouTubeCast &&
+      !castCountdownCast &&
       !castHomeBannerCast &&
       !castAwardsCast &&
       !castStatusCast &&
@@ -8250,6 +8597,21 @@ export function CastDisplayView({
       )}
       {castYouTubeCast && !castActiveAd && (
         <YouTubeCastOverlay youtubeCast={castYouTubeCast} />
+      )}
+      {castCountdownCast && !castActiveAd && (
+        <CountdownCastOverlay
+          countdown={castCountdownCast}
+          tournamentName={tournament.name}
+          brandLogoUrl={savedCfg.brandLogoUrl}
+          isP4={isP4}
+          embedded={embedded}
+          sfxEnabled={castSfxEnabledRef.current}
+          sfxVolume={castSfxVolumeRef.current}
+          onComplete={() => {
+            stopCountdownAudio();
+            setCastCountdownCast(null);
+          }}
+        />
       )}
       {castAwardsCast && !castActiveAd && (
         <AwardsCastOverlay

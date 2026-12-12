@@ -11,6 +11,7 @@ import {
   Music2,
   Play,
   Square,
+  Timer,
   Trophy,
   Tv,
   Volume2,
@@ -23,14 +24,17 @@ import {
   broadcastLedConfig,
   buildTournamentCastUrl,
   cancelAwardsCast,
+  cancelCountdownCast,
   cancelHomeBannerCast,
   cancelStatsCast,
   cancelStatusCast,
   dismissChampionCelebration,
   dismissFinalistsReveal,
   dismissMatchIntroBanner,
+  isCountdownCastActive,
   parseAwardsCast,
   parseChampionCelebration,
+  parseCountdownCast,
   parseFinalistsReveal,
   parseMatchIntroBanner,
   parseStatsCastTab,
@@ -40,6 +44,7 @@ import {
   pinMatchToTournamentCast,
   sanitizeHydratedAd,
   subscribeLedConfig,
+  triggerCountdownCast,
   triggerHomeBannerCast,
   triggerStatusCast,
   UNIVERSAL_CAST_WINDOW_NAME,
@@ -47,6 +52,7 @@ import {
   type ActiveAdTakeover,
   type AwardsCastState,
   type ChampionCelebrationState,
+  type CountdownCastState,
   type CustomSoundItem,
   type FinalistsRevealState,
   type LedDisplayScale,
@@ -160,6 +166,10 @@ export function LedRemoteControl({
     useState<MatchIntroBannerState | null>(saved.matchIntroBanner);
   const [awardsCast, setAwardsCast] = useState<AwardsCastState | null>(saved.awardsCast);
   const [homeBannerCast, setHomeBannerCast] = useState<boolean>(saved.homeBannerCast);
+  const [countdownCast, setCountdownCast] = useState<CountdownCastState | null>(() =>
+    isCountdownCastActive(saved.countdownCast) ? saved.countdownCast : null
+  );
+  const [countdownBusy, setCountdownBusy] = useState(false);
   const [castingHomeBusy, setCastingHomeBusy] = useState(false);
   const [castingStatusBusy, setCastingStatusBusy] = useState(false);
   const [cancellingStatsCast, setCancellingStatsCast] = useState(false);
@@ -190,8 +200,20 @@ export function LedRemoteControl({
     setAwardsCast(nextSaved.awardsCast);
     setHomeBannerCast(nextSaved.homeBannerCast);
     setYoutubeCast(nextSaved.youtubeCast);
+    setCountdownCast(
+      isCountdownCastActive(nextSaved.countdownCast) ? nextSaved.countdownCast : null
+    );
     setCustomSounds(nextSaved.customSounds);
   }, [match.id, match.status, match.active_overlay_layout, tournament.rules_json]);
+
+  useEffect(() => {
+    if (!countdownCast) return;
+    const endAt =
+      new Date(countdownCast.startedAt).getTime() + countdownCast.durationSec * 1000 + 2400;
+    const msLeft = Math.max(250, endAt - Date.now());
+    const t = window.setTimeout(() => setCountdownCast(null), msLeft);
+    return () => window.clearTimeout(t);
+  }, [countdownCast]);
 
   useEffect(() => {
     const unsub = subscribeLedConfig(tournament.id, (cfg) => {
@@ -233,6 +255,10 @@ export function LedRemoteControl({
       }
       if ('youtubeCast' in cfg) {
         setYoutubeCast(parseYouTubeCast(cfg.youtubeCast));
+      }
+      if ('countdownCast' in cfg) {
+        const parsedCd = parseCountdownCast(cfg.countdownCast);
+        setCountdownCast(isCountdownCastActive(parsedCd) ? parsedCd : null);
       }
       if (Array.isArray(cfg.customSounds)) {
         setCustomSounds(cfg.customSounds);
@@ -776,6 +802,55 @@ export function LedRemoteControl({
           >
             <Home className="h-3.5 w-3.5" />
             {castingHomeBusy ? 'Switching...' : homeBannerCast ? 'Home Banner Live' : 'Home Screen'}
+          </button>
+
+          <button
+            type="button"
+            disabled={countdownBusy}
+            onClick={async () => {
+              setCountdownBusy(true);
+              setStatusError(null);
+              try {
+                if (countdownCast && isCountdownCastActive(countdownCast)) {
+                  const { nextRules } = await cancelCountdownCast({
+                    tournamentId: tournament.id,
+                    matchId: match.id,
+                    rulesJson: tournament.rules_json,
+                  });
+                  setCountdownCast(null);
+                  if (nextRules) onTournamentRulesUpdated?.(tournament.id, nextRules);
+                  setStatusNotice('Stopped Match Starter Countdown.');
+                } else {
+                  const { countdownCast: nextCountdown, nextRules } = await triggerCountdownCast({
+                    tournamentId: tournament.id,
+                    matchId: match.id,
+                    rulesJson: tournament.rules_json,
+                    durationSec: 10,
+                  });
+                  setCountdownCast(nextCountdown);
+                  if (nextRules) onTournamentRulesUpdated?.(tournament.id, nextRules);
+                  setStatusNotice("Started 10 → 1 → LET'S GO! Countdown on Big Screen.");
+                }
+              } catch (err) {
+                setStatusError(
+                  err instanceof Error ? err.message : 'Unable to trigger Match Countdown.'
+                );
+              } finally {
+                setCountdownBusy(false);
+              }
+            }}
+            className={`inline-flex min-h-[34px] items-center gap-1.5 rounded-lg px-3 text-xs font-extrabold transition disabled:opacity-60 whitespace-nowrap ${
+              countdownCast
+                ? 'bg-emerald-400 text-slate-950 shadow-[0_0_16px_rgba(52,211,153,0.4)] hover:bg-emerald-300'
+                : 'border border-emerald-400/50 bg-emerald-500/15 text-emerald-200 hover:bg-emerald-500/25'
+            }`}
+          >
+            <Timer className="h-3.5 w-3.5" />
+            {countdownBusy
+              ? 'Starting...'
+              : countdownCast
+                ? 'Stop Countdown'
+                : '10→1 Countdown'}
           </button>
 
           <button

@@ -7,7 +7,9 @@ import {
   MAX_HYDRATED_VIDEO_AD_AGE_MS,
   formatPlayingSquadLabel,
   isAdEndedLocally,
+  isCountdownCastActive,
   markAdEndedLocally,
+  parseCountdownCast,
   parseCustomSounds,
   parseSoundFxTrigger,
   parseTournamentLedConfig,
@@ -291,4 +293,34 @@ test('parseTournamentLedConfig separates Crowd background audio from SFX and par
   assert.equal(mutedCrowdActiveSfx.homeBannerCastUpdatedAt, '2026-12-11T05:30:00.000Z');
 });
 
+test('parseCountdownCast, isCountdownCastActive, and stop soundFx actions validate correctly', () => {
+  const activeStart = new Date(Date.now() - 3_000).toISOString();
+  const parsed = parseCountdownCast({
+    id: 'cd-1',
+    matchId: 'match-1',
+    durationSec: 10,
+    startedAt: activeStart,
+  });
+  assert.ok(parsed);
+  assert.equal(parsed?.durationSec, 10);
+  assert.equal(isCountdownCastActive(parsed), true);
+
+  const expired = parseCountdownCast({
+    id: 'cd-old',
+    durationSec: 10,
+    startedAt: new Date(Date.now() - 25_000).toISOString(),
+  });
+  assert.equal(isCountdownCastActive(expired), false);
+  assert.equal(parseCountdownCast({ id: '', startedAt: activeStart }), null);
+
+  const stopFx = parseSoundFxTrigger({
+    id: '__stop__',
+    title: 'Stop Sound',
+    action: 'stop',
+    nonce: 'stop-999',
+    triggeredAt: activeStart,
+  });
+  assert.ok(stopFx);
+  assert.equal(stopFx?.action, 'stop');
+});
 

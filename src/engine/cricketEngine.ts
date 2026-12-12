@@ -29,6 +29,7 @@ export interface DeliveryInput {
   dismissedPlayerId?: string | null;
   fielderId?: string | null;
   newBatsmanId?: string | null;
+  pendingNewBatsman?: boolean;
   battersCrossed?: boolean;
   isEdited?: boolean;
   isUndone?: boolean;
@@ -127,6 +128,7 @@ export interface ComputedInningsState {
   currentBowlerId: string | null;
   lastCompletedOverBowlerId: string | null;
   awaitingNewBowler: boolean;
+  awaitingNewBatsman: boolean;
   isCompleted: boolean;
   completionReason: InningsCompletionReason;
   deliveries: ComputedDelivery[];
@@ -318,6 +320,7 @@ export function replayInnings(
   let currentBowlerId: string | null = rules.openingBowlerId;
   let lastCompletedOverBowlerId: string | null = null;
   let awaitingNewBowler = false;
+  let awaitingNewBatsman = false;
 
   let totalRuns = 0;
   let wickets = 0;
@@ -576,7 +579,7 @@ export function replayInnings(
         }
       }
 
-      // Place incoming batter at the vacated end
+      // Place incoming batter at the vacated end, or pause for Step 2 selection if pending
       if (wickets < maxWickets && newBatsmanId) {
         if (nextStrikerId === dismissedPlayerId) {
           nextStrikerId = newBatsmanId;
@@ -586,9 +589,13 @@ export function replayInnings(
         const incoming = ensureBatter(batters, battingOrder, newBatsmanId);
         incoming.isRetiredHurt = false;
         incoming.isAtCrease = true;
+        awaitingNewBatsman = false;
       } else {
         if (nextStrikerId === dismissedPlayerId) nextStrikerId = null;
         if (nextNonStrikerId === dismissedPlayerId) nextNonStrikerId = null;
+        if (Boolean(input.pendingNewBatsman) && wickets < maxWickets && !newBatsmanId) {
+          awaitingNewBatsman = true;
+        }
       }
     }
 
@@ -663,18 +670,22 @@ export function replayInnings(
     if (rules.targetRuns !== null && totalRuns >= rules.targetRuns) {
       isCompleted = true;
       completionReason = 'target_achieved';
-    } else if (wickets >= maxWickets || !nextStrikerId || !nextNonStrikerId) {
+      awaitingNewBatsman = false;
+    } else if (wickets >= maxWickets || ((!nextStrikerId || !nextNonStrikerId) && !awaitingNewBatsman)) {
       isCompleted = true;
       completionReason = 'all_out';
+      awaitingNewBatsman = false;
     } else if (legalBalls >= maxLegalBalls) {
       isCompleted = true;
       completionReason = 'overs_completed';
+      awaitingNewBatsman = false;
     }
   }
 
   if (options?.declared && !isCompleted) {
     isCompleted = true;
     completionReason = 'declared';
+    awaitingNewBatsman = false;
   }
 
   // Finalize derived batter & bowler rates and flags
@@ -737,6 +748,7 @@ export function replayInnings(
     currentBowlerId,
     lastCompletedOverBowlerId,
     awaitingNewBowler: !isCompleted && awaitingNewBowler,
+    awaitingNewBatsman: !isCompleted && awaitingNewBatsman,
     isCompleted,
     completionReason,
     deliveries: computedDeliveries,

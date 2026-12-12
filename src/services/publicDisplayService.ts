@@ -394,11 +394,28 @@ export interface CustomSoundItem {
 
 export interface SoundFxTrigger {
   id: string;
+  action?: 'play' | 'stop';
   presetId?: string;
   audioUrl?: string;
   title: string;
   nonce: string;
   triggeredAt: string;
+}
+
+export interface CountdownCastState {
+  id: string;
+  title: string;
+  subtitle?: string;
+  durationSec: number;
+  startedAt: string;
+  teamAName?: string;
+  teamAShortCode?: string;
+  teamALogoUrl?: string;
+  teamAColor?: string;
+  teamBName?: string;
+  teamBShortCode?: string;
+  teamBLogoUrl?: string;
+  teamBColor?: string;
 }
 
 export const UNIVERSAL_CAST_WINDOW_NAME = 'shop_steward_universal_cast';
@@ -448,6 +465,8 @@ export interface LedDisplayConfig {
   championCelebrationUpdatedAt?: string;
   matchIntroBanner?: MatchIntroBannerState | null;
   matchIntroBannerUpdatedAt?: string;
+  countdownCast?: CountdownCastState | null;
+  countdownCastUpdatedAt?: string;
   youtubeCast?: YouTubeCastState | null;
   youtubeCastUpdatedAt?: string;
   soundFx?: SoundFxTrigger | null;
@@ -705,20 +724,69 @@ export function parseYouTubeCast(raw: unknown): YouTubeCastState | null {
   };
 }
 
+export function parseCountdownCast(raw: unknown): CountdownCastState | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const obj = raw as Partial<CountdownCastState>;
+  const id = typeof obj.id === 'string' ? obj.id.trim() : '';
+  const startedAt = typeof obj.startedAt === 'string' ? obj.startedAt.trim() : '';
+  if (!id || !startedAt) return null;
+  const durationSec =
+    typeof obj.durationSec === 'number' && Number.isFinite(obj.durationSec)
+      ? Math.max(3, Math.min(30, Math.round(obj.durationSec)))
+      : 10;
+  return {
+    id,
+    title:
+      typeof obj.title === 'string' && obj.title.trim()
+        ? obj.title.trim()
+        : 'MATCH STARTING',
+    subtitle: typeof obj.subtitle === 'string' ? obj.subtitle : undefined,
+    durationSec,
+    startedAt,
+    teamAName: typeof obj.teamAName === 'string' ? obj.teamAName : undefined,
+    teamAShortCode: typeof obj.teamAShortCode === 'string' ? obj.teamAShortCode : undefined,
+    teamALogoUrl: typeof obj.teamALogoUrl === 'string' ? obj.teamALogoUrl : undefined,
+    teamAColor: typeof obj.teamAColor === 'string' ? obj.teamAColor : undefined,
+    teamBName: typeof obj.teamBName === 'string' ? obj.teamBName : undefined,
+    teamBShortCode: typeof obj.teamBShortCode === 'string' ? obj.teamBShortCode : undefined,
+    teamBLogoUrl: typeof obj.teamBLogoUrl === 'string' ? obj.teamBLogoUrl : undefined,
+    teamBColor: typeof obj.teamBColor === 'string' ? obj.teamBColor : undefined,
+  };
+}
+
+export function isCountdownCastActive(
+  countdown: CountdownCastState | null | undefined,
+  nowMs: number = Date.now()
+): boolean {
+  if (!countdown?.startedAt) return false;
+  const startedMs = new Date(countdown.startedAt).getTime();
+  if (!Number.isFinite(startedMs)) return false;
+  // Hold through durationSec + 2.5s "LET'S GO!" burst (max +8s skew tolerance)
+  const totalHoldMs = (countdown.durationSec + 2.6) * 1000;
+  return nowMs - startedMs <= totalHoldMs;
+}
+
 export function parseSoundFxTrigger(raw: unknown): SoundFxTrigger | null {
   if (!raw || typeof raw !== 'object') return null;
   const obj = raw as Partial<SoundFxTrigger>;
   const id = typeof obj.id === 'string' ? obj.id.trim() : '';
   const nonce = typeof obj.nonce === 'string' ? obj.nonce.trim() : '';
   if (!id || !nonce) return null;
+  const action = obj.action === 'stop' || obj.presetId === '__stop__' ? 'stop' : 'play';
   const presetId = typeof obj.presetId === 'string' && obj.presetId.trim() ? obj.presetId.trim() : undefined;
   const audioUrl = typeof obj.audioUrl === 'string' && obj.audioUrl.trim() ? obj.audioUrl.trim() : undefined;
-  if (!presetId && !audioUrl) return null;
+  if (action !== 'stop' && !presetId && !audioUrl) return null;
   return {
     id,
+    action,
     presetId,
     audioUrl,
-    title: typeof obj.title === 'string' && obj.title.trim() ? obj.title.trim() : 'Stadium FX',
+    title:
+      typeof obj.title === 'string' && obj.title.trim()
+        ? obj.title.trim()
+        : action === 'stop'
+          ? 'Stop Audio'
+          : 'Stadium FX',
     nonce,
     triggeredAt: typeof obj.triggeredAt === 'string' ? obj.triggeredAt : '',
   };
@@ -1038,6 +1106,9 @@ export function parseTournamentLedConfig(
     matchIntroBanner: parseMatchIntroBanner(raw?.matchIntroBanner),
     matchIntroBannerUpdatedAt:
       typeof raw?.matchIntroBannerUpdatedAt === 'string' ? raw.matchIntroBannerUpdatedAt : '',
+    countdownCast: parseCountdownCast(raw?.countdownCast),
+    countdownCastUpdatedAt:
+      typeof raw?.countdownCastUpdatedAt === 'string' ? raw.countdownCastUpdatedAt : '',
     youtubeCast: parseYouTubeCast(raw?.youtubeCast),
     youtubeCastUpdatedAt:
       typeof raw?.youtubeCastUpdatedAt === 'string' ? raw.youtubeCastUpdatedAt : '',
@@ -1257,6 +1328,11 @@ export async function persistTournamentLedConfig(
     cleaned.matchIntroBanner = config.matchIntroBanner;
     cleaned.matchIntroBannerUpdatedAt =
       config.matchIntroBannerUpdatedAt ?? new Date().toISOString();
+  }
+  if (config.countdownCast !== undefined) {
+    cleaned.countdownCast = config.countdownCast;
+    cleaned.countdownCastUpdatedAt =
+      config.countdownCastUpdatedAt ?? new Date().toISOString();
   }
   if (config.youtubeCast !== undefined) {
     cleaned.youtubeCast = config.youtubeCast;
@@ -2171,10 +2247,118 @@ export async function stopYouTubeCast(params: {
   return { nextRules, updatedAt };
 }
 
+export async function triggerCountdownCast(params: {
+  tournamentId: string;
+  matchId?: string | null;
+  rulesJson?: Record<string, unknown> | null;
+  title?: string;
+  subtitle?: string;
+  durationSec?: number;
+  teamAName?: string;
+  teamAShortCode?: string;
+  teamALogoUrl?: string;
+  teamAColor?: string;
+  teamBName?: string;
+  teamBShortCode?: string;
+  teamBLogoUrl?: string;
+  teamBColor?: string;
+}): Promise<{ countdownCast: CountdownCastState; nextRules: Record<string, unknown> | null; updatedAt: string }> {
+  const updatedAt = new Date().toISOString();
+  const countdown: CountdownCastState = {
+    id: `cd-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+    title: params.title?.trim() || 'MATCH STARTING',
+    subtitle: params.subtitle?.trim() || 'PLAYERS TO THE MIDDLE',
+    durationSec: params.durationSec ?? 10,
+    startedAt: updatedAt,
+    teamAName: params.teamAName,
+    teamAShortCode: params.teamAShortCode,
+    teamALogoUrl: params.teamALogoUrl,
+    teamAColor: params.teamAColor,
+    teamBName: params.teamBName,
+    teamBShortCode: params.teamBShortCode,
+    teamBLogoUrl: params.teamBLogoUrl,
+    teamBColor: params.teamBColor,
+  };
+  const payload: Partial<LedDisplayConfig> = {
+    countdownCast: countdown,
+    countdownCastUpdatedAt: updatedAt,
+    activeAd: null,
+    activeAdUpdatedAt: updatedAt,
+    homeBannerCast: false,
+    homeBannerCastUpdatedAt: updatedAt,
+    youtubeCast: null,
+    youtubeCastUpdatedAt: updatedAt,
+  };
+  await Promise.all([
+    broadcastLedConfig(params.tournamentId, payload),
+    params.matchId ? broadcastLedConfig(params.matchId, payload) : Promise.resolve(),
+  ]);
+  const client = getSupabaseClient();
+  if (!client) return { countdownCast: countdown, nextRules: null, updatedAt };
+  const targetMatchId =
+    params.matchId ?? (await resolveFallbackMatchIdForTournament(params.tournamentId));
+  const [nextRules] = await Promise.all([
+    persistTournamentLedConfig(params.tournamentId, params.rulesJson, payload).catch(() => null),
+    targetMatchId
+      ? client.from('match_events').insert({
+          tournament_id: params.tournamentId,
+          match_id: targetMatchId,
+          event_type: 'overlay_layout_change',
+          title: 'Match Starter Countdown',
+          subtitle: countdown.title,
+          payload: {
+            countdownCast: countdown,
+            adTakeover: false,
+            activeAd: null,
+            homeBannerCast: false,
+            youtubeCast: null,
+            updatedAt,
+          },
+        })
+      : Promise.resolve(null),
+  ]);
+  return { countdownCast: countdown, nextRules, updatedAt };
+}
+
+export async function cancelCountdownCast(params: {
+  tournamentId: string;
+  matchId?: string | null;
+  rulesJson?: Record<string, unknown> | null;
+}): Promise<{ nextRules: Record<string, unknown> | null; updatedAt: string }> {
+  const updatedAt = new Date().toISOString();
+  const payload: Partial<LedDisplayConfig> = {
+    countdownCast: null,
+    countdownCastUpdatedAt: updatedAt,
+  };
+  await Promise.all([
+    broadcastLedConfig(params.tournamentId, payload),
+    params.matchId ? broadcastLedConfig(params.matchId, payload) : Promise.resolve(),
+  ]);
+  const client = getSupabaseClient();
+  if (!client) return { nextRules: null, updatedAt };
+  const targetMatchId =
+    params.matchId ?? (await resolveFallbackMatchIdForTournament(params.tournamentId));
+  const [nextRules] = await Promise.all([
+    persistTournamentLedConfig(params.tournamentId, params.rulesJson, payload).catch(() => null),
+    targetMatchId
+      ? client.from('match_events').insert({
+          tournament_id: params.tournamentId,
+          match_id: targetMatchId,
+          event_type: 'overlay_layout_change',
+          title: 'Match Countdown Stopped',
+          subtitle: '',
+          payload: { countdownCast: null, updatedAt },
+        })
+      : Promise.resolve(null),
+  ]);
+  return { nextRules, updatedAt };
+}
+
 export async function triggerSoundFx(params: {
   tournamentId: string;
   matchId?: string | null;
   id: string;
+  action?: 'play' | 'stop';
   presetId?: string;
   audioUrl?: string;
   title: string;
@@ -2182,6 +2366,7 @@ export async function triggerSoundFx(params: {
   const updatedAt = new Date().toISOString();
   const fx: SoundFxTrigger = {
     id: params.id,
+    action: params.action ?? 'play',
     presetId: params.presetId,
     audioUrl: params.audioUrl,
     title: params.title,
@@ -2205,13 +2390,27 @@ export async function triggerSoundFx(params: {
         tournament_id: params.tournamentId,
         match_id: targetMatchId,
         event_type: 'overlay_layout_change',
-        title: `Stadium Sound: ${fx.title}`,
-        subtitle: fx.presetId || 'Custom Track',
+        title: fx.action === 'stop' ? 'Stadium Sound Stopped' : `Stadium Sound: ${fx.title}`,
+        subtitle: fx.action === 'stop' ? 'Stopped' : fx.presetId || 'Custom Track',
         payload: { soundFx: fx, updatedAt },
       });
     }
   }
   return { soundFx: fx, updatedAt };
+}
+
+export async function stopSoundFx(params: {
+  tournamentId: string;
+  matchId?: string | null;
+}): Promise<{ soundFx: SoundFxTrigger; updatedAt: string }> {
+  return triggerSoundFx({
+    tournamentId: params.tournamentId,
+    matchId: params.matchId,
+    id: '__stop__',
+    action: 'stop',
+    presetId: '__stop__',
+    title: 'Stop Audio',
+  });
 }
 
 export async function persistCustomSounds(params: {
@@ -2442,6 +2641,11 @@ export async function resolveTournamentCastMatchId(
     updatedAtMs: number;
     updatedAtIso: string;
   } | null = null;
+  let latestCountdownEvent: {
+    countdownCast: CountdownCastState | null;
+    updatedAtMs: number;
+    updatedAtIso: string;
+  } | null = null;
   let latestYouTubeEvent: {
     youtubeCast: YouTubeCastState | null;
     updatedAtMs: number;
@@ -2567,6 +2771,18 @@ export async function resolveTournamentCastMatchId(
         };
       }
     }
+    if (!latestCountdownEvent && row.payload && 'countdownCast' in row.payload) {
+      const iso =
+        typeof row.payload.updatedAt === 'string' ? row.payload.updatedAt : row.created_at;
+      const ms = new Date(iso).getTime();
+      if (!Number.isNaN(ms)) {
+        latestCountdownEvent = {
+          countdownCast: parseCountdownCast(row.payload.countdownCast),
+          updatedAtMs: ms,
+          updatedAtIso: iso,
+        };
+      }
+    }
     if (!latestYouTubeEvent && row.payload && 'youtubeCast' in row.payload) {
       const iso =
         typeof row.payload.updatedAt === 'string' ? row.payload.updatedAt : row.created_at;
@@ -2601,6 +2817,7 @@ export async function resolveTournamentCastMatchId(
       latestFinalistsEvent &&
       latestChampionEvent &&
       latestMatchIntroEvent &&
+      latestCountdownEvent &&
       latestYouTubeEvent &&
       latestSoundFxEvent
     ) {
@@ -2766,6 +2983,20 @@ export async function resolveTournamentCastMatchId(
   ) {
     savedConfig.matchIntroBanner = latestMatchIntroEvent.banner;
     savedConfig.matchIntroBannerUpdatedAt = latestMatchIntroEvent.updatedAtIso;
+  }
+
+  const rulesCountdownMs = baseSavedConfig.countdownCastUpdatedAt
+    ? new Date(baseSavedConfig.countdownCastUpdatedAt).getTime()
+    : 0;
+  if (
+    latestCountdownEvent &&
+    latestCountdownEvent.updatedAtMs >= (Number.isNaN(rulesCountdownMs) ? 0 : rulesCountdownMs)
+  ) {
+    savedConfig.countdownCast = latestCountdownEvent.countdownCast;
+    savedConfig.countdownCastUpdatedAt = latestCountdownEvent.updatedAtIso;
+  }
+  if (!isCountdownCastActive(savedConfig.countdownCast)) {
+    savedConfig.countdownCast = null;
   }
 
   const rulesYtMs = baseSavedConfig.youtubeCastUpdatedAt

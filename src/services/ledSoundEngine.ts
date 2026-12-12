@@ -48,6 +48,8 @@ let sfxEnabledState = true;
 let sfxVolumeState = 85;
 let adAudioSilencedState = false;
 let wheelAmbienceDuckedState = false;
+let soundboardAmbienceDuckedState = false;
+let activeSoundboardAudioEl: HTMLAudioElement | null = null;
 let customNoBallSoundUrl = '';
 let surgeUntilMs = 0;
 let surgeRestoreTimer: number | null = null;
@@ -135,12 +137,28 @@ function computeBaselineCrowdGain(volume: number): number {
 
 function computeEffectiveCrowdGain(volume: number): number {
   const base = computeBaselineCrowdGain(volume);
-  return wheelAmbienceDuckedState ? Math.max(0.005, base * 0.14) : base;
+  const isDucked = wheelAmbienceDuckedState || soundboardAmbienceDuckedState;
+  return isDucked ? Math.max(0.005, base * 0.14) : base;
 }
 
 function computeEffectiveFallbackVolume(volume: number): number {
   const base = Math.max(0.05, Math.min(1, volume / 100));
-  return wheelAmbienceDuckedState ? Math.max(0.01, base * 0.14) : base;
+  const isDucked = wheelAmbienceDuckedState || soundboardAmbienceDuckedState;
+  return isDucked ? Math.max(0.01, base * 0.14) : base;
+}
+
+function applyCrowdAmbienceDuckState(fast: boolean): void {
+  if (fallbackBgAudio) {
+    fallbackBgAudio.volume = computeEffectiveFallbackVolume(crowdVolumeState);
+  }
+  const ctx = getAudioContext();
+  if (!ctx || !ambienceNodes || ambienceNodes.masterGain.context !== ctx) return;
+  ambienceNodes.masterGain.gain.cancelScheduledValues(ctx.currentTime);
+  ambienceNodes.masterGain.gain.setTargetAtTime(
+    computeEffectiveCrowdGain(crowdVolumeState),
+    ctx.currentTime,
+    fast ? 0.1 : 0.35
+  );
 }
 
 function buildSeamlessCrowdLoop(ctx: AudioContext, buf: AudioBuffer): AudioBuffer {
@@ -450,6 +468,12 @@ export function setSfxSettings(params: { enabled: boolean; volume: number }): vo
   sfxEnabledState = params.enabled;
   sfxVolumeState = Math.max(0, Math.min(100, Math.round(params.volume)));
 
+  if (!sfxEnabledState || sfxVolumeState <= 0) {
+    stopSoundboardAudio();
+  } else if (activeSoundboardAudioEl) {
+    activeSoundboardAudioEl.volume = Math.max(0.05, Math.min(1, sfxVolumeState / 100));
+  }
+
   const ctx = getAudioContext();
   if (!ctx) return;
 
@@ -473,22 +497,16 @@ export function setSfxSettings(params: { enabled: boolean; volume: number }): vo
 
 export function setWheelAmbienceDuck(ducked: boolean): void {
   wheelAmbienceDuckedState = ducked;
-  if (fallbackBgAudio) {
-    fallbackBgAudio.volume = computeEffectiveFallbackVolume(crowdVolumeState);
-  }
-  const ctx = getAudioContext();
-  if (!ctx || !ambienceNodes || ambienceNodes.masterGain.context !== ctx) return;
-  ambienceNodes.masterGain.gain.cancelScheduledValues(ctx.currentTime);
-  ambienceNodes.masterGain.gain.setTargetAtTime(
-    computeEffectiveCrowdGain(crowdVolumeState),
-    ctx.currentTime,
-    ducked ? 0.1 : 0.35
-  );
+  applyCrowdAmbienceDuckState(ducked);
 }
 
 export function setAdAudioSilenced(silenced: boolean): void {
   if (adAudioSilencedState === silenced) return;
   adAudioSilencedState = silenced;
+  if (silenced) {
+    stopSoundboardAudio();
+    stopCountdownAudio();
+  }
   const ctx = getAudioContext();
   if (!ctx) return;
   if (silenced) {
@@ -1202,12 +1220,167 @@ export function playIplStadiumFanfare(options?: {
   }
 }
 
+export function stopSoundboardAudio(): void {
+  if (activeSoundboardAudioEl) {
+    const el = activeSoundboardAudioEl;
+    activeSoundboardAudioEl = null;
+    try {
+      el.onended = null;
+      el.onpause = null;
+      el.onerror = null;
+      el.pause();
+      el.currentTime = 0;
+      el.removeAttribute('src');
+      el.load();
+    } catch {
+      // ignore media teardown errors
+    }
+  }
+  if (soundboardAmbienceDuckedState) {
+    soundboardAmbienceDuckedState = false;
+    applyCrowdAmbienceDuckState(false);
+  }
+}
+
+export function stopCountdownAudio(): void {
+  if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
+    try {
+      window.speechSynthesis.cancel();
+    } catch {
+      // ignore speech synthesis cancellation errors
+    }
+  }
+}
+
+const COUNTDOWN_SPOKEN_WORDS: Record<number, string> = {
+  10: 'Ten',
+  9: 'Nine',
+  8: 'Eight',
+  7: 'Seven',
+  6: 'Six',
+  5: 'Five',
+  4: 'Four',
+  3: 'Three',
+  2: 'Two',
+  1: 'One',
+};
+
+function speakCountdownText(phrase: string, volume01: number): void {
+  if (typeof window === 'undefined' || !('speechSynthesis' in window)) return;
+  try {
+    const synth = window.speechSynthesis;
+    synth.cancel();
+    const utter = new SpeechSynthesisUtterance(phrase);
+    utter.lang = 'en-US';
+    utter.rate = phrase.length > 5 ? 1.02 : 1.08;
+    utter.pitch = phrase.length > 5 ? 1.12 : 1.02;
+    utter.volume = Math.max(0.2, Math.min(1, volume01));
+    const voices = synth.getVoices();
+    const preferredVoice =
+      voices.find((v) => /en[-_]IN/i.test(v.lang)) ??
+      voices.find((v) => /en[-_]US|en[-_]GB/i.test(v.lang)) ??
+      voices.find((v) => /^en/i.test(v.lang));
+    if (preferredVoice) {
+      utter.voice = preferredVoice;
+    }
+    synth.speak(utter);
+  } catch {
+    // ignore speech synthesis blocked/unavailable errors
+  }
+}
+
+export function playCountdownStepSound(
+  step: number | 'go',
+  options?: { respectBroadcastMute?: boolean; volume?: number }
+): void {
+  const respectMute = options?.respectBroadcastMute ?? true;
+  if (respectMute && (!sfxEnabledState || adAudioSilencedState)) {
+    return;
+  }
+  const rawVol = options?.volume ?? sfxVolumeState;
+  if (respectMute && rawVol <= 0) {
+    return;
+  }
+  const vol = Math.max(20, Math.min(100, rawVol));
+  const vol01 = vol / 100;
+  const ctx = getAudioContext();
+
+  if (step === 'go') {
+    speakCountdownText("Let's go!", vol01);
+    playIplStadiumFanfare({ respectBroadcastMute: respectMute, volume: vol });
+    playCrackerCelebrationSound({
+      respectBroadcastMute: respectMute,
+      volume: vol,
+      withCrowdRoar: true,
+    });
+    return;
+  }
+
+  const word = COUNTDOWN_SPOKEN_WORDS[step] ?? String(step);
+  speakCountdownText(word, vol01);
+
+  if (!ctx) return;
+  const fireTick = () => {
+    const out = getMasterOutput(ctx);
+    const now = ctx.currentTime;
+    const baseCrowd = computeBaselineCrowdGain(crowdVolumeState);
+    if (crowdEnabledState && crowdVolumeState > 0) {
+      scheduleCrowdGainModulation(ctx, Math.max(0.02, baseCrowd * 0.25), 1350);
+    }
+
+    const level = 0.52 + vol01 * 0.58;
+    const isFinalThree = step <= 3;
+    const toneFreq =
+      step === 1 ? 880 : step === 2 ? 783.99 : step === 3 ? 659.25 : 493.88;
+
+    // Punchy broadcast stadium pulse
+    const osc = ctx.createOscillator();
+    const g = ctx.createGain();
+    osc.type = isFinalThree ? 'triangle' : 'sine';
+    osc.frequency.setValueAtTime(toneFreq, now);
+    osc.frequency.exponentialRampToValueAtTime(toneFreq * 0.85, now + 0.16);
+    g.gain.setValueAtTime(0.0001, now);
+    g.gain.linearRampToValueAtTime(level * (isFinalThree ? 0.58 : 0.44), now + 0.01);
+    g.gain.exponentialRampToValueAtTime(0.0001, now + 0.22);
+    osc.connect(g);
+    g.connect(out);
+    osc.start(now);
+    osc.stop(now + 0.24);
+
+    // Deep arena kick hit underneath
+    const kick = ctx.createOscillator();
+    const kg = ctx.createGain();
+    kick.type = 'sine';
+    kick.frequency.setValueAtTime(isFinalThree ? 150 : 120, now);
+    kick.frequency.exponentialRampToValueAtTime(42, now + 0.14);
+    kg.gain.setValueAtTime(0.0001, now);
+    kg.gain.linearRampToValueAtTime(level * 0.5, now + 0.006);
+    kg.gain.exponentialRampToValueAtTime(0.0001, now + 0.16);
+    kick.connect(kg);
+    kg.connect(out);
+    kick.start(now);
+    kick.stop(now + 0.18);
+  };
+
+  if (ctx.state === 'suspended') {
+    void ctx.resume().then(fireTick).catch(() => {});
+  } else {
+    fireTick();
+  }
+}
+
 export function playSoundboardFx(params: {
+  action?: 'play' | 'stop';
   presetId?: string;
   audioUrl?: string;
   volume?: number;
   respectBroadcastMute?: boolean;
 }): void {
+  if (params.action === 'stop' || params.presetId === '__stop__') {
+    stopSoundboardAudio();
+    return;
+  }
+
   const respectMute = params.respectBroadcastMute ?? true;
   if (respectMute && (!sfxEnabledState || adAudioSilencedState)) {
     return;
@@ -1221,26 +1394,72 @@ export function playSoundboardFx(params: {
 
   if (params.audioUrl && params.audioUrl.trim()) {
     const cleanUrl = params.audioUrl.trim();
-    const ctx = getAudioContext();
-    if (!ctx) {
-      playHtmlAudioFallback([cleanUrl], vol / 100);
+    stopSoundboardAudio();
+
+    if (typeof Audio !== 'undefined') {
+      const el = new Audio(cleanUrl);
+      el.preload = 'auto';
+      el.volume = Math.max(0.05, Math.min(1, vol / 100));
+      activeSoundboardAudioEl = el;
+      soundboardAmbienceDuckedState = true;
+      applyCrowdAmbienceDuckState(true);
+
+      const cleanupIfCurrent = () => {
+        if (activeSoundboardAudioEl !== el) return;
+        activeSoundboardAudioEl = null;
+        soundboardAmbienceDuckedState = false;
+        applyCrowdAmbienceDuckState(false);
+      };
+
+      el.onended = cleanupIfCurrent;
+      el.onpause = () => {
+        if (el.ended || el.currentTime === 0) cleanupIfCurrent();
+      };
+      el.onerror = () => {
+        cleanupIfCurrent();
+      };
+
+      void el.play().catch(() => {
+        // Fallback to WebAudio buffer only if HTMLAudioElement playback failed unexpectedly
+        if (activeSoundboardAudioEl === el) {
+          cleanupIfCurrent();
+        }
+        const ctx = getAudioContext();
+        if (!ctx) return;
+        const playBufFallback = async () => {
+          const buf = await fetchAndDecodeAudio(ctx, cleanUrl);
+          if (buf) {
+            const baseCrowd = computeBaselineCrowdGain(crowdVolumeState);
+            scheduleCrowdGainModulation(ctx, Math.max(0.02, baseCrowd * 0.2), 4000);
+            const gainLevel = Math.min(1.5, Math.max(0.65, 0.6 + (vol / 100) * 0.7));
+            playDecodedBuffer(ctx, buf, gainLevel);
+          }
+        };
+        if (ctx.state === 'suspended') {
+          void ctx.resume().then(() => void playBufFallback()).catch(() => {});
+        } else {
+          void playBufFallback();
+        }
+      });
       return;
     }
-    const fireCustom = async () => {
-      const baseCrowd = computeBaselineCrowdGain(crowdVolumeState);
-      scheduleCrowdGainModulation(ctx, Math.max(0.02, baseCrowd * 0.25), 4000);
-      const buf = await fetchAndDecodeAudio(ctx, cleanUrl);
-      if (buf) {
-        const gainLevel = Math.min(1.5, Math.max(0.65, 0.6 + (vol / 100) * 0.7));
-        playDecodedBuffer(ctx, buf, gainLevel);
+
+    const ctx = getAudioContext();
+    if (ctx) {
+      const fireCustom = async () => {
+        const baseCrowd = computeBaselineCrowdGain(crowdVolumeState);
+        scheduleCrowdGainModulation(ctx, Math.max(0.02, baseCrowd * 0.25), 4000);
+        const buf = await fetchAndDecodeAudio(ctx, cleanUrl);
+        if (buf) {
+          const gainLevel = Math.min(1.5, Math.max(0.65, 0.6 + (vol / 100) * 0.7));
+          playDecodedBuffer(ctx, buf, gainLevel);
+        }
+      };
+      if (ctx.state === 'suspended') {
+        void ctx.resume().then(() => void fireCustom()).catch(() => {});
       } else {
-        playHtmlAudioFallback([cleanUrl], vol / 100);
+        void fireCustom();
       }
-    };
-    if (ctx.state === 'suspended') {
-      void ctx.resume().then(() => void fireCustom()).catch(() => {});
-    } else {
-      void fireCustom();
     }
     return;
   }

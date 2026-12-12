@@ -260,10 +260,21 @@ export async function loadLiveMatchBundle(matchId: string): Promise<LiveMatchBun
   }
 
   // Attach original ball #1 strikers onto first active delivery for deterministic replay on reload
+  // and mark unresolved final wicket delivery so Step 2 (Select Next Batsman) resumes cleanly
   const activeRaw = rawDeliveries.filter((d) => !d.is_undone);
   const firstActiveRaw = activeRaw[0];
+  const lastActiveRaw = activeRaw[activeRaw.length - 1];
   const deliveries: DeliveryInput[] = rawDeliveries.map((d) => {
     const mapped = dbDeliveryToInput(d);
+    if (
+      !activeInnings.is_completed &&
+      lastActiveRaw &&
+      d.id === lastActiveRaw.id &&
+      d.is_wicket &&
+      !d.new_batsman_id
+    ) {
+      mapped.pendingNewBatsman = true;
+    }
     if (firstActiveRaw && d.id === firstActiveRaw.id) {
       return Object.assign(mapped, {
         _openingStrikerId: firstActiveRaw.striker_id,
@@ -476,6 +487,16 @@ export async function recordDeliveryInDb(params: {
   const updatedDeliveries = [...priorDeliveries, newDelivery];
   const state = replayInnings(rules, updatedDeliveries);
   const computed = state.deliveries[state.deliveries.length - 1];
+  const firstComputed = state.deliveries[0];
+  if (firstComputed) {
+    const firstActiveIdx = updatedDeliveries.findIndex((d) => !d.isUndone);
+    if (firstActiveIdx >= 0) {
+      updatedDeliveries[firstActiveIdx] = Object.assign({ ...updatedDeliveries[firstActiveIdx] }, {
+        _openingStrikerId: firstComputed.strikerId,
+        _openingNonStrikerId: firstComputed.nonStrikerId,
+      });
+    }
+  }
 
   const {
     data: { session },
@@ -630,6 +651,56 @@ export async function recordDeliveryInDb(params: {
       ? client.from('match_events').insert(eventsToInsert)
       : Promise.resolve({ error: null }),
   ]);
+
+  return { state, updatedDeliveries };
+}
+
+export async function assignNewBatsmanInDb(params: {
+  match: Match;
+  innings: MatchInnings;
+  rules: InningsRules;
+  deliveries: DeliveryInput[];
+  newBatsmanId: string;
+  playersById: Record<string, Player>;
+}): Promise<{ state: ComputedInningsState; updatedDeliveries: DeliveryInput[] }> {
+  const client = requireClient();
+  const { match, innings, rules, deliveries, newBatsmanId, playersById } = params;
+
+  const target = [...deliveries]
+    .filter((d) => !d.isUndone && d.isWicket && !d.newBatsmanId)
+    .sort((a, b) => b.sequenceNo - a.sequenceNo)[0];
+
+  if (!target) {
+    throw new Error('No pending dismissal waiting for incoming batsman.');
+  }
+
+  const updatedDeliveries = deliveries.map((d) =>
+    d.clientDeliveryId === target.clientDeliveryId
+      ? { ...d, newBatsmanId, pendingNewBatsman: false }
+      : d
+  );
+
+  const state = replayInnings(rules, updatedDeliveries);
+  const firstComputed = state.deliveries[0];
+  if (firstComputed) {
+    const firstActiveIdx = updatedDeliveries.findIndex((d) => !d.isUndone);
+    if (firstActiveIdx >= 0) {
+      updatedDeliveries[firstActiveIdx] = Object.assign({ ...updatedDeliveries[firstActiveIdx] }, {
+        _openingStrikerId: firstComputed.strikerId,
+        _openingNonStrikerId: firstComputed.nonStrikerId,
+      });
+    }
+  }
+
+  const { error: updateErr } = await client
+    .from('match_deliveries')
+    .update({ new_batsman_id: newBatsmanId })
+    .eq('innings_id', innings.id)
+    .eq('client_delivery_id', target.clientDeliveryId);
+
+  if (updateErr) throw updateErr;
+
+  await syncComputedInningsToDb({ match, innings, state, playersById });
 
   return { state, updatedDeliveries };
 }

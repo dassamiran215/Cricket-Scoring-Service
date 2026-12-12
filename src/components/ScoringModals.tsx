@@ -206,6 +206,7 @@ interface WicketModalProps {
     dismissedPlayerId: string;
     fielderId: string | null;
     newBatsmanId: string | null;
+    pendingNewBatsman: boolean;
     runsOffBat: number;
     extraType: ExtraType;
     extraRuns: number;
@@ -256,12 +257,13 @@ export function WicketModal({
 
   const isRetirement = wicketType === 'retired_hurt' || wicketType === 'retired_out';
   const isProtectedByFreeHit = isFreeHit && FREE_HIT_SAFE_TYPES.has(wicketType);
+  const isLegalWicketBall = !isRetirement && extraType !== 'wide' && extraType !== 'no_ball';
+  const maxLegalBalls = Math.max(1, state.legalBalls + state.ballsRemaining);
+  const willOversComplete = isLegalWicketBall && state.legalBalls + 1 >= maxLegalBalls;
   const willInningsEnd =
     wicketType !== 'retired_hurt' &&
     !isProtectedByFreeHit &&
-    (state.wickets + 1 >= maxWickets || availableIncoming.length === 0);
-
-  const [newBatsmanId, setNewBatsmanId] = useState<string>(availableIncoming[0]?.id ?? '');
+    (state.wickets + 1 >= maxWickets || availableIncoming.length === 0 || willOversComplete);
 
   useEffect(() => {
     if (!dismissedId || (dismissedId !== strikerId && dismissedId !== nonStrikerId)) {
@@ -269,26 +271,13 @@ export function WicketModal({
     }
   }, [dismissedId, strikerId, nonStrikerId]);
 
-  useEffect(() => {
-    if (availableIncoming.length === 0) {
-      if (newBatsmanId) setNewBatsmanId('');
-      return;
-    }
-    if (!availableIncoming.some((p) => p.id === newBatsmanId)) {
-      setNewBatsmanId(availableIncoming[0].id);
-    }
-  }, [availableIncoming, newBatsmanId]);
-
   const needsFielder =
     wicketType === 'caught' || wicketType === 'run_out' || wicketType === 'stumped';
 
   const canChooseDismissed = wicketType === 'run_out' || isRetirement;
   const cannotSubmitRetiredHurt =
     wicketType === 'retired_hurt' && availableIncoming.length === 0;
-  const submitDisabled =
-    isProtectedByFreeHit ||
-    cannotSubmitRetiredHurt ||
-    (!willInningsEnd && !newBatsmanId);
+  const submitDisabled = isProtectedByFreeHit || cannotSubmitRetiredHurt;
 
   return (
     <div className="fixed inset-0 z-50 flex items-end justify-center bg-black/80 p-0 sm:items-center sm:p-4">
@@ -479,36 +468,19 @@ export function WicketModal({
             </div>
           )}
 
-          {!willInningsEnd && (
-            <div>
-              <label className="mb-1 block text-xs font-medium text-slate-300">
-                Next Incoming Batter
-              </label>
-              <select
-                required
-                value={newBatsmanId}
-                onChange={(e) => setNewBatsmanId(e.target.value)}
-                className="min-h-[44px] w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-white"
-              >
-                {availableIncoming.length === 0 ? (
-                  <option value="">No remaining batters</option>
-                ) : (
-                  availableIncoming.map((p) => (
-                    <option key={p.id} value={p.id}>
-                      {p.full_name}
-                      {state.batters[p.id]?.isRetiredHurt ? ' (Returning)' : ''}
-                    </option>
-                  ))
-                )}
-              </select>
-            </div>
+          {!willInningsEnd && !isProtectedByFreeHit && !cannotSubmitRetiredHurt && (
+            <p className="rounded-lg border border-sky-400/35 bg-sky-500/10 px-3 py-2 text-xs font-semibold text-sky-200">
+              Step 1: Confirm OUT first to flash <strong className="text-white">OUT</strong> on the Big Screen, then pick the next incoming batsman.
+            </p>
           )}
 
           {willInningsEnd && (
             <p className="rounded-lg border border-amber-400/35 bg-amber-500/10 px-3 py-2 text-xs font-semibold text-amber-200">
-              {availableIncoming.length === 0
-                ? 'Last wicket / no remaining batters — confirming this dismissal will complete the innings.'
-                : 'Final wicket — confirming this dismissal will complete the innings.'}
+              {willOversComplete
+                ? 'Final ball of the innings — confirming this dismissal will complete the innings.'
+                : availableIncoming.length === 0
+                  ? 'Last wicket / no remaining batters — confirming this dismissal will complete the innings.'
+                  : 'Final wicket — confirming this dismissal will complete the innings.'}
             </p>
           )}
 
@@ -526,7 +498,8 @@ export function WicketModal({
                 wicketType,
                 dismissedPlayerId: dismissedId || strikerId,
                 fielderId: fielderId || null,
-                newBatsmanId: willInningsEnd ? null : newBatsmanId || null,
+                newBatsmanId: null,
+                pendingNewBatsman: !willInningsEnd,
                 runsOffBat:
                   wicketType === 'run_out' && (extraType === 'none' || extraType === 'no_ball')
                     ? runsCompleted
@@ -541,9 +514,133 @@ export function WicketModal({
             }
             className="min-h-[48px] w-full rounded-xl bg-red-500 text-sm font-bold text-white transition hover:bg-red-400 disabled:opacity-50"
           >
-            Confirm Dismissal
+            {willInningsEnd ? 'Confirm Dismissal' : 'Confirm OUT · Show on Big Screen'}
           </button>
         </div>
+      </div>
+    </div>
+  );
+}
+
+interface NextBatsmanModalProps {
+  state: ComputedInningsState;
+  battingXIPlayers: Player[];
+  dismissedPlayerName?: string;
+  wicketTypeLabel?: string;
+  busy?: boolean;
+  onSelect: (playerId: string) => void;
+  onUndoWicket?: () => void;
+}
+
+export function NextBatsmanModal({
+  state,
+  battingXIPlayers,
+  dismissedPlayerName,
+  wicketTypeLabel,
+  busy = false,
+  onSelect,
+  onUndoWicket,
+}: NextBatsmanModalProps) {
+  const strikerId = state.strikerId ?? '';
+  const nonStrikerId = state.nonStrikerId ?? '';
+
+  const availableIncoming = battingXIPlayers.filter((p) => {
+    if (p.id === strikerId || p.id === nonStrikerId) return false;
+    const stat = state.batters[p.id];
+    if (!stat) return true;
+    return !stat.isOut;
+  });
+
+  const [selectedId, setSelectedId] = useState<string>(availableIncoming[0]?.id ?? '');
+
+  useEffect(() => {
+    if (availableIncoming.length === 0) {
+      if (selectedId) setSelectedId('');
+      return;
+    }
+    if (!availableIncoming.some((p) => p.id === selectedId)) {
+      setSelectedId(availableIncoming[0].id);
+    }
+  }, [availableIncoming, selectedId]);
+
+  return (
+    <div className="fixed inset-0 z-50 flex items-end justify-center bg-black/80 p-0 sm:items-center sm:p-4">
+      <div className="max-h-[90vh] w-full max-w-lg overflow-y-auto rounded-t-2xl border border-amber-400/50 bg-[#0d1422] p-5 sm:rounded-2xl">
+        <div className="border-b border-slate-800 pb-3">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <span className="rounded-md border border-red-400/50 bg-red-500/20 px-2.5 py-0.5 text-[11px] font-black uppercase tracking-wider text-red-200">
+              OUT Shown on Big Screen
+            </span>
+            {onUndoWicket && (
+              <button
+                type="button"
+                disabled={busy}
+                onClick={onUndoWicket}
+                className="rounded-lg border border-slate-700 bg-slate-900 px-2.5 py-1 text-xs font-semibold text-slate-300 hover:text-white disabled:opacity-50"
+              >
+                Undo Wicket
+              </button>
+            )}
+          </div>
+          <h3 className="mt-2 font-display text-lg font-bold text-white">Select Next Batsman</h3>
+          <p className="mt-0.5 text-xs text-slate-300">
+            {dismissedPlayerName
+              ? `${dismissedPlayerName} (${wicketTypeLabel || 'Out'}) — choose the incoming batter to resume play.`
+              : 'Choose the next incoming batter to take the vacated crease end.'}
+          </p>
+        </div>
+
+        <div className="mt-4 max-h-[45vh] space-y-2 overflow-y-auto pr-1">
+          {availableIncoming.length === 0 ? (
+            <p className="rounded-lg border border-slate-800 bg-slate-950 p-4 text-center text-xs text-slate-400">
+              No remaining batters available. Use Undo Wicket or End Innings.
+            </p>
+          ) : (
+            availableIncoming.map((p) => {
+              const stat = state.batters[p.id];
+              const isSelected = selectedId === p.id;
+              return (
+                <button
+                  key={p.id}
+                  type="button"
+                  onClick={() => setSelectedId(p.id)}
+                  className={`flex min-h-[48px] w-full items-center justify-between gap-3 rounded-xl border px-3.5 py-2.5 text-left transition ${
+                    isSelected
+                      ? 'border-amber-400 bg-amber-400/15 text-white shadow-[0_0_16px_rgba(251,191,36,0.2)]'
+                      : 'border-slate-800 bg-slate-950 text-slate-200 hover:border-slate-700'
+                  }`}
+                >
+                  <div className="min-w-0">
+                    <p className="truncate text-sm font-bold">{p.full_name}</p>
+                    <p className="text-[11px] text-slate-400">
+                      {stat?.isRetiredHurt
+                        ? `Returning (Retired Hurt on ${stat.runs}*)`
+                        : p.batting_style
+                          ? p.batting_style.replace(/_/g, ' ')
+                          : p.role.replace(/_/g, ' ')}
+                    </p>
+                  </div>
+                  <span
+                    className={`h-4 w-4 shrink-0 rounded-full border-2 ${
+                      isSelected ? 'border-amber-400 bg-amber-400' : 'border-slate-600'
+                    }`}
+                  />
+                </button>
+              );
+            })
+          )}
+        </div>
+
+        <button
+          type="button"
+          disabled={busy || !selectedId}
+          onClick={() => {
+            if (selectedId) onSelect(selectedId);
+          }}
+          className="mt-4 min-h-[48px] w-full rounded-xl bg-amber-400 text-sm font-black text-slate-950 transition hover:bg-amber-300 disabled:opacity-50"
+        >
+          {busy ? 'Sending Batsman...' : 'Send Batsman to Crease'}
+        </button>
       </div>
     </div>
   );

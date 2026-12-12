@@ -20,6 +20,7 @@ import {
   SlidersHorizontal,
   Sparkles,
   Square,
+  Timer,
   Trash2,
   Trophy,
   Unlock,
@@ -54,12 +55,15 @@ import {
 import {
   broadcastLedConfig,
   buildTournamentCastUrl,
+  cancelCountdownCast,
   cancelHomeBannerCast,
   cancelStatusCast,
   DEFAULT_KUTKI_BANNER_PATH,
   dismissChampionCelebration,
   dismissFinalistsReveal,
+  isCountdownCastActive,
   parseChampionCelebration,
+  parseCountdownCast,
   parseFinalistsReveal,
   parseTournamentLedConfig,
   parseYouTubeCast,
@@ -71,11 +75,13 @@ import {
   pinMatchToTournamentCast,
   resolveEffectiveTournamentBannerUrl,
   subscribeLedConfig,
+  triggerCountdownCast,
   triggerHomeBannerCast,
   triggerStatusCast,
   UNIVERSAL_CAST_WINDOW_NAME,
   type ActiveAdTakeover,
   type ChampionCelebrationState,
+  type CountdownCastState,
   type CustomSoundItem,
   type FinalistsRevealState,
   type LedDisplayScale,
@@ -204,6 +210,8 @@ export function AdminDashboardView({
   const [creatingFinalMatch, setCreatingFinalMatch] = useState(false);
   const [ledStatusCast, setLedStatusCast] = useState(false);
   const [ledHomeBannerCast, setLedHomeBannerCast] = useState(false);
+  const [ledCountdownCast, setLedCountdownCast] = useState<CountdownCastState | null>(null);
+  const [countdownBusy, setCountdownBusy] = useState(false);
   const [castingHomeBusy, setCastingHomeBusy] = useState(false);
   const [finalistsReveal, setFinalistsReveal] = useState<FinalistsRevealState | null>(null);
   const [championCelebration, setChampionCelebration] =
@@ -339,6 +347,9 @@ export function AdminDashboardView({
       }
       setLedStatusCast(savedLed.statusCast);
       setLedHomeBannerCast(savedLed.homeBannerCast);
+      setLedCountdownCast(
+        isCountdownCastActive(savedLed.countdownCast) ? savedLed.countdownCast : null
+      );
       setFinalistsReveal(savedLed.finalistsReveal);
       setChampionCelebration(savedLed.championCelebration);
       setYoutubeCast(savedLed.youtubeCast);
@@ -351,9 +362,19 @@ export function AdminDashboardView({
   }, [activeTournament]);
 
   useEffect(() => {
+    if (!ledCountdownCast) return;
+    const endAt =
+      new Date(ledCountdownCast.startedAt).getTime() + ledCountdownCast.durationSec * 1000 + 2400;
+    const msLeft = Math.max(250, endAt - Date.now());
+    const t = window.setTimeout(() => setLedCountdownCast(null), msLeft);
+    return () => window.clearTimeout(t);
+  }, [ledCountdownCast]);
+
+  useEffect(() => {
     if (!activeTournament) {
       setLedStatusCast(false);
       setLedHomeBannerCast(false);
+      setLedCountdownCast(null);
       setFinalistsReveal(null);
       setChampionCelebration(null);
       setYoutubeCast(null);
@@ -378,6 +399,10 @@ export function AdminDashboardView({
       }
       if (typeof cfg.homeBannerCast === 'boolean') {
         setLedHomeBannerCast(cfg.homeBannerCast);
+      }
+      if ('countdownCast' in cfg) {
+        const parsedCd = parseCountdownCast(cfg.countdownCast);
+        setLedCountdownCast(isCountdownCastActive(parsedCd) ? parsedCd : null);
       }
       if ('finalistsReveal' in cfg) {
         setFinalistsReveal(parseFinalistsReveal(cfg.finalistsReveal));
@@ -482,6 +507,50 @@ export function AdminDashboardView({
       );
     } finally {
       setCastingHomeBusy(false);
+    }
+  };
+
+  const handleToggleCountdownCast = async () => {
+    if (!activeTournament || countdownBusy) return;
+    const targetMatchId =
+      matches.find((m) => m.status === 'live' || m.status === 'innings_break')?.id ||
+      matches[0]?.id ||
+      null;
+    setCountdownBusy(true);
+    setError(null);
+    try {
+      if (ledCountdownCast && isCountdownCastActive(ledCountdownCast)) {
+        const { nextRules } = await cancelCountdownCast({
+          tournamentId: activeTournament.id,
+          matchId: targetMatchId,
+          rulesJson: activeTournament.rules_json,
+        });
+        setLedCountdownCast(null);
+        if (nextRules) {
+          setTournaments((prev) =>
+            prev.map((t) => (t.id === activeTournament.id ? { ...t, rules_json: nextRules } : t))
+          );
+        }
+      } else {
+        const { countdownCast: nextCountdown, nextRules } = await triggerCountdownCast({
+          tournamentId: activeTournament.id,
+          matchId: targetMatchId,
+          rulesJson: activeTournament.rules_json,
+          durationSec: 10,
+        });
+        setLedCountdownCast(nextCountdown);
+        if (nextRules) {
+          setTournaments((prev) =>
+            prev.map((t) => (t.id === activeTournament.id ? { ...t, rules_json: nextRules } : t))
+          );
+        }
+      }
+    } catch (err) {
+      setError(
+        err instanceof Error ? err.message : 'Unable to trigger 10-to-1 Match Countdown.'
+      );
+    } finally {
+      setCountdownBusy(false);
     }
   };
 
@@ -2287,6 +2356,23 @@ export function AdminDashboardView({
                         : ledHomeBannerCast
                           ? 'Home Banner Live'
                           : 'Home Screen'}
+                    </button>
+                    <button
+                      type="button"
+                      disabled={countdownBusy}
+                      onClick={() => void handleToggleCountdownCast()}
+                      className={`inline-flex min-h-[30px] items-center gap-1 rounded-lg px-2.5 text-[11px] font-extrabold transition disabled:opacity-60 whitespace-nowrap ${
+                        ledCountdownCast
+                          ? 'bg-emerald-400 text-slate-950 shadow-[0_0_16px_rgba(52,211,153,0.35)] hover:bg-emerald-300'
+                          : 'border border-emerald-400/50 bg-emerald-500/15 text-emerald-200 hover:bg-emerald-500/25'
+                      }`}
+                    >
+                      <Timer className="h-3.5 w-3.5" />
+                      {countdownBusy
+                        ? 'Starting...'
+                        : ledCountdownCast
+                          ? 'Stop Countdown'
+                          : '10→1 Countdown'}
                     </button>
                     <button
                       type="button"

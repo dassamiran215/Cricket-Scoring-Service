@@ -4,6 +4,7 @@ import {
   Play,
   Plus,
   Sparkles,
+  Square,
   Trash2,
   Upload,
   Volume2,
@@ -13,13 +14,18 @@ import {
   SOUND_BOARD_PRESETS,
   playSoundboardFx,
   resumeWheelAudioContext,
+  stopSoundboardAudio,
 } from '../services/ledSoundEngine';
 import {
   persistCustomSounds,
+  stopSoundFx,
   triggerSoundFx,
   type CustomSoundItem,
 } from '../services/publicDisplayService';
-import { uploadTournamentMediaAsset } from '../services/adMediaService';
+import {
+  ACCEPTED_SOUND_FILE_INPUT,
+  uploadTournamentMediaAsset,
+} from '../services/adMediaService';
 
 interface SoundboardPanelProps {
   open?: boolean;
@@ -83,15 +89,27 @@ export function SoundboardPanel({
       setFeedback(`Playing "${row.title}" on Universal Cast screen`);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Unable to trigger sound on cast screen.');
-    } finally {
-      window.setTimeout(() => setPlayingRowId((cur) => (cur === row.id ? null : cur)), 650);
+    }
+  };
+
+  const handleStopAudio = async () => {
+    setPlayingRowId(null);
+    setError(null);
+    stopSoundboardAudio();
+    try {
+      await stopSoundFx({ tournamentId, matchId });
+      setFeedback('Stopped audio playback on Universal Cast screen');
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Unable to stop sound on cast screen.');
     }
   };
 
   const handleLocalPreview = async (row: {
+    id: string;
     presetId?: string;
     audioUrl?: string;
   }) => {
+    setPlayingRowId(row.id);
     await resumeWheelAudioContext();
     playSoundboardFx({
       presetId: row.presetId,
@@ -190,14 +208,25 @@ export function SoundboardPanel({
               </p>
             </div>
           </div>
-          <button
-            type="button"
-            onClick={onClose}
-            className="inline-flex h-8 w-8 items-center justify-center rounded-lg border border-slate-700 bg-slate-900 text-slate-300 hover:text-white"
-            aria-label="Close stadium soundboard"
-          >
-            <X className="h-4 w-4" />
-          </button>
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              onClick={() => void handleStopAudio()}
+              className="inline-flex min-h-[34px] items-center gap-1.5 whitespace-nowrap rounded-lg border border-rose-500/45 bg-rose-500/15 px-3 text-xs font-extrabold text-rose-200 hover:bg-rose-500/25"
+              title="Stop any currently playing MP3 song or preview"
+            >
+              <Square className="h-3.5 w-3.5 fill-current" />
+              Stop Sound
+            </button>
+            <button
+              type="button"
+              onClick={onClose}
+              className="inline-flex h-8 w-8 items-center justify-center rounded-lg border border-slate-700 bg-slate-900 text-slate-300 hover:text-white"
+              aria-label="Close stadium soundboard"
+            >
+              <X className="h-4 w-4" />
+            </button>
+          </div>
         </div>
 
         <div className="flex-1 space-y-4 overflow-y-auto p-4">
@@ -239,7 +268,7 @@ export function SoundboardPanel({
                 {uploadProgress !== null ? 'Uploading...' : 'Upload Audio File'}
                 <input
                   type="file"
-                  accept="audio/*"
+                  accept={ACCEPTED_SOUND_FILE_INPUT}
                   disabled={uploadProgress !== null || saving}
                   onChange={(e) => void handleUploadSoundFile(e)}
                   className="hidden"
@@ -292,7 +321,9 @@ export function SoundboardPanel({
                     <div className="flex items-center gap-1.5">
                       <button
                         type="button"
-                        onClick={() => void handleLocalPreview({ audioUrl: sound.audioUrl })}
+                        onClick={() =>
+                          void handleLocalPreview({ id: sound.id, audioUrl: sound.audioUrl })
+                        }
                         className="inline-flex min-h-[32px] items-center gap-1 rounded-lg border border-slate-700 bg-slate-900 px-2.5 text-[11px] font-bold text-slate-300 hover:text-white"
                         title="Preview locally on this controller"
                       >
@@ -356,7 +387,9 @@ export function SoundboardPanel({
                   <div className="flex items-center gap-1.5">
                     <button
                       type="button"
-                      onClick={() => void handleLocalPreview({ presetId: preset.id })}
+                      onClick={() =>
+                        void handleLocalPreview({ id: preset.id, presetId: preset.id })
+                      }
                       className="inline-flex min-h-[32px] items-center gap-1 rounded-lg border border-slate-700 bg-slate-900 px-2.5 text-[11px] font-bold text-slate-300 hover:text-white"
                       title="Preview locally on this controller"
                     >

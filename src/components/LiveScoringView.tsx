@@ -17,6 +17,7 @@ import {
   RefreshCw,
   RotateCcw,
   Square,
+  Timer,
   Trophy,
   Volume2,
   VolumeX,
@@ -38,14 +39,17 @@ import {
   broadcastLedConfig,
   buildTournamentCastUrl,
   cancelAwardsCast,
+  cancelCountdownCast,
   cancelHomeBannerCast,
   cancelStatsCast,
   cancelStatusCast,
   dismissChampionCelebration,
   dismissFinalistsReveal,
   dismissMatchIntroBanner,
+  isCountdownCastActive,
   parseAwardsCast,
   parseChampionCelebration,
+  parseCountdownCast,
   parseFinalistsReveal,
   parseMatchIntroBanner,
   parseStatsCastTab,
@@ -56,6 +60,7 @@ import {
   sanitizeHydratedAd,
   subscribeLedConfig,
   triggerAwardsCast,
+  triggerCountdownCast,
   triggerHomeBannerCast,
   triggerStatusCast,
   UNIVERSAL_CAST_WINDOW_NAME,
@@ -63,6 +68,7 @@ import {
   type ActiveAdTakeover,
   type AwardsCastState,
   type ChampionCelebrationState,
+  type CountdownCastState,
   type CustomSoundItem,
   type FinalistsRevealState,
   type LedDisplayScale,
@@ -76,6 +82,7 @@ import { PushAdModal } from './PushAdModal';
 import { SoundboardPanel } from './SoundboardPanel';
 import { YouTubeCastModal } from './YouTubeCastModal';
 import {
+  assignNewBatsmanInDb,
   buildInningsRules,
   editDeliveryInDb,
   endInningsManually,
@@ -94,6 +101,7 @@ import {
   BowlerSelectModal,
   EditDeliveriesModal,
   ExtrasModal,
+  NextBatsmanModal,
   WicketModal,
 } from './ScoringModals';
 import { TeamCrest } from './TeamCrest';
@@ -219,6 +227,8 @@ export function LiveScoringView({ matchId, onExit }: LiveScoringViewProps) {
   const [awardsCast, setAwardsCast] = useState<AwardsCastState | null>(null);
   const [homeBannerCast, setHomeBannerCast] = useState(false);
   const [castingHomeBusy, setCastingHomeBusy] = useState(false);
+  const [countdownCast, setCountdownCast] = useState<CountdownCastState | null>(null);
+  const [countdownBusy, setCountdownBusy] = useState(false);
   const [youtubeCast, setYoutubeCast] = useState<YouTubeCastState | null>(null);
   const [customSounds, setCustomSounds] = useState<CustomSoundItem[]>([]);
   const [showYouTubeModal, setShowYouTubeModal] = useState(false);
@@ -266,6 +276,9 @@ export function LiveScoringView({ matchId, onExit }: LiveScoringViewProps) {
       setMatchIntroBanner(savedLed.matchIntroBanner);
       setAwardsCast(savedLed.awardsCast);
       setHomeBannerCast(savedLed.homeBannerCast);
+      setCountdownCast(
+        isCountdownCastActive(savedLed.countdownCast) ? savedLed.countdownCast : null
+      );
       setYoutubeCast(savedLed.youtubeCast);
       setCustomSounds(savedLed.customSounds);
 
@@ -328,6 +341,10 @@ export function LiveScoringView({ matchId, onExit }: LiveScoringViewProps) {
       if (typeof cfg.homeBannerCast === 'boolean') {
         setHomeBannerCast(cfg.homeBannerCast);
       }
+      if ('countdownCast' in cfg) {
+        const parsedCd = parseCountdownCast(cfg.countdownCast);
+        setCountdownCast(isCountdownCastActive(parsedCd) ? parsedCd : null);
+      }
       if ('youtubeCast' in cfg) {
         setYoutubeCast(parseYouTubeCast(cfg.youtubeCast));
       }
@@ -337,6 +354,15 @@ export function LiveScoringView({ matchId, onExit }: LiveScoringViewProps) {
     });
     return () => unsub();
   }, [activeTournamentIdForAd]);
+
+  useEffect(() => {
+    if (!countdownCast) return;
+    const endAt =
+      new Date(countdownCast.startedAt).getTime() + countdownCast.durationSec * 1000 + 2400;
+    const msLeft = Math.max(250, endAt - Date.now());
+    const t = window.setTimeout(() => setCountdownCast(null), msLeft);
+    return () => window.clearTimeout(t);
+  }, [countdownCast]);
 
   const syncActiveLiveCast = useCallback(
     (forceLiveLayout = false) => {
@@ -455,14 +481,18 @@ export function LiveScoringView({ matchId, onExit }: LiveScoringViewProps) {
   }, [bundle, deliveries]);
 
   // Keep selected bowler aligned with computed state and auto-prompt at end of over
+  // Wait until awaitingNewBatsman resolves so NextBatsmanModal comes before BowlerSelectModal
   useEffect(() => {
     if (!state) return;
+    if (state.awaitingNewBatsman) {
+      return;
+    }
     if (state.awaitingNewBowler) {
       setShowBowlerModal('required');
     } else if (state.currentBowlerId && !selectedBowlerId) {
       setSelectedBowlerId(state.currentBowlerId);
     }
-  }, [state?.awaitingNewBowler, state?.legalBalls]);
+  }, [state?.awaitingNewBatsman, state?.awaitingNewBowler, state?.legalBalls]);
 
   // Pre-fill next-innings openers when Innings 1, 2 (tied -> Super Over), or 3 (Super Over 1st) completes
   useEffect(() => {
@@ -610,10 +640,11 @@ export function LiveScoringView({ matchId, onExit }: LiveScoringViewProps) {
     dismissedPlayerId?: string | null;
     fielderId?: string | null;
     newBatsmanId?: string | null;
+    pendingNewBatsman?: boolean;
     battersCrossed?: boolean;
   }) => {
     if (!bundle || !bundle.activeInnings || !rules || !state) return;
-    if (state.isCompleted || syncState === 'saving') return;
+    if (state.isCompleted || state.awaitingNewBatsman || syncState === 'saving') return;
 
     const validBowlerIds = new Set(bowlingXIPlayers.map((p) => p.id));
     const candidateBowler =
@@ -652,6 +683,7 @@ export function LiveScoringView({ matchId, onExit }: LiveScoringViewProps) {
       dismissedPlayerId: partial.dismissedPlayerId ?? null,
       fielderId: partial.fielderId ?? null,
       newBatsmanId: partial.newBatsmanId ?? null,
+      pendingNewBatsman: partial.pendingNewBatsman,
       battersCrossed: partial.battersCrossed,
     };
 
@@ -760,6 +792,46 @@ export function LiveScoringView({ matchId, onExit }: LiveScoringViewProps) {
       setOverthrowPending(appliedOverthrow);
       setSyncState('online');
       setError(formatErrorMessage(err, 'Failed to save delivery online. Check connection and retry.'));
+    }
+  };
+
+  const handleAssignNextBatsman = async (newBatsmanId: string) => {
+    if (!bundle || !bundle.activeInnings || !rules || syncState === 'saving') return;
+    setSyncState('saving');
+    setError(null);
+    try {
+      const res = await assignNewBatsmanInDb({
+        match: bundle.match,
+        innings: bundle.activeInnings,
+        rules,
+        deliveries,
+        newBatsmanId,
+        playersById: bundle.playersById,
+      });
+      setDeliveries(res.updatedDeliveries);
+      setBundle((prev) => {
+        if (!prev || !prev.activeInnings) return prev;
+        const updatedInn = {
+          ...prev.activeInnings,
+          total_runs: res.state.totalRuns,
+          wickets: res.state.wickets,
+          legal_balls: res.state.legalBalls,
+          striker_id: res.state.strikerId,
+          non_striker_id: res.state.nonStrikerId,
+          current_bowler_id: res.state.currentBowlerId,
+          is_completed: res.state.isCompleted,
+          completion_reason: res.state.completionReason,
+        };
+        return {
+          ...prev,
+          activeInnings: updatedInn,
+          inningsList: prev.inningsList.map((i) => (i.id === updatedInn.id ? updatedInn : i)),
+        };
+      });
+      setSyncState('online');
+    } catch (err) {
+      setSyncState('online');
+      setError(formatErrorMessage(err, 'Failed to set incoming batsman online.'));
     }
   };
 
@@ -1513,6 +1585,55 @@ export function LiveScoringView({ matchId, onExit }: LiveScoringViewProps) {
 
           <button
             type="button"
+            disabled={countdownBusy}
+            onClick={async () => {
+              setCountdownBusy(true);
+              setError(null);
+              try {
+                if (countdownCast && isCountdownCastActive(countdownCast)) {
+                  const { nextRules } = await cancelCountdownCast({
+                    tournamentId: tournament.id,
+                    matchId: match.id,
+                    rulesJson: tournament.rules_json,
+                  });
+                  setCountdownCast(null);
+                  if (nextRules) {
+                    setBundle((prev) =>
+                      prev ? { ...prev, tournament: { ...prev.tournament, rules_json: nextRules } } : null
+                    );
+                  }
+                } else {
+                  const { countdownCast: nextCountdown, nextRules } = await triggerCountdownCast({
+                    tournamentId: tournament.id,
+                    matchId: match.id,
+                    rulesJson: tournament.rules_json,
+                    durationSec: 10,
+                  });
+                  setCountdownCast(nextCountdown);
+                  if (nextRules) {
+                    setBundle((prev) =>
+                      prev ? { ...prev, tournament: { ...prev.tournament, rules_json: nextRules } } : null
+                    );
+                  }
+                }
+              } catch (err) {
+                setError(formatErrorMessage(err, 'Unable to trigger Match Starter Countdown.'));
+              } finally {
+                setCountdownBusy(false);
+              }
+            }}
+            className={`inline-flex min-h-[34px] items-center gap-1.5 rounded-lg px-3 text-xs font-extrabold transition disabled:opacity-60 whitespace-nowrap ${
+              countdownCast
+                ? 'bg-emerald-400 text-slate-950 shadow-[0_0_16px_rgba(52,211,153,0.4)] hover:bg-emerald-300'
+                : 'border border-emerald-400/50 bg-emerald-500/15 text-emerald-200 hover:bg-emerald-500/25'
+            }`}
+          >
+            <Timer className="h-3.5 w-3.5" />
+            {countdownBusy ? 'Starting...' : countdownCast ? 'Stop Countdown' : '10→1 Countdown'}
+          </button>
+
+          <button
+            type="button"
             onClick={() => {
               const url = buildTournamentCastUrl(tournament.id, screenType, ledScale);
               const markCopied = () => {
@@ -1941,7 +2062,24 @@ export function LiveScoringView({ matchId, onExit }: LiveScoringViewProps) {
                     </span>
                   </p>
                 </div>
-              ) : null
+              ) : (
+                <div
+                  key={`pending-batter-${idx}`}
+                  className="flex items-center justify-between gap-2 rounded-lg border border-dashed border-amber-400/45 bg-amber-400/10 px-2.5 py-2"
+                >
+                  <div className="min-w-0">
+                    <p className="truncate text-sm font-bold text-amber-200">
+                      Next Batter Entering...
+                    </p>
+                    <p className="text-[11px] text-amber-300/80">
+                      Select incoming batsman to resume play
+                    </p>
+                  </div>
+                  <span className="font-mono-num text-xs font-bold uppercase tracking-wider text-amber-300">
+                    --
+                  </span>
+                </div>
+              )
             )}
           </div>
 
@@ -2563,13 +2701,19 @@ export function LiveScoringView({ matchId, onExit }: LiveScoringViewProps) {
             </div>
           )}
 
+          {state.awaitingNewBatsman && (
+            <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-amber-400/60 bg-amber-400/15 px-3 py-2 text-xs font-bold text-amber-200">
+              <span>OUT is live on Big Screen — select the incoming batsman before scoring the next ball.</span>
+            </div>
+          )}
+
           {/* Primary Runs Pad */}
           <div className="grid grid-cols-3 gap-2.5 sm:grid-cols-6">
             {[0, 1, 2, 3, 4, 6].map((runs) => (
               <button
                 key={runs}
                 type="button"
-                disabled={syncState === 'saving'}
+                disabled={syncState === 'saving' || state.awaitingNewBatsman}
                 onClick={() =>
                   void submitDelivery({
                     runsOffBat: runs,
@@ -2594,7 +2738,7 @@ export function LiveScoringView({ matchId, onExit }: LiveScoringViewProps) {
           <div className="grid grid-cols-5 gap-2">
             <button
               type="button"
-              disabled={syncState === 'saving'}
+              disabled={syncState === 'saving' || state.awaitingNewBatsman}
               onClick={() => setExtrasModal('wide')}
               className="min-h-[52px] rounded-xl border border-orange-400/40 bg-orange-500/15 text-xs font-extrabold text-orange-200 active:scale-[0.97] disabled:opacity-60"
             >
@@ -2602,7 +2746,7 @@ export function LiveScoringView({ matchId, onExit }: LiveScoringViewProps) {
             </button>
             <button
               type="button"
-              disabled={syncState === 'saving'}
+              disabled={syncState === 'saving' || state.awaitingNewBatsman}
               onClick={() => setExtrasModal('no_ball')}
               className="min-h-[52px] rounded-xl border border-orange-400/40 bg-orange-500/15 text-xs font-extrabold text-orange-200 active:scale-[0.97] disabled:opacity-60"
             >
@@ -2610,7 +2754,7 @@ export function LiveScoringView({ matchId, onExit }: LiveScoringViewProps) {
             </button>
             <button
               type="button"
-              disabled={syncState === 'saving'}
+              disabled={syncState === 'saving' || state.awaitingNewBatsman}
               onClick={() => setExtrasModal('bye')}
               className="min-h-[52px] rounded-xl border border-slate-700 bg-slate-900 text-xs font-bold text-slate-200 active:scale-[0.97] disabled:opacity-60"
             >
@@ -2618,7 +2762,7 @@ export function LiveScoringView({ matchId, onExit }: LiveScoringViewProps) {
             </button>
             <button
               type="button"
-              disabled={syncState === 'saving'}
+              disabled={syncState === 'saving' || state.awaitingNewBatsman}
               onClick={() => setExtrasModal('leg_bye')}
               className="min-h-[52px] rounded-xl border border-slate-700 bg-slate-900 text-xs font-bold text-slate-200 active:scale-[0.97] disabled:opacity-60"
             >
@@ -2626,7 +2770,7 @@ export function LiveScoringView({ matchId, onExit }: LiveScoringViewProps) {
             </button>
             <button
               type="button"
-              disabled={syncState === 'saving'}
+              disabled={syncState === 'saving' || state.awaitingNewBatsman}
               onClick={() => setShowWicketModal(true)}
               className="min-h-[52px] rounded-xl border border-red-500 bg-red-600 text-sm font-extrabold text-white hover:bg-red-500 active:scale-[0.97] disabled:opacity-60"
             >
@@ -2711,11 +2855,35 @@ export function LiveScoringView({ matchId, onExit }: LiveScoringViewProps) {
               dismissedPlayerId: payload.dismissedPlayerId,
               fielderId: payload.fielderId,
               newBatsmanId: payload.newBatsmanId,
+              pendingNewBatsman: payload.pendingNewBatsman,
               battersCrossed: payload.battersCrossed,
             });
           }}
         />
       )}
+
+      {!state.isCompleted && state.awaitingNewBatsman && (() => {
+        const pendingWicket = [...state.deliveries]
+          .reverse()
+          .find((d) => d.isWicket && !d.newBatsmanId);
+        const dismissedName = pendingWicket?.dismissedPlayerId
+          ? playersById[pendingWicket.dismissedPlayerId]?.full_name
+          : undefined;
+        const wicketLabel = pendingWicket?.wicketType
+          ? pendingWicket.wicketType.replace(/_/g, ' ').replace(/\b\w/g, (c) => c.toUpperCase())
+          : undefined;
+        return (
+          <NextBatsmanModal
+            state={state}
+            battingXIPlayers={battingXIPlayers}
+            dismissedPlayerName={dismissedName}
+            wicketTypeLabel={wicketLabel}
+            busy={syncState === 'saving'}
+            onSelect={(playerId) => void handleAssignNextBatsman(playerId)}
+            onUndoWicket={() => void handleUndo()}
+          />
+        );
+      })()}
 
       {showBowlerModal && (
         <BowlerSelectModal

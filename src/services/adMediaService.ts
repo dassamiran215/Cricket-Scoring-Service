@@ -321,11 +321,11 @@ export async function uploadTournamentMediaAsset(params: {
   const client = requireClient();
   const { tournamentId, folder, file, onProgress } = params;
 
-  const maxBytes = folder === 'sounds' ? 25 * 1024 * 1024 : 120 * 1024 * 1024;
+  const maxBytes = folder === 'sounds' ? 50 * 1024 * 1024 : 120 * 1024 * 1024;
   if (file.size > maxBytes) {
     throw new Error(
       folder === 'sounds'
-        ? 'Sound file exceeds the 25 MB limit.'
+        ? 'Sound file exceeds the 50 MB limit.'
         : 'Transition video exceeds the 120 MB limit.'
     );
   }

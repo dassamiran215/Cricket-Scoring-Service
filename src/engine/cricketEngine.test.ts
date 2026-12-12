@@ -561,5 +561,41 @@ test('Super Over dismissal with no incoming batters completes innings cleanly in
   assert.equal(completed.completionReason, 'all_out');
 });
 
+test('two-step wicket pauses with awaitingNewBatsman until incoming batsman is assigned, including end-of-over rotation', () => {
+  const deliveriesStep1 = [
+    ball(1, { runsOffBat: 1 }),
+    ball(2, { runsOffBat: 0 }),
+    ball(3, { runsOffBat: 2 }),
+    ball(4, { runsOffBat: 0 }),
+    ball(5, { runsOffBat: 4 }),
+    ball(6, {
+      isWicket: true,
+      wicketType: 'bowled',
+      dismissedPlayerId: 'p2', // p2 faced ball 6 after single on ball 1
+      newBatsmanId: null,
+      pendingNewBatsman: true,
+    }),
+  ];
 
+  const paused = replayInnings(baseRules, deliveriesStep1);
+  assert.equal(paused.wickets, 1);
+  assert.equal(paused.isCompleted, false);
+  assert.equal(paused.awaitingNewBatsman, true);
+  assert.equal(paused.awaitingNewBowler, true);
+  assert.equal(paused.strikerId, null);
+  assert.equal(paused.nonStrikerId, 'p1');
+  assert.equal(paused.deliveries[5].isWicket, true);
+  assert.equal(paused.deliveries[5].strikerId, 'p2');
 
+  // Step 2: Assign incoming batter p3 onto ball 6
+  const deliveriesStep2 = deliveriesStep1.map((d) =>
+    d.sequenceNo === 6 ? { ...d, newBatsmanId: 'p3', pendingNewBatsman: false } : d
+  );
+  const resumed = replayInnings(baseRules, deliveriesStep2);
+  assert.equal(resumed.awaitingNewBatsman, false);
+  assert.equal(resumed.awaitingNewBowler, true);
+  assert.equal(resumed.isCompleted, false);
+  // End of over rotated strike so p1 (formerly nonStriker) takes strike over 2, p3 is at non-striker
+  assert.equal(resumed.strikerId, 'p1');
+  assert.equal(resumed.nonStrikerId, 'p3');
+});
